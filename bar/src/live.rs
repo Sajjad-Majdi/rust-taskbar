@@ -169,6 +169,8 @@ pub const WM_RTB_QUIT: u32 = WM_APP + 20;
 /// `RustTaskbar.exe --settings` while the bar runs: open the Settings page
 pub const WM_RTB_SETTINGS: u32 = WM_APP + 21;
 const MAIN_CLASS: &str = "RustTaskbarMain";
+/// Segoe Fluent Icons "Sort"
+const SORT_GLYPH: u32 = 0xE8CB;
 const T_TICK: usize = 1;
 const T_QUIT: usize = 2;
 const T_PREVIEW: usize = 4;
@@ -2540,6 +2542,16 @@ impl App {
                 });
                 false
             }
+            CtxAct::SortFolders => {
+                let apps = self.m.apps.clone();
+                let n = self.m.cfg.sort_into_folders(&apps);
+                if n > 0 {
+                    self.m.cfg.save();
+                }
+                taskbar::log(&format!("start: {n} apps sorted into folders"));
+                self.m.sel = 0;
+                false
+            }
             CtxAct::Separator => false,
         }
     }
@@ -2596,6 +2608,8 @@ impl App {
                         ("Rename".to_string(), 0xE8AC, CtxAct::RenameFolder(i)),
                         (String::new(), 0, CtxAct::Separator),
                         ("Ungroup (apps stay pinned)".to_string(), 0xE8C6, CtxAct::Ungroup(name.clone())),
+                        (String::new(), 0, CtxAct::Separator),
+                        ("Sort into folders".to_string(), SORT_GLYPH, CtxAct::SortFolders),
                     ]
                 } else {
                     let mut v = app_rows(id, true, Some(i));
@@ -2605,6 +2619,7 @@ impl App {
                     for (f, _) in m.cfg.start_folders.iter().take(5) {
                         v.push((format!("Move to {f}"), g::FOLDER, CtxAct::AddToFolder(id.clone(), f.clone())));
                     }
+                    v.push(("Sort into folders".to_string(), SORT_GLYPH, CtxAct::SortFolders));
                     v
                 }
             }
@@ -2643,6 +2658,7 @@ impl App {
                 }
             }
             Hit::Foot(2) => power_rows(),
+            Hit::PinnedHead if m.start_view == StartView::Home => vec![("Sort into folders".to_string(), SORT_GLYPH, CtxAct::SortFolders)],
             _ => return None,
         };
         Some(Ctx { rows, anchor: at, armed: None })
@@ -5686,8 +5702,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     a.m.cfg.pins_set = true;
                     a.m.cfg.save();
                 }
-                if a.m.cfg.start_pins.is_none() && !v.is_empty() {
-                    a.m.cfg.start_pins = Some(default_start_pins(&v));
+                // the Start page's first layout: the apps in their topic folders (never over one the user made)
+                if a.m.cfg.start_defaults(&v) {
                     a.m.cfg.save();
                 }
                 a.m.apps = v;

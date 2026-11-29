@@ -5,6 +5,7 @@ pub mod audio;
 pub mod bt;
 pub mod calc;
 pub mod calendar;
+pub mod catalog;
 pub mod datetime;
 pub mod evipc;
 pub mod fullscreen;

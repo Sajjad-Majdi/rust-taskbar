@@ -451,6 +451,93 @@ impl Config {
         }
         true
     }
+
+    /// "Sort into folders": every loose pinned app the topic list knows goes into its topic's folder (a folder of
+    /// that name that exists takes it; a new one is made for two or more). The topic folders come first, in the
+    /// list's order; the user's own folders and the other apps follow in their order. Returns how many apps moved.
+    /// Undone with the folders' own actions (Ungroup, Move out of the folder).
+    pub fn sort_into_folders(&mut self, apps: &[App]) -> usize {
+        let pins = self.start_pins.clone().unwrap_or_default();
+        let mut by_topic: Vec<(&'static str, Vec<String>)> = vec![];
+        for id in pins.iter().filter(|x| !x.starts_with(FOLDER)) {
+            let Some(t) = apps.iter().find(|a| &a.id == id).and_then(rtbcore::catalog::topic) else { continue };
+            match by_topic.iter_mut().find(|x| x.0 == t) {
+                Some(x) => x.1.push(id.clone()),
+                None => by_topic.push((t, vec![id.clone()])),
+            }
+        }
+        let mut moved = 0;
+        let mut front: Vec<String> = vec![];
+        for (t, _) in rtbcore::catalog::FOLDERS {
+            let ids = by_topic.iter().find(|x| x.0 == *t).map(|x| x.1.clone()).unwrap_or_default();
+            let exists = self.start_folders.iter().any(|f| f.0 == *t);
+            if !exists && ids.len() < 2 {
+                continue;
+            }
+            if !exists {
+                self.start_folders.push((t.to_string(), vec![]));
+            }
+            if let Some(f) = self.start_folders.iter_mut().find(|f| f.0 == *t) {
+                for id in ids {
+                    if !f.1.contains(&id) {
+                        f.1.push(id);
+                        moved += 1;
+                    }
+                }
+            }
+            front.push(format!("{FOLDER}{t}"));
+        }
+        if moved == 0 {
+            // nothing to sort: the user's layout stays exactly as it is (no folder moves)
+            self.start_folders.retain(|f| !f.1.is_empty());
+            return 0;
+        }
+        let inside: Vec<String> = self.start_folders.iter().flat_map(|f| f.1.clone()).collect();
+        let rest: Vec<String> = pins.into_iter().filter(|x| !front.contains(x) && !inside.contains(x)).collect();
+        front.extend(rest);
+        self.start_pins = Some(front);
+        moved
+    }
+}
+
+/// First run of the Start page (Sajjad 2026-11-30): every installed app the topic list knows, in its topic's folder
+/// (Programming, AI, Chat, ...); a topic with only one app leaves it loose after the folders. Apps the list does not
+/// know are not pinned (All apps has them).
+pub fn default_start_layout(apps: &[App]) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    let (mut pins, mut loose, mut folders) = (vec![], vec![], vec![]);
+    for (f, ids) in rtbcore::catalog::group(apps) {
+        if ids.len() >= 2 {
+            pins.push(format!("{FOLDER}{f}"));
+            folders.push((f.to_string(), ids));
+        } else {
+            loose.extend(ids);
+        }
+    }
+    pins.extend(loose);
+    if pins.is_empty() {
+        return (default_start_pins(apps), vec![]);
+    }
+    (pins, folders)
+}
+
+impl Config {
+    /// The Start page's first layout, only when the user never set one (`start_pins` is None): a layout the user
+    /// made, even an empty one, is never replaced. True when it was set now.
+    pub fn start_defaults(&mut self, apps: &[App]) -> bool {
+        if self.start_pins.is_some() || apps.is_empty() {
+            return false;
+        }
+        let (pins, folders) = default_start_layout(apps);
+        // a folder name the file already has (an old file with folders but no pins) keeps its apps
+        for (n, ids) in folders {
+            match self.start_folders.iter_mut().find(|f| f.0 == n) {
+                Some(f) => f.1.extend(ids.into_iter().filter(|i| !f.1.contains(i)).collect::<Vec<_>>()),
+                None => self.start_folders.push((n, ids)),
+            }
+        }
+        self.start_pins = Some(pins);
+        true
+    }
 }
 
 /// First run: pin the common apps that are installed (the user reorders and changes them later).
@@ -629,6 +716,8 @@ pub enum CtxAct {
     RenameFolder(usize),
     /// how the wallpaper fits (0 center .. 5 span)
     BgFit(u32),
+    /// the loose pinned apps into their topic folders (catalog.rs)
+    SortFolders,
     Separator,
 }
 
@@ -1776,5 +1865,82 @@ mod tests {
         assert_eq!(Config::from_json(&c.to_json()).isl_pos, [None, Some((0.5, 0.05)), Some((0.9, 0.5))]);
         assert!(Config::default().to_json().get("island_places").is_none());
         assert_eq!(Config::from_json(&json!({"island_places": [[2.0, 0.5], "x", null]})).isl_pos, [None; 3]);
+    }
+
+    fn apps_for_topics() -> Vec<App> {
+        let a = |name: &str, id: &str, path: &str| App { name: name.into(), id: id.into(), path: path.into(), ..Default::default() };
+        vec![
+            a("ChatGPT", "OpenAI.ChatGPT_2p2nqsd0c76g0!App", ""),
+            a("Claude", "Claude_pzs8sxrjxfjjc!Claude", ""),
+            a("Google Chrome", "Chrome", r"C:\x\chrome.exe"),
+            a("Kargah", "com.sajjad.kargah", r"C:\x\kargah.exe"),
+            a("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", ""),
+            a("Telegram", "Telegram.TelegramDesktop", r"C:\x\Telegram.exe"),
+            a("Terminal", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", ""),
+            a("Visual Studio Code", "Microsoft.VisualStudioCode", r"C:\x\Code.exe"),
+        ]
+    }
+
+    #[test]
+    fn default_start_layout_uses_topic_folders() {
+        let apps = apps_for_topics();
+        let mut c = Config::default();
+        assert!(c.start_defaults(&apps));
+        // two or more apps make a folder; a topic with one app leaves it loose after the folders; unknown apps
+        // are not pinned
+        assert_eq!(c.start_pins.clone().unwrap(), ["folder:AI", "folder:Programming", "Chrome", "Telegram.TelegramDesktop", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"]);
+        assert_eq!(c.folder_apps("AI"), ["OpenAI.ChatGPT_2p2nqsd0c76g0!App", "Claude_pzs8sxrjxfjjc!Claude"]);
+        assert_eq!(c.folder_apps("Programming"), ["Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "Microsoft.VisualStudioCode"]);
+        assert!(!c.on_start("com.sajjad.kargah"));
+        // it survives a save and a load
+        let back = Config::from_json(&c.to_json());
+        assert_eq!(back.start_pins, c.start_pins);
+        assert_eq!(back.start_folders, c.start_folders);
+    }
+
+    #[test]
+    fn default_start_layout_never_replaces_the_users() {
+        let apps = apps_for_topics();
+        // a layout the user made (even an empty one) stays as it is
+        for pins in [vec!["Chrome".to_string(), "Microsoft.VisualStudioCode".to_string()], vec![]] {
+            let mut c = Config { start_pins: Some(pins.clone()), ..Default::default() };
+            assert!(!c.start_defaults(&apps));
+            assert_eq!(c.start_pins.clone().unwrap(), pins);
+            assert!(c.start_folders.is_empty());
+        }
+        // the app list not read yet: nothing is decided (the next list tries again)
+        let mut c = Config::default();
+        assert!(!c.start_defaults(&[]));
+        assert!(c.start_pins.is_none());
+        // an older bar.json with its own Start pins keeps them through a load
+        let c = Config::from_json(&json!({"start_pins": ["Chrome"], "start_folders": []}));
+        assert_eq!(c.start_pins.clone().unwrap(), ["Chrome"]);
+    }
+
+    #[test]
+    fn sort_into_folders_moves_loose_apps_only() {
+        let apps = apps_for_topics();
+        let mut c = Config {
+            start_pins: Some(["Chrome", "com.sajjad.kargah", "OpenAI.ChatGPT_2p2nqsd0c76g0!App", "folder:Mine", "Claude_pzs8sxrjxfjjc!Claude", "Microsoft.VisualStudioCode", "Telegram.TelegramDesktop"].map(String::from).to_vec()),
+            start_folders: vec![("Mine".into(), vec!["Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into()])],
+            ..Default::default()
+        };
+        assert_eq!(c.sort_into_folders(&apps), 2);
+        // AI got a folder (two apps); VS Code, Chrome and Telegram are alone in their topics and stay; the user's
+        // folder keeps Terminal and its place among the others
+        assert_eq!(c.start_pins.clone().unwrap(), ["folder:AI", "Chrome", "com.sajjad.kargah", "folder:Mine", "Microsoft.VisualStudioCode", "Telegram.TelegramDesktop"]);
+        assert_eq!(c.folder_apps("Mine"), ["Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"]);
+        // once more: nothing left to sort, nothing changes
+        let before = (c.start_pins.clone(), c.start_folders.clone());
+        assert_eq!(c.sort_into_folders(&apps), 0);
+        assert_eq!((c.start_pins.clone(), c.start_folders.clone()), before);
+        // a folder named like a topic takes a single app of that topic
+        c.rename_folder("Mine", "Programming");
+        assert_eq!(c.sort_into_folders(&apps), 1);
+        assert_eq!(c.folder_apps("Programming"), ["Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "Microsoft.VisualStudioCode"]);
+        assert_eq!(c.start_pins.clone().unwrap(), ["folder:AI", "folder:Programming", "Chrome", "com.sajjad.kargah", "Telegram.TelegramDesktop"]);
+        // undone with the folder's own action
+        c.ungroup("AI");
+        assert_eq!(c.start_pins.clone().unwrap()[..2], ["OpenAI.ChatGPT_2p2nqsd0c76g0!App", "Claude_pzs8sxrjxfjjc!Claude"]);
     }
 }

@@ -76,9 +76,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     if !found || cfg.pins.is_empty() {
         cfg.pins = default_pins(&apps);
     }
-    if cfg.start_pins.is_none() {
-        cfg.start_pins = Some(default_start_pins(&apps));
-    }
+    cfg.start_defaults(&apps);
     step("apps");
     let mut m = Model::new(cfg);
     m.apps = apps;
@@ -123,6 +121,13 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         let n: f32 = v.parse().unwrap_or(0.0);
         match k.as_str() {
             "transp" => m.cfg.transp = n as u8,
+            // a new profile's Start page: the installed apps in their topic folders
+            "fresh" => {
+                m.cfg.start_pins = None;
+                m.cfg.start_folders.clear();
+                let apps = m.apps.clone();
+                m.cfg.start_defaults(&apps);
+            }
             // one more bar pin by its path (a folder shows its name under it)
             "pinpath" => m.cfg.pins.insert(1.min(m.cfg.pins.len()), format!("{PATH_PIN}{v}")),
             "strength" => m.cfg.strength = n as u8,

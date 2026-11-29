@@ -25,6 +25,7 @@ Search helpers
   clock                                         12-hour time, Persian and Gregorian dates
 Search
   apps                                          installed apps (shell:AppsFolder)
+  app-topics                                    the Start page's default topic folders for the installed apps
   search TEXT [--no-files]                      the bar's search: apps, windows, settings, calculator, files
   files TEXT [--max N]                          files through Everything
   launch APP_ID [--apply]                       start an app (dry run unless --apply)
@@ -332,6 +333,17 @@ fn main() {
             let t0 = std::time::Instant::now();
             match apps::list() {
                 Ok(v) => print(&json!({"ms": t0.elapsed().as_secs_f64() * 1000.0, "count": v.len(), "apps": v.iter().map(|a| a.json()).collect::<Vec<_>>()})),
+                Err(e) => fail(e),
+            }
+        }
+        ["app-topics"] => {
+            let _c = util::Com::init();
+            match apps::list() {
+                Ok(v) => {
+                    let name = |id: &str| v.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_default();
+                    let g = rtbcore::catalog::group(&v);
+                    print(&json!({"folders": g.iter().map(|(f, ids)| json!({"folder": f, "apps": ids.iter().map(|i| name(i)).collect::<Vec<_>>()})).collect::<Vec<_>>()}))
+                }
                 Err(e) => fail(e),
             }
         }

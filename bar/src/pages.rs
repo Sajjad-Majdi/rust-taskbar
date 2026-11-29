@@ -1024,6 +1024,7 @@ fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f
     let mut sel_rect = None;
     let hh = (28.0 * s).round();
     heading(cv, t, R::new(ix + 4.0 * s, top, 200.0 * s, hh), "Pinned", s);
+    hits.push((R::new(ix, top, 200.0 * s, hh), Hit::PinnedHead));
     let bw = (cv.measure("All apps", 12.5 * s, 500) + 40.0 * s).round();
     let br = R::new(ix + iw - bw, top, bw, hh);
     pill(cv, t, m, br, "All apps", Some((g::CHEVRON_RIGHT, true)), Hit::AllAppsBtn, s);

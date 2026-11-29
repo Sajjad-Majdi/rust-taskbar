@@ -144,6 +144,8 @@ pub enum Hit {
     /// the text part of a search box (a press there places the caret)
     QueryText,
     AllAppsBtn,
+    /// the "Pinned" heading of the Start page (its right-click menu: Sort into folders)
+    PinnedHead,
     BackBtn,
     /// a letter heading of All apps (opens the letter grid) / a letter in the grid
     Letter(usize),
