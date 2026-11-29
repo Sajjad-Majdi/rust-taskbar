@@ -394,16 +394,25 @@ pub fn start_size(m: &Model, s: f32) -> (f32, f32) {
 pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, w: f32, s: f32, island: R, backdrop: Option<&ID2D1Image>) -> LauncherLayout {
     let (pw, ph) = start_size(m, s);
     let pw = pw.min(w - 16.0 * s);
-    let above = island.y - 10.0 * s - ph;
+    let edge = m.pop_edge;
+    let above = if edge == crate::model::Edge::Bottom { island.y - 10.0 * s - ph } else { f32::MAX };
     let (px, py) = if m.page_centre && m.scr_h > 0.0 {
         // "Search page: Centre": the middle of the screen (never over the bar)
         (((w - pw) / 2.0).round(), ((m.scr_h - ph) / 2.0).min(above).round().max((8.0 * s).round()))
-    } else {
+    } else if edge == crate::model::Edge::Bottom && m.cfg.isl_pos[crate::model::APPS].is_none() {
         // apps at the left: the page opens at the left too, over Start (like Windows)
         let x = if m.cfg.apps_left { island.x } else { island.cx() - pw / 2.0 };
-        // an apps island dragged up the screen (no room above it): the page opens under it
-        let y = if above < 8.0 * s && m.cfg.isl_pos[crate::model::APPS].is_some() { island.b() + 10.0 * s } else { above.max(8.0 * s) };
-        (x.clamp(8.0 * s, w - pw - 8.0 * s).round(), y.round())
+        (x.clamp(8.0 * s, w - pw - 8.0 * s).round(), above.max(8.0 * s).round())
+    } else {
+        // an apps island dragged to an edge: the page opens beside it, toward the middle of the screen, over
+        // Start's end of the island
+        let h = if m.scr_h > 0.0 { m.scr_h } else { 1e5 };
+        let (x, y) = crate::ui::pop_place(island, pw, ph, w, h, 10.0 * s, edge, false, s);
+        let start_end = |a: f32, len: f32, lim: f32| a.clamp(8.0 * s, (lim - len - 8.0 * s).max(8.0 * s)).round();
+        match edge {
+            crate::model::Edge::Left | crate::model::Edge::Right => (x, start_end(island.y, ph, h)),
+            _ => (start_end(island.cx() - pw / 2.0, pw, w), y),
+        }
     };
     let panel = R::new(px, py, pw, ph);
     let mut hits: Vec<(R, Hit)> = vec![];

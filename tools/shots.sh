@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Screenshots of the bar, launcher and quick panel, drawn offscreen by RustTaskbar.exe --shot, each run on a new
 # hidden desktop through `rtb run-hidden` (no window is made; nothing shows on the screen). Real data, read-only.
-# Usage: tools/shots.sh OUT_DIR [debug|release] [r13]   (r13: the round-13 Settings, Quick Settings and search shots)
+# Usage: tools/shots.sh OUT_DIR [debug|release] [r13|r14]   (r13: the round-13 Settings, Quick Settings and search shots;
+# r14: upright islands at the screen's sides, the magnifier near a screen end, Start's default topic folders)
 # Side files (result text, step log) and the shot data folder go to %TEMP%\rtb-shot-data; nothing is deleted.
 set -u
 OUT="$1"
@@ -19,6 +20,22 @@ shot() {
   echo "$name: $(cat "$OUT/$name.png.txt" 2>/dev/null)"
   mv -f "$OUT/$name.png.txt" "$OUT/$name.png.log" "$SIDE/" 2>/dev/null
 }
+if [ "${3:-}" = "r14" ]; then
+  # islands dragged to the screen's sides stand upright; the magnifier near a screen end; Start's default folders
+  shot r14-left-apps-right-status-dark --dark --set "isl1=left:0.5,isl2=right:0.5"
+  shot r14-left-apps-right-status-light --light --set "isl1=left:0.5,isl2=right:0.5"
+  shot r14-left-apps-mag-top-dark --dark --set "isl1=left:0.0,magy=150"
+  shot r14-right-apps-mag-light --light --set "isl1=right:0.5,magy=540"
+  shot r14-bottom-left-apps-mag-dark --dark --set "isl1=bottom:0.0,magx=120"
+  shot r14-top-apps-mag-light --light --set "isl1=top:0.5,magx=960"
+  shot r14-all-left-dark --dark --set "isl0=left:0.15,isl1=left:0.5,isl2=left:0.9"
+  shot r14-start-from-left-dark --dark --panel start --set "isl1=left:0.5,fresh=1"
+  shot r14-quick-from-right-light --light --panel quick --set "isl2=right:0.5"
+  shot r14-calendar-from-right-dark --dark --panel calendar --set "isl2=right:0.5"
+  shot r14-start-default-folders-dark --dark --panel start --set "fresh=1"
+  shot r14-start-default-folders-light --light --panel start --set "fresh=1"
+  exit 0
+fi
 if [ "${3:-}" = "r13" ]; then
   for i in 0 1 2 3 4; do shot "r13-settings-sec$i-dark" --dark --panel settings --set "sec=$i"; done
   shot r13-settings-sec2-moved-light --light --panel settings --set "sec=2,moved=1"

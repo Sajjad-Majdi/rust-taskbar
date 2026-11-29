@@ -119,7 +119,7 @@ impl App {
         let (x, y) = (p.x as f32 + ox, p.y as f32 + oy);
         let b = &self.bars[bar];
         let s = b.mon.scale();
-        if !b.lay.apps_isl.inset(-4.0 * s, -14.0 * s).has(x, y) {
+        if !b.lay.apps_zone(4.0 * s, 14.0 * s).has(x, y) {
             return None;
         }
         let pinned: Vec<(R, String)> = b
@@ -131,12 +131,8 @@ impl App {
                 _ => None,
             })
             .collect();
-        let at = pinned.iter().filter(|(r, _)| r.cx() < x).count();
-        let mark = match (pinned.get(at), pinned.last()) {
-            (Some((r, _)), _) => r.x,
-            (None, Some((r, _))) => r.r(),
-            (None, None) => b.lay.hits.iter().find(|(_, hit)| *hit == Hit::Search).map(|(r, _)| r.r() + 6.5 * s).unwrap_or(b.lay.apps_isl.x + 8.0 * s),
-        };
+        let rects: Vec<R> = pinned.iter().map(|p| p.0).collect();
+        let (at, mark) = b.lay.pin_slot(&rects, x, y, s);
         Some((bar, pinned.get(at).map(|(_, id)| id.clone()), mark))
     }
 
@@ -149,7 +145,8 @@ impl App {
                 let _ = ScreenToClient(h, &mut p);
             }
             let s = self.bars[bar].mon.scale();
-            if self.bars[bar].lay.isl(APPS).inset(-4.0 * s, -14.0 * s).has(p.x as f32 + ox, p.y as f32 + oy) {
+            let z = if self.bars[bar].lay.edge[APPS].vertical() { self.bars[bar].lay.isl(APPS).inset(-14.0 * s, -4.0 * s) } else { self.bars[bar].lay.isl(APPS).inset(-4.0 * s, -14.0 * s) };
+            if z.has(p.x as f32 + ox, p.y as f32 + oy) {
                 self.reveal(bar, APPS);
             }
         }
@@ -192,7 +189,7 @@ impl App {
     pub(super) fn dnd_left(&mut self, bar: usize, id: &str, x: f32, y: f32) -> bool {
         let b = &self.bars[bar];
         let s = b.mon.scale();
-        if b.lay.apps_isl.inset(-6.0 * s, -20.0 * s).has(x, y) || NO_OLE.with(|n| n.borrow().as_deref() == Some(id)) {
+        if b.lay.apps_zone(6.0 * s, 20.0 * s).has(x, y) || NO_OLE.with(|n| n.borrow().as_deref() == Some(id)) {
             return false;
         }
         LEFT.with(|l| *l.borrow_mut() = Some((bar, id.to_string())));

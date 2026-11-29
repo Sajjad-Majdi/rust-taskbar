@@ -38,8 +38,6 @@ pub struct Config {
     pub meter_gpu: bool,
     /// launcher in the middle of the screen (default) or rising from the bar
     pub launcher_center: bool,
-    /// status island bottom-right (default) or top-right (macOS style)
-    pub status_top: bool,
     pub pins: Vec<String>,
     /// the bar's pins were set once (empty on purpose stays empty; only a first run gets the default pins)
     pub pins_set: bool,
@@ -75,14 +73,66 @@ pub struct Config {
     pub old_glass: bool,
     /// the Quick Settings tiles in the user's order (tile names; empty = the default order), six to a page
     pub quick_order: Vec<String>,
-    /// each island (LEFT, APPS, STATUS) where the user dragged it: its centre as a part of the screen's width and
-    /// height (None: its usual place). A moved island stays out, also over a maximized app (Sajjad 2026-11-29)
-    pub isl_pos: [Option<(f32, f32)>; 3],
+    /// each island (LEFT, APPS, STATUS) where the user dragged it: the screen edge it touches and its centre along
+    /// that edge, as a part of the edge's length (None: its usual place in the bottom row). At the left or right
+    /// edge it stands upright (Sajjad 2026-11-30). A moved island stays out, also over a maximized app
+    pub isl_pos: [Option<(Edge, f32)>; 3],
+}
+
+/// The screen edge an island touches. At the left and right edges an island stands upright (its items top to
+/// bottom), like a dock on that wall.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Edge {
+    #[default]
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+impl Edge {
+    pub fn vertical(self) -> bool {
+        matches!(self, Edge::Left | Edge::Right)
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Edge::Bottom => "bottom",
+            Edge::Top => "top",
+            Edge::Left => "left",
+            Edge::Right => "right",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Edge> {
+        [Edge::Bottom, Edge::Top, Edge::Left, Edge::Right].into_iter().find(|e| e.name() == s)
+    }
+    /// The way out of the wall, into the screen: (dx, dy).
+    pub fn out(self) -> (f32, f32) {
+        match self {
+            Edge::Bottom => (0.0, -1.0),
+            Edge::Top => (0.0, 1.0),
+            Edge::Left => (1.0, 0.0),
+            Edge::Right => (-1.0, 0.0),
+        }
+    }
+}
+
+/// Where an island let go at the point (x, y) of a w x h screen goes: the nearest edge, and the point's place
+/// along it (a part of its length). Near the middle of an edge it holds the middle (easy to centre again).
+pub fn snap_to_edge(x: f32, y: f32, w: f32, h: f32) -> (Edge, f32) {
+    let (x, y) = (x.clamp(0.0, w), y.clamp(0.0, h));
+    let d = [(Edge::Bottom, h - y), (Edge::Top, y), (Edge::Left, x), (Edge::Right, w - x)];
+    let edge = d.iter().copied().fold((Edge::Bottom, f32::MAX), |a, b| if b.1 < a.1 { b } else { a }).0;
+    let (at, len) = if edge.vertical() { (y, h) } else { (x, w) };
+    let mut k = (at / len.max(1.0)).clamp(0.0, 1.0);
+    if ((k - 0.5) * len).abs() < 12.0 {
+        k = 0.5;
+    }
+    (edge, k)
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, status_top: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![], isl_pos: [None; 3] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![], isl_pos: [None; 3] }
     }
 }
 
@@ -133,7 +183,6 @@ impl Config {
             meter_ram: v["meter_ram"].as_bool().or(v["meter"].as_bool()).unwrap_or(d.meter_ram),
             meter_gpu: v["meter_gpu"].as_bool().unwrap_or(d.meter_gpu),
             launcher_center: v["launcher"].as_str() != Some("bottom"),
-            status_top: v["status"].as_str() == Some("top-right"),
             pins: v["pins"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             pins_set: v["pins"].is_array(),
             blur: true,
@@ -169,11 +218,21 @@ impl Config {
             quick_order: v["quick_tiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             isl_pos: [0, 1, 2].map(|k| {
                 let p = &v["island_places"][k];
-                Some((p[0].as_f64()? as f32, p[1].as_f64()? as f32)).filter(|(x, y)| (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y))
+                if let (Some(e), Some(at)) = (p["edge"].as_str().and_then(Edge::from_name), p["at"].as_f64()) {
+                    return Some((e, (at as f32).clamp(0.0, 1.0)));
+                }
+                // round 13 (0.4.14) kept the centre anywhere on the screen as [x, y]: it goes to its nearest edge
+                let (x, y) = (p[0].as_f64()? as f32, p[1].as_f64()? as f32);
+                ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then(|| snap_to_edge(x * 1920.0, y * 1080.0, 1920.0, 1080.0))
             }),
         };
         let mut c = c;
         c.blur = c.transp > 0;
+        // before the islands were dragged, the status island could be set to the top right ("status": "top-right"):
+        // it keeps that place, now as an island dragged to the top edge
+        if v["status"].as_str() == Some("top-right") && c.isl_pos[STATUS].is_none() && !c.full {
+            c.isl_pos[STATUS] = Some((Edge::Top, 1.0));
+        }
         c
     }
 
@@ -205,7 +264,6 @@ impl Config {
             "accent": self.accent.map(|a| format!("#{a:06X}")).unwrap_or_else(|| "windows".into()),
             "meter": self.meter, "meter_cpu": self.meter_cpu, "meter_ram": self.meter_ram, "meter_gpu": self.meter_gpu,
             "launcher": if self.launcher_center { "center" } else { "bottom" },
-            "status": if self.status_top { "top-right" } else { "bottom-right" },
             "pins": self.pins, "blur": self.transp > 0, "workspaces": self.workspaces,
             "transparency_pct": self.transp, "colour_strength_pct": self.strength,
             "left": (["workspaces", "desktops", "none"][self.left.min(2) as usize]),
@@ -223,7 +281,7 @@ impl Config {
             v["quick_tiles"] = json!(self.quick_order);
         }
         if self.isl_pos.iter().any(Option::is_some) {
-            v["island_places"] = json!(self.isl_pos.map(|p| p.map(|(x, y)| json!([x, y])).unwrap_or(Value::Null)));
+            v["island_places"] = json!(self.isl_pos.map(|p| p.map(|(e, at)| json!({"edge": e.name(), "at": at})).unwrap_or(Value::Null)));
         }
         v
     }
@@ -501,7 +559,8 @@ impl Config {
 }
 
 /// First run of the Start page (Sajjad 2026-11-30): every installed app the topic list knows, in its topic's folder
-/// (Programming, AI, Chat, ...); a topic with only one app leaves it loose after the folders. Apps the list does not
+/// (Programming, AI, Internet & Chat, Work & Docs, Media & Fun, Tools); a topic with only one app leaves it loose
+/// after the folders. Apps the list does not
 /// know are not pinned (All apps has them).
 pub fn default_start_layout(apps: &[App]) -> (Vec<String>, Vec<(String, Vec<String>)>) {
     let (mut pins, mut loose, mut folders) = (vec![], vec![], vec![]);
@@ -1342,8 +1401,12 @@ pub struct Model {
     /// the AI search sign-ins kept on this PC (both sites can be signed in): (provider "deepseek" | "mistral", what
     /// its row says), read from aiweb when Settings opens and after a sign-in window closes
     pub ai_accounts: Vec<(String, String)>,
-    /// height of the monitor the open panel is on (tall pages fit under a top status area)
+    /// height of the monitor the open panel is on (tall pages fit under a top status area), and its width
     pub scr_h: f32,
+    pub scr_w: f32,
+    /// the screen edge of the island the open page, menu or tooltip belongs to: it opens beside that island,
+    /// toward the middle of the screen
+    pub pop_edge: Edge,
     /// the layout of the app in front (the language list checks it)
     pub kb_hkl: isize,
     /// the mark that was shown before a language change, and when it changed (the marks slide past each other)
@@ -1466,6 +1529,8 @@ impl Model {
             set_dir: 1.0,
             ai_accounts: vec![],
             scr_h: 0.0,
+            scr_w: 0.0,
+            pop_edge: Edge::Bottom,
             kb_hkl: 0,
             kb_anim: None,
             jump: vec![],
@@ -1827,16 +1892,16 @@ mod tests {
     fn config_round_trip() {
         let dir = std::env::temp_dir().join(format!("rtb-bar-cfg-{}", std::process::id()));
         unsafe { std::env::set_var("RTB_DATA_DIR", &dir) };
-        let c = Config { theme: ThemeMode::Light, accent: Some(0x123456), pins: vec!["a".into()], status_top: true, quick_order: vec!["Cast".into(), "Wi-Fi".into()], isl_pos: [None, Some((0.25, 0.5)), None], ..Default::default() };
+        let c = Config { theme: ThemeMode::Light, accent: Some(0x123456), pins: vec!["a".into()], quick_order: vec!["Cast".into(), "Wi-Fi".into()], isl_pos: [None, Some((Edge::Left, 0.25)), Some((Edge::Top, 1.0))], ..Default::default() };
         c.save();
         let (l, found) = Config::load();
         assert!(found);
         assert_eq!(l.theme, ThemeMode::Light);
         assert_eq!(l.accent, Some(0x123456));
         assert_eq!(l.pins, vec!["a".to_string()]);
-        assert!(l.status_top && l.launcher_center);
+        assert!(l.launcher_center);
         assert_eq!(l.quick_order, ["Cast", "Wi-Fi"]);
-        assert_eq!(l.isl_pos, [None, Some((0.25, 0.5)), None]);
+        assert_eq!(l.isl_pos, [None, Some((Edge::Left, 0.25)), Some((Edge::Top, 1.0))]);
         assert_eq!(Config::from_json(&json!({})).isl_pos, [None; 3]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1861,10 +1926,43 @@ mod tests {
         assert!(!l.hide_on_max);
         assert_eq!((l.left, l.left_was), (2, 1), "off, and it comes back with the desktops");
         // island places: saved, read back; none saved = the usual places; nonsense is ignored
-        let c = Config { isl_pos: [None, Some((0.5, 0.05)), Some((0.9, 0.5))], ..Default::default() };
-        assert_eq!(Config::from_json(&c.to_json()).isl_pos, [None, Some((0.5, 0.05)), Some((0.9, 0.5))]);
+        let c = Config { isl_pos: [None, Some((Edge::Top, 0.5)), Some((Edge::Right, 0.4))], ..Default::default() };
+        assert_eq!(Config::from_json(&c.to_json()).isl_pos, [None, Some((Edge::Top, 0.5)), Some((Edge::Right, 0.4))]);
         assert!(Config::default().to_json().get("island_places").is_none());
         assert_eq!(Config::from_json(&json!({"island_places": [[2.0, 0.5], "x", null]})).isl_pos, [None; 3]);
+        assert_eq!(Config::from_json(&json!({"island_places": [{"edge": "middle", "at": 0.5}, {"edge": "left", "at": 7}, null]})).isl_pos, [None, Some((Edge::Left, 1.0)), None]);
+        // a 0.4.14 file: a centre anywhere on the screen goes to its nearest edge
+        let old = Config::from_json(&json!({"island_places": [[0.03, 0.4], [0.5, 0.2], [0.97, 0.9]]}));
+        let near = |p: Option<(Edge, f32)>, e: Edge, at: f32| p.is_some_and(|(pe, pa)| pe == e && (pa - at).abs() < 1e-4);
+        assert!(near(old.isl_pos[0], Edge::Left, 0.4) && near(old.isl_pos[1], Edge::Top, 0.5) && near(old.isl_pos[2], Edge::Right, 0.9), "{:?}", old.isl_pos);
+        // the old "status island at the top" becomes a place at the top edge (not with the full bar), and is saved
+        // that way from then on
+        let top = Config::from_json(&json!({"status": "top-right"}));
+        assert_eq!(top.isl_pos[STATUS], Some((Edge::Top, 1.0)));
+        assert!(top.to_json().get("status").is_none());
+        assert_eq!(Config::from_json(&top.to_json()).isl_pos[STATUS], Some((Edge::Top, 1.0)));
+        assert_eq!(Config::from_json(&json!({"status": "top-right", "bar": "full"})).isl_pos[STATUS], None);
+        assert_eq!(Config::from_json(&json!({"status": "top-right", "island_places": [null, null, {"edge": "left", "at": 0.5}]})).isl_pos[STATUS], Some((Edge::Left, 0.5)));
+        assert_eq!(Config::from_json(&json!({"status": "bottom-right"})).isl_pos[STATUS], None);
+    }
+
+    #[test]
+    fn islands_snap_to_the_nearest_edge() {
+        let (w, h) = (1920.0, 1080.0);
+        assert_eq!(snap_to_edge(30.0, 300.0, w, h), (Edge::Left, 300.0 / h));
+        assert_eq!(snap_to_edge(1900.0, 800.0, w, h), (Edge::Right, 800.0 / h));
+        assert_eq!(snap_to_edge(700.0, 20.0, w, h), (Edge::Top, 700.0 / w));
+        assert_eq!(snap_to_edge(700.0, 1050.0, w, h), (Edge::Bottom, 700.0 / w));
+        // the middle of the screen: the nearest edge still (here the bottom: 1080 is less tall than wide)
+        assert_eq!(snap_to_edge(900.0, 600.0, w, h).0, Edge::Bottom);
+        // the middle of an edge holds a little
+        assert_eq!(snap_to_edge(20.0, 545.0, w, h), (Edge::Left, 0.5));
+        assert_eq!(snap_to_edge(965.0, 1070.0, w, h), (Edge::Bottom, 0.5));
+        // off the screen (dragged past its edge): on the edge, at its end
+        assert_eq!(snap_to_edge(2000.0, 2000.0, w, h).1, 1.0);
+        assert_eq!(snap_to_edge(-50.0, 300.0, w, h), (Edge::Left, 300.0 / h));
+        assert!(Edge::Left.vertical() && Edge::Right.vertical() && !Edge::Top.vertical() && !Edge::Bottom.vertical());
+        assert_eq!(Edge::Left.out(), (1.0, 0.0));
     }
 
     fn apps_for_topics() -> Vec<App> {
@@ -1888,7 +1986,8 @@ mod tests {
         assert!(c.start_defaults(&apps));
         // two or more apps make a folder; a topic with one app leaves it loose after the folders; unknown apps
         // are not pinned
-        assert_eq!(c.start_pins.clone().unwrap(), ["folder:AI", "folder:Programming", "Chrome", "Telegram.TelegramDesktop", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"]);
+        assert_eq!(c.start_pins.clone().unwrap(), ["folder:Programming", "folder:AI", "folder:Internet & Chat", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"]);
+        assert_eq!(c.folder_apps("Internet & Chat"), ["Chrome", "Telegram.TelegramDesktop"]);
         assert_eq!(c.folder_apps("AI"), ["OpenAI.ChatGPT_2p2nqsd0c76g0!App", "Claude_pzs8sxrjxfjjc!Claude"]);
         assert_eq!(c.folder_apps("Programming"), ["Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "Microsoft.VisualStudioCode"]);
         assert!(!c.on_start("com.sajjad.kargah"));
@@ -1925,10 +2024,10 @@ mod tests {
             start_folders: vec![("Mine".into(), vec!["Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into()])],
             ..Default::default()
         };
-        assert_eq!(c.sort_into_folders(&apps), 2);
-        // AI got a folder (two apps); VS Code, Chrome and Telegram are alone in their topics and stay; the user's
+        assert_eq!(c.sort_into_folders(&apps), 4);
+        // AI and Internet & Chat got folders (two apps each); VS Code is alone in its topic and stays; the user's
         // folder keeps Terminal and its place among the others
-        assert_eq!(c.start_pins.clone().unwrap(), ["folder:AI", "Chrome", "com.sajjad.kargah", "folder:Mine", "Microsoft.VisualStudioCode", "Telegram.TelegramDesktop"]);
+        assert_eq!(c.start_pins.clone().unwrap(), ["folder:AI", "folder:Internet & Chat", "com.sajjad.kargah", "folder:Mine", "Microsoft.VisualStudioCode"]);
         assert_eq!(c.folder_apps("Mine"), ["Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"]);
         // once more: nothing left to sort, nothing changes
         let before = (c.start_pins.clone(), c.start_folders.clone());
@@ -1938,9 +2037,9 @@ mod tests {
         c.rename_folder("Mine", "Programming");
         assert_eq!(c.sort_into_folders(&apps), 1);
         assert_eq!(c.folder_apps("Programming"), ["Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "Microsoft.VisualStudioCode"]);
-        assert_eq!(c.start_pins.clone().unwrap(), ["folder:AI", "folder:Programming", "Chrome", "com.sajjad.kargah", "Telegram.TelegramDesktop"]);
+        assert_eq!(c.start_pins.clone().unwrap(), ["folder:Programming", "folder:AI", "folder:Internet & Chat", "com.sajjad.kargah"]);
         // undone with the folder's own action
         c.ungroup("AI");
-        assert_eq!(c.start_pins.clone().unwrap()[..2], ["OpenAI.ChatGPT_2p2nqsd0c76g0!App", "Claude_pzs8sxrjxfjjc!Claude"]);
+        assert_eq!(c.start_pins.clone().unwrap()[1..3], ["OpenAI.ChatGPT_2p2nqsd0c76g0!App", "Claude_pzs8sxrjxfjjc!Claude"]);
     }
 }

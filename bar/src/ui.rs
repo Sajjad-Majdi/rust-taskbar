@@ -42,7 +42,7 @@ pub fn lang_pop_k(m: &Model) -> f32 {
     }
 }
 
-/// What moves on the bar right now: the magnifier (pointer x, strength 0..1) and each island's slide (1 out ..
+/// What moves on the bar right now: the magnifier (the pointer along the apps island, strength 0..1) and each island's slide (1 out ..
 /// 0 slid away into its screen edge, where only a thin handle stays).
 #[derive(Clone, Copy, Debug)]
 pub struct Motion {
@@ -267,6 +267,8 @@ pub struct BarLayout {
     pub bounds: (f32, f32),
     /// one bar across the screen: the islands meet with square ends and no edge lines between them
     pub flat: bool,
+    /// the screen edge each island (LEFT, APPS, STATUS) touches; at the left and right ones it stands upright
+    pub edge: [Edge; 3],
 }
 
 impl BarLayout {
@@ -321,6 +323,62 @@ impl BarLayout {
     pub fn rest_hit(&self, want: Hit) -> Option<R> {
         self.rest_hits.iter().find(|(_, h)| *h == want).map(|(r, _)| *r)
     }
+    /// The pointer's place along island `k` (x in a row, y when it stands upright).
+    pub fn along(&self, k: usize, x: f32, y: f32) -> f32 {
+        if self.edge[k].vertical() { y } else { x }
+    }
+    /// The apps island grown by `along` at its ends and by `cross` at its sides (a drop near it still lands).
+    pub fn apps_zone(&self, along: f32, cross: f32) -> R {
+        if self.edge[APPS].vertical() { self.apps_isl.inset(-cross, -along) } else { self.apps_isl.inset(-along, -cross) }
+    }
+    /// Has the point left the apps island by more than `d` away from its wall (a pin let go there unpins)?
+    pub fn off_apps(&self, x: f32, y: f32, d: f32) -> bool {
+        let a = self.apps_isl;
+        match self.edge[APPS] {
+            Edge::Bottom => y < a.y - d,
+            Edge::Top => y > a.b() + d,
+            Edge::Left => x > a.r() + d,
+            Edge::Right => x < a.x - d,
+        }
+    }
+    /// Where an app let go at (x, y) lands among the bar's pinned tiles `pinned` (their rectangles, in order): the
+    /// place it takes, and the drop mark's place along the island.
+    pub fn pin_slot(&self, pinned: &[R], x: f32, y: f32, s: f32) -> (usize, f32) {
+        let av = self.edge[APPS].vertical();
+        let p = if av { y } else { x };
+        let start = |r: &R| if av { r.y } else { r.x };
+        let mid = |r: &R| if av { r.cy() } else { r.cx() };
+        let end = |r: &R| if av { r.b() } else { r.r() };
+        let at = pinned.iter().filter(|r| mid(r) < p).count();
+        let mark = match (pinned.get(at), pinned.last()) {
+            (Some(r), _) => start(r),
+            (None, Some(r)) => end(r),
+            (None, None) => self.hits.iter().find(|(_, hit)| *hit == Hit::Search).map(|(r, _)| end(r) + 6.5 * s).unwrap_or(start(&self.apps_isl) + 8.0 * s),
+        };
+        (at, mark)
+    }
+    /// A grown app icon of the magnifier: tile `r` of dock item `i` (its side at the island's wall stays put).
+    pub fn mag_icon(&self, r: R, i: usize, s: f32) -> R {
+        let icon = (ICON * s * (self.tile / (TILE * s))).round();
+        let size = (icon * self.mag.get(i).copied().unwrap_or(1.0)).round();
+        let rest = icon_rect(r, self.edge[APPS], icon, s);
+        let (ox, oy) = self.edge[APPS].out();
+        let (cx, cy) = (rest.cx() + ox * (size - icon) / 2.0, rest.cy() + oy * (size - icon) / 2.0);
+        R::new(cx - size / 2.0, cy - size / 2.0, size, size)
+    }
+    /// The apps island's window while the magnifier may work: the island at rest, room for it to lengthen by its
+    /// whole growth either way (near a screen end it grows only inward), and room for the icons to grow away from
+    /// its wall. Made once: nothing about it changes while the magnifier works.
+    pub fn mag_window(&self, s: f32) -> R {
+        let (reach, room, a) = (2.0 * mag_reach(self.tile), (MAG_ROOM * s).ceil(), self.apps_rest);
+        let r = match self.edge[APPS] {
+            Edge::Bottom => R::new(a.x - reach, a.y - room, a.w + 2.0 * reach, a.h + room),
+            Edge::Top => R::new(a.x - reach, a.y, a.w + 2.0 * reach, a.h + room),
+            Edge::Left => R::new(a.x, a.y - reach, a.w + room, a.h + 2.0 * reach),
+            Edge::Right => R::new(a.x - room, a.y - reach, a.w + room, a.h + 2.0 * reach),
+        };
+        R::new(r.x.floor(), r.y.floor(), r.w.ceil(), r.h.ceil())
+    }
 }
 
 /// How far each end of the apps island can move out when the magnifier is at full strength. The tiles' growth
@@ -356,18 +414,35 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let full = m.cfg.full;
     let ih = if full { FULL_H * s } else { ISL_H * s };
     let y = if full { h - ih } else { h - EDGE * s - ih };
+    let e = EDGE * s;
     let pad = 5.0 * s;
     let hw = (HANDLE_W * s).round();
-    // a moved island is always out (it never slides to an edge)
+    // a moved island is always out (it never slides to an edge); it touches its screen edge, and at the left or
+    // right edge it stands upright (Sajjad 2026-11-30)
     let moved = |k: usize| if full { None } else { m.cfg.isl_pos[k] };
+    let edges = [LEFT, APPS, STATUS].map(|k| moved(k).map(|p| p.0).unwrap_or(Edge::Bottom));
+    lay.edge = edges;
+    let vert = |k: usize| edges[k].vertical();
     let fold = [0, 1, 2].map(|k| if moved(k).is_some() { 1.0 } else { mo.fold[k].clamp(0.0, 1.0) });
-    // where a moved island of this size goes: its centre at the saved part of the screen, whole on the screen
+    // where a moved island of this size goes: against its edge, its centre at the saved part of that edge, whole
+    // on the screen
     let place = |r: R, k: usize| -> R {
-        let Some((fx, fy)) = moved(k) else { return r };
-        let e = EDGE * s;
-        let x = (fx * w - r.w / 2.0).clamp(e, (w - e - r.w).max(e)).round();
-        let y = (fy * h - r.h / 2.0).clamp(e, (h - e - r.h).max(e)).round();
-        R::new(x, y, r.w, r.h)
+        let Some((ed, at)) = moved(k) else { return r };
+        if ed.vertical() {
+            let y = (at * h - r.h / 2.0).clamp(e, (h - e - r.h).max(e)).round();
+            let x = if ed == Edge::Left { e } else { w - e - r.w };
+            R::new(x.round(), y, r.w, r.h)
+        } else {
+            let x = (at * w - r.w / 2.0).clamp(e, (w - e - r.w).max(e)).round();
+            let y = if ed == Edge::Top { e } else { h - e - r.h };
+            R::new(x, y.round(), r.w, r.h)
+        }
+    };
+    // the items of island k laid out from (0, 0) go to where the island is
+    let to_island = |hits: &mut Vec<(R, Hit)>, from: usize, at: R| {
+        for (r, _) in hits.iter_mut().skip(from) {
+            *r = R::new(r.x + at.x, r.y + at.y, r.w, r.h);
+        }
     };
     // status island width from its parts
     let (l1, l2) = clock_lines(m);
@@ -382,61 +457,76 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let seps = 4.0 * 7.0 * s;
     // whole pixels everywhere on the bar (sharp text and icons)
     let status_full = (pad * 2.0 + tray_w + meter_w + lang_w + cluster_w + clock_w + gear_w + seps).round();
-    let status_top = m.cfg.status_top && !full;
-    let sy = if status_top { EDGE * s } else { y };
-    let open = place(R::new(w - EDGE * s - status_full, sy, status_full, ih), STATUS);
+    let open = if vert(STATUS) {
+        // upright: the same cells top to bottom, each as tall as it needs
+        let cells = status_cells_v(m, s);
+        let gap = 5.0 * s;
+        let total = (pad * 2.0 + cells.iter().map(|c| c.1).sum::<f32>() + gap * (cells.len() as f32 - 1.0)).round();
+        let open = place(R::new(0.0, 0.0, ih, total), STATUS);
+        let mut cy = open.y + pad;
+        for (hh, ch) in cells {
+            lay.hits.push((R::new(open.x + 4.0 * s, cy.round(), ih - 8.0 * s, ch), hh));
+            cy += ch + gap;
+        }
+        open
+    } else {
+        let open = place(R::new(w - e - status_full, y, status_full, ih), STATUS);
+        let sy = open.y;
+        // the status items, with the island out
+        let mut x = open.x + pad;
+        let cell = |x: f32, cw: f32| R::new(x, sy + 4.0 * s, cw, ih - 8.0 * s);
+        lay.hits.push((cell(x, tray_w), Hit::Tray));
+        x += tray_w + 7.0 * s;
+        if meter_w > 0.0 {
+            lay.hits.push((cell(x, meter_w), Hit::Meter));
+            x += meter_w + 7.0 * s;
+        }
+        lay.hits.push((cell(x, lang_w), Hit::Lang));
+        x += lang_w + 7.0 * s;
+        lay.hits.push((cell(x, cluster_w), Hit::Quick));
+        x += cluster_w;
+        lay.hits.push((cell(x, clock_w), Hit::Clock));
+        x += clock_w + 7.0 * s;
+        lay.hits.push((cell(x, gear_w), Hit::QSettings));
+        open
+    };
     let sy = open.y;
-    // the status items, with the island out
-    let mut x = open.x + pad;
-    let cell = |x: f32, cw: f32| R::new(x, sy + 4.0 * s, cw, ih - 8.0 * s);
-    lay.hits.push((cell(x, tray_w), Hit::Tray));
-    x += tray_w + 7.0 * s;
-    if meter_w > 0.0 {
-        lay.hits.push((cell(x, meter_w), Hit::Meter));
-        x += meter_w + 7.0 * s;
-    }
-    lay.hits.push((cell(x, lang_w), Hit::Lang));
-    x += lang_w + 7.0 * s;
-    lay.hits.push((cell(x, cluster_w), Hit::Quick));
-    x += cluster_w;
-    lay.hits.push((cell(x, clock_w), Hit::Clock));
-    x += clock_w + 7.0 * s;
-    lay.hits.push((cell(x, gear_w), Hit::QSettings));
 
     // the left island: workspaces (names), Windows' desktops (numbers), or nothing; the current one on a plate,
     // a plus at the end. Just turned off, it slides away with what it held
     let left = if m.cfg.left < 2 { Some(m.cfg.left) } else if fold[LEFT] > FOLDED { Some(m.cfg.left_was.min(1)) } else { None };
     let mut ws_open = R::default();
     if let Some(content) = left {
-        let mut wx = EDGE * s + pad;
-        if content == 0 {
-            for (i, wsp) in m.ws.list.iter().enumerate() {
-                let ww = (cv.measure(&wsp.name, 13.0 * s, 600) + 24.0 * s).round();
-                lay.hits.push((R::new(wx, y + 9.0 * s, ww, ih - 18.0 * s), Hit::Workspace(i)));
-                wx += ww + 2.0 * s;
+        let from = lay.hits.len();
+        let names: Vec<String> = if content == 0 { m.ws.list.iter().map(|x| x.name.clone()).collect() } else { m.vdesks.clone() };
+        let item = |i: usize| if content == 0 { Hit::Workspace(i) } else { Hit::Desk(i) };
+        let add = if content == 0 { Hit::WsAdd } else { Hit::DeskAdd };
+        if vert(LEFT) {
+            // upright: one row each, as wide as the island
+            let (cw, ch) = (ih - 12.0 * s, (30.0 * s).round());
+            let mut wy = pad + 2.0 * s;
+            for i in 0..names.len() {
+                lay.hits.push((R::new(6.0 * s, wy, cw, ch), item(i)));
+                wy += ch + 2.0 * s;
             }
-            lay.hits.push((R::new(wx, y + 9.0 * s, 32.0 * s, ih - 18.0 * s), Hit::WsAdd));
+            lay.hits.push((R::new(6.0 * s, wy, cw, ch), add));
+            wy += ch + pad + 2.0 * s;
+            ws_open = R::new(0.0, 0.0, ih, wy.round());
         } else {
-            for (i, d) in m.vdesks.iter().enumerate() {
-                let ww = (cv.measure(d, 13.0 * s, 600) + 22.0 * s).round().max(34.0 * s);
-                lay.hits.push((R::new(wx, y + 9.0 * s, ww, ih - 18.0 * s), Hit::Desk(i)));
+            let mut wx = pad;
+            for (i, n) in names.iter().enumerate() {
+                let ww = if content == 0 { (cv.measure(n, 13.0 * s, 600) + 24.0 * s).round() } else { (cv.measure(n, 13.0 * s, 600) + 22.0 * s).round().max(34.0 * s) };
+                lay.hits.push((R::new(wx, 9.0 * s, ww, ih - 18.0 * s), item(i)));
                 wx += ww + 2.0 * s;
             }
-            lay.hits.push((R::new(wx, y + 9.0 * s, 32.0 * s, ih - 18.0 * s), Hit::DeskAdd));
+            lay.hits.push((R::new(wx, 9.0 * s, 32.0 * s, ih - 18.0 * s), add));
+            wx += 32.0 * s + pad;
+            ws_open = R::new(0.0, 0.0, wx, ih);
         }
-        wx += 32.0 * s + pad;
-        ws_open = R::new(EDGE * s, y, wx - EDGE * s, ih);
-        // moved: the island and its items go to the saved place
-        let to = place(ws_open, LEFT);
-        let (dx, dy) = (to.x - ws_open.x, to.y - ws_open.y);
-        if dx != 0.0 || dy != 0.0 {
-            for (r, hh) in lay.hits.iter_mut() {
-                if hit_island(hh) == Some(LEFT) {
-                    *r = R::new(r.x + dx, r.y + dy, r.w, r.h);
-                }
-            }
-            ws_open = to;
-        }
+        // its usual place at the left end of the bottom row, or where it was dragged
+        let to = if moved(LEFT).is_some() { place(ws_open, LEFT) } else { R::new(e, y, ws_open.w, ih) };
+        to_island(&mut lay.hits, from, to);
+        ws_open = to;
     }
 
     // activities go left of the status island; the apps island keeps clear of where the status island and
@@ -444,39 +534,48 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let acts: Vec<f32> = m.activities.iter().take(3).map(|a| (cv.measure(&activity_label(a), 12.0 * s, 600) + 44.0 * s).min(220.0 * s).round()).collect();
     let acts_w: f32 = acts.iter().map(|pw| pw + 8.0 * s).sum();
     // a moved island leaves the row: it limits the apps island no more
-    let right_limit = if status_top || moved(STATUS).is_some() { w - EDGE * s } else { open.x - 8.0 * s } - acts_w;
+    let right_limit = if moved(STATUS).is_some() { w - e } else { open.x - 8.0 * s } - acts_w;
     let left_limit = if m.cfg.left < 2 && moved(LEFT).is_none() { ws_open.r() } else { 0.0 };
 
     // ONE centre island (Sajjad): [Start][Search icon] | pinned apps | open apps, exactly centred;
     // tiles shrink (never fold) to fit
+    let av = vert(APPS);
     let n = dock.len() as f32;
     let pinned = dock.iter().filter(|d| d.pinned).count();
     let has_div = pinned > 0 && pinned < dock.len();
     let lead = 2.0 * TILE * s + if dock.is_empty() { 0.0 } else { 13.0 * s };
+    // the length of the screen along the apps island
+    let span = if av { h } else { w };
     // full bar: 40 px buttons in its 48 px, like Windows
     let mut tile = if full { (ih - 8.0 * s).min(TILE * s) } else { TILE * s };
     loop {
         let aw = pad * 2.0 + lead * (tile / (TILE * s)) + n * tile + if has_div { 13.0 * s } else { 0.0 };
-        // centred on the screen, or at the left right after the left island (Sajjad 2026-11-29)
-        let ax0 = if m.cfg.apps_left { if left_limit > 0.0 { (left_limit + 8.0 * s).round() } else { (EDGE * s).round() } } else { ((w - aw) / 2.0).round() };
-        let fits = ax0 >= left_limit + 8.0 * s && ax0 + aw <= right_limit;
-        if moved(APPS).is_some() && (aw <= w - 2.0 * EDGE * s || tile <= 30.0 * s) {
-            lay.apps_isl = place(R::new(ax0, y, aw, ih), APPS);
-            break;
-        }
-        if fits || tile <= 30.0 * s {
-            lay.apps_isl = R::new(ax0, y, aw, ih);
-            break;
+        if moved(APPS).is_some() {
+            if aw <= span - 2.0 * e || tile <= 30.0 * s {
+                lay.apps_isl = place(if av { R::new(0.0, 0.0, ih, aw) } else { R::new(0.0, y, aw, ih) }, APPS);
+                break;
+            }
+        } else {
+            // centred on the screen, or at the left right after the left island (Sajjad 2026-11-29)
+            let ax0 = if m.cfg.apps_left { if left_limit > 0.0 { (left_limit + 8.0 * s).round() } else { (EDGE * s).round() } } else { ((w - aw) / 2.0).round() };
+            let fits = ax0 >= left_limit + 8.0 * s && ax0 + aw <= right_limit;
+            if fits || tile <= 30.0 * s {
+                lay.apps_isl = R::new(ax0, y, aw, ih);
+                break;
+            }
         }
         tile -= 1.0 * s;
     }
     lay.tile = tile;
     lay.apps_rest = lay.apps_isl;
+    // where along the island a rectangle starts, and how long it is
+    let a0 = |r: R| if av { r.y } else { r.x };
+    let alen = |r: R| if av { r.h } else { r.w };
     // magnifier (macOS Dock): tiles near the pointer grow (a cosine falloff over MAG_SPAN tiles on each side);
-    // the island widens around its centre and the icons grow upward out of it. Not while the island slides
+    // the island lengthens and the icons grow out of it, away from its wall. Not while the island slides
     let mut scales = vec![1.0f32; dock.len()];
     if let Some((px, k)) = mo.mag.filter(|(_, k)| *k > 0.001 && fold[APPS] >= 0.999) {
-        let mut cx = lay.apps_isl.x + pad + 2.0 * tile + if dock.is_empty() { 0.0 } else { 13.0 * s };
+        let mut cx = a0(lay.apps_isl) + pad + 2.0 * tile + if dock.is_empty() { 0.0 } else { 13.0 * s };
         for (i, sc) in scales.iter_mut().enumerate() {
             if has_div && i == pinned {
                 cx += 13.0 * s;
@@ -485,29 +584,35 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
             cx += tile;
         }
         let extra: f32 = scales.iter().map(|v| (v - 1.0) * tile).sum();
-        // centred apps grow both ways; apps at the left grow to the right (never over the left island)
-        let grow_left = if m.cfg.apps_left { 0.0 } else { extra / 2.0 };
-        lay.apps_isl = R::new((lay.apps_isl.x - grow_left).round(), lay.apps_isl.y, (lay.apps_isl.w + extra).round(), ih);
+        // centred apps grow both ways; apps at the left grow to the right (never over the left island). Near a
+        // screen end the island grows only inward: it never leaves the screen (Sajjad 2026-11-30)
+        let grow_before = if m.cfg.apps_left && moved(APPS).is_none() { 0.0 } else { extra / 2.0 };
+        let len = (alen(lay.apps_isl) + extra).round();
+        let start = (a0(lay.apps_isl) - grow_before).round().clamp(e.min(a0(lay.apps_isl)), (span - e - len).max(e.min(a0(lay.apps_isl))));
+        let r = lay.apps_isl;
+        lay.apps_isl = if av { R::new(r.x, start, r.w, len) } else { R::new(start, r.y, len, r.h) };
         lay.mag_on = extra > 0.0;
     }
-    let ty = lay.apps_isl.y + (ih - tile) / 2.0;
-    let mut tx = lay.apps_isl.x + pad;
-    lay.hits.push((R::new(tx, ty, tile, tile), Hit::Start));
-    tx += tile;
-    lay.hits.push((R::new(tx, ty, tile, tile), Hit::Search));
-    tx += tile;
+    let cross = (ih - tile) / 2.0;
+    let isl = lay.apps_isl;
+    let tile_at = |t: f32, len: f32| if av { R::new(isl.x + cross, t, tile, len) } else { R::new(t, isl.y + cross, len, tile) };
+    let mut t = a0(isl) + pad;
+    lay.hits.push((tile_at(t, tile), Hit::Start));
+    t += tile;
+    lay.hits.push((tile_at(t, tile), Hit::Search));
+    t += tile;
     if !dock.is_empty() {
-        lay.lead_divider_x = Some(tx + 6.5 * s);
-        tx += 13.0 * s;
+        lay.lead_divider_x = Some(t + 6.5 * s);
+        t += 13.0 * s;
     }
     for (i, _) in dock.iter().enumerate() {
         if has_div && i == pinned {
-            lay.divider_x = Some(tx + 6.5 * s);
-            tx += 13.0 * s;
+            lay.divider_x = Some(t + 6.5 * s);
+            t += 13.0 * s;
         }
         let tw = tile * scales[i];
-        lay.hits.push((R::new(tx, ty, tw, tile), Hit::Dock(i)));
-        tx += tw;
+        lay.hits.push((tile_at(t, tw), Hit::Dock(i)));
+        t += tw;
     }
     lay.mag = scales;
     lay.rest = [ws_open, lay.apps_rest, open];
@@ -541,7 +646,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     }
     // the status island; away, a new keyboard language shows in a small island for a moment: it grows from
     // the corner, stays, and goes back into the handle (Sajjad 2026-11-28)
-    let handle = if status_top { R::new(w - hw, 0.0, hw, sy + ih) } else { R::new(w - hw, sy, hw, h - sy) };
+    let handle = R::new(w - hw, sy, hw, h - sy);
     let pk = lang_pop_k(m);
     lay.status_isl = if lay.handle[STATUS] && pk > 0.0 {
         lay.handle[STATUS] = false;
@@ -592,15 +697,81 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         }
     }
 
-    // live activities: pills left of the status island where it is now (bar row)
-    let mut ax = if status_top { w - EDGE * s } else { lay.status_isl.x - 8.0 * s };
+    // live activities: pills left of the status island where it is now (its row); with the status island upright
+    // at a side they stay in the bottom row, clear of it
+    let (mut ax, ay) = match moved(STATUS) {
+        Some((Edge::Right, _)) => (w - e - ih - 8.0 * s, y),
+        Some((Edge::Left, _)) => (w - e, y),
+        Some(_) => (lay.status_isl.x - 8.0 * s, lay.status_isl.y),
+        None => (lay.status_isl.x - 8.0 * s, y),
+    };
     for (i, pw) in acts.iter().enumerate() {
-        let r = R::new(ax - pw, if moved(STATUS).is_some() { lay.status_isl.y } else { y } + 6.0 * s, *pw, ih - 12.0 * s);
+        let r = R::new(ax - pw, ay + 6.0 * s, *pw, ih - 12.0 * s);
         lay.acts.push(r);
         lay.hits.push((r, Hit::Activity(i)));
         ax = r.x - 8.0 * s;
     }
     lay
+}
+
+/// The status island's cells standing upright, top to bottom: (item, height).
+fn status_cells_v(m: &Model, s: f32) -> Vec<(Hit, f32)> {
+    let mut v = vec![(Hit::Tray, 28.0 * s)];
+    let stats = [m.cfg.meter_cpu, m.cfg.meter_ram, m.cfg.meter_gpu].iter().filter(|b| **b).count() as f32;
+    if m.cfg.meter || stats > 0.0 {
+        v.push((Hit::Meter, if m.cfg.meter { 32.0 * s } else { 0.0 } + stats * 34.0 * s));
+    }
+    v.push((Hit::Lang, 30.0 * s));
+    v.push((Hit::Quick, (26.0 * 2.0 + if m.status.battery.present { 32.0 } else { 0.0 } + 6.0) * s));
+    // the time, and under it the month and day (the year is on the calendar page)
+    v.push((Hit::Clock, 40.0 * s));
+    v.push((Hit::QSettings, 32.0 * s));
+    v.into_iter().map(|(h, ch)| (h, ch.round())).collect()
+}
+
+/// "۱۴۰۵/۰۹/۰۷" -> "۰۹/۰۷": the short date of an upright clock.
+fn month_day(jalali: &str) -> String {
+    let parts: Vec<&str> = jalali.split('/').collect();
+    if parts.len() == 3 { format!("{}/{}", parts[1], parts[2]) } else { jalali.to_string() }
+}
+
+/// A net speed in few letters ("1.2 MB/s" -> "1.2M"), for the upright status island.
+fn rate_short(bps: f64) -> String {
+    let r = rtbcore::meter::rate(bps);
+    let mut it = r.split_whitespace();
+    match (it.next(), it.next()) {
+        (Some(v), Some(u)) => format!("{v}{}", u.chars().next().unwrap_or('K')),
+        _ => r,
+    }
+}
+
+/// A short mark at the wall side of `r` (the side its island touches), `along` from the middle along the island:
+/// `len` long, `th` thick, `inset` from the edge (an open app's dot, the accent pill of the app in front).
+pub fn wall_mark(r: R, edge: Edge, along: f32, len: f32, th: f32, inset: f32) -> R {
+    match edge {
+        Edge::Bottom => R::new(r.cx() + along - len / 2.0, r.b() - inset - th / 2.0, len, th),
+        Edge::Top => R::new(r.cx() + along - len / 2.0, r.y + inset - th / 2.0, len, th),
+        Edge::Left => R::new(r.x + inset - th / 2.0, r.cy() + along - len / 2.0, th, len),
+        Edge::Right => R::new(r.r() - inset - th / 2.0, r.cy() + along - len / 2.0, th, len),
+    }
+}
+
+/// Where a page, menu, tooltip or preview of `pw` x `ph` opens from `anchor` (a bar item or island) on an island
+/// at `edge`: beside it toward the middle of the screen, `gap` away, whole on the w x h screen. Pages of the
+/// status island (`right`) line up with its right end in a row at the top or bottom.
+#[allow(clippy::too_many_arguments)]
+pub fn pop_place(anchor: R, pw: f32, ph: f32, w: f32, h: f32, gap: f32, edge: Edge, right: bool, s: f32) -> (f32, f32) {
+    let m = 8.0 * s;
+    let fit_x = |x: f32| x.clamp(m, (w - pw - m).max(m)).round();
+    let fit_y = |y: f32| y.clamp(m, (h - ph - m).max(m)).round();
+    let row_x = if right { anchor.r() - pw } else { anchor.cx() - pw / 2.0 };
+    match edge {
+        Edge::Left => ((anchor.r() + gap).min(w - pw - m).round(), fit_y(anchor.cy() - ph / 2.0)),
+        Edge::Right => ((anchor.x - gap - pw).max(m).round(), fit_y(anchor.cy() - ph / 2.0)),
+        // at the top: under it; at the bottom: above it, or under it when there is no room above
+        Edge::Top => (fit_x(row_x), fit_y(anchor.b() + gap)),
+        Edge::Bottom => (fit_x(row_x), if anchor.y - gap - ph < m { anchor.b() + gap } else { anchor.y - gap - ph }.round()),
+    }
 }
 
 pub fn activity_label(a: &rtbcore::progress::Activity) -> String {
@@ -613,6 +784,13 @@ pub fn activity_label(a: &rtbcore::progress::Activity) -> String {
         State::Done => format!("{} done", a.name),
         State::Failed => format!("{} failed", a.name),
     }
+}
+
+/// An app icon of `px` in its tile `r` on an island at `edge`: in the middle, 2 px away from the wall (the open
+/// marks sit at the wall side).
+fn icon_rect(r: R, edge: Edge, px: f32, s: f32) -> R {
+    let (ox, oy) = edge.out();
+    R::new(r.cx() - px / 2.0 + ox * 2.0 * s, r.cy() - px / 2.0 + oy * 2.0 * s, px, px)
 }
 
 /// A pinned folder's icon: smaller and higher, room for its name below.
@@ -633,21 +811,27 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     let icon_px = (ICON * s * (lay.tile / (TILE * s))).round();
     // one sharp bitmap at the biggest size, drawn smaller for the others
     let big = (icon_px * MAG_MAX).round() as u32;
+    // the icons grow away from the island's wall: their side at the wall stays where it is at rest
+    let (ox, oy) = lay.edge[APPS].out();
+    // a rectangle of `rest` grown to `size`, its wall side kept
+    let grown = |rest: R, size: f32| {
+        let (cx, cy) = (rest.cx() + ox * (size - rest.w) / 2.0, rest.cy() + oy * (size - rest.h) / 2.0);
+        R::new((cx - size / 2.0).round(), (cy - size / 2.0).round(), size, size)
+    };
     for (r, h) in &lay.hits {
         let Hit::Dock(i) = *h else { continue };
         let Some(d) = dock.get(i) else { continue };
         let sc = lay.mag.get(i).copied().unwrap_or(1.0);
         let size = (icon_px * sc).round();
-        let bottom = r.cy() + icon_px / 2.0 - 2.0 * s;
-        let ir = R::new((r.cx() - size / 2.0).round(), (bottom - size).round(), size, size);
-        // a pinned folder: smaller, its name under it (it grows upward from above the name)
+        // the icon at rest: 2 px off the tile's middle away from the wall (the open marks are at the wall)
+        let rest = icon_rect(*r, lay.edge[APPS], icon_px, s);
+        // a pinned folder: smaller, its name under it; it grows from where it is at rest
         let ir = if d.folder {
-            let fw = (size * 0.78).round();
-            let base = folder_icon(R::new(r.cx() - icon_px / 2.0, r.cy() - icon_px / 2.0 - 2.0 * s, icon_px, icon_px), s).b();
-            folder_label(cv, t, &d.name, *r, R::new(ir.x, base - fw, fw, fw), s);
-            R::new((r.cx() - fw / 2.0).round(), (base - fw).round(), fw, fw)
+            let f = folder_icon(rest, s);
+            folder_label(cv, t, &d.name, *r, f, s);
+            grown(f, (size * 0.78).round())
         } else {
-            ir
+            grown(rest, size)
         };
         // an icon out of the magnifier's reach keeps its own 1:1 picture: it looks exactly as it does at rest
         // (drawn smaller from the big picture it changed a little each time the magnifier came and went)
@@ -829,7 +1013,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 if on > 0.001 {
                     cv.fill_round(*r, 13.0 * s, t.accent_soft.a(t.accent_soft.3 * 0.8 * on));
                     let mw = 16.0 * s * on;
-                    cv.fill_round(R::new(r.cx() - mw / 2.0, r.b() - 5.5 * s, mw, 3.0 * s), 1.5 * s, t.accent.a(on));
+                    cv.fill_round(wall_mark(*r, lay.edge[APPS], 0.0, mw, 3.0 * s, 4.0 * s), 1.5 * s, t.accent.a(on));
                 } else if hov(*h) {
                     cv.fill_round(*r, 13.0 * s, t.hover);
                 }
@@ -842,11 +1026,15 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             _ => {}
         }
     }
-    if let Some(dx) = lay.lead_divider_x {
-        cv.line(dx, lay.apps_isl.y + 14.0 * s, dx, lay.apps_isl.b() - 14.0 * s, t.line, 1.0);
-    }
-    if let Some(dx) = lay.divider_x {
-        cv.line(dx, lay.apps_isl.y + 14.0 * s, dx, lay.apps_isl.b() - 14.0 * s, t.line, 1.0);
+    // the lines between Start and the apps, and between the pinned and the open ones (across an upright island)
+    let av = lay.edge[APPS].vertical();
+    let ai = lay.apps_isl;
+    for d in [lay.lead_divider_x, lay.divider_x].into_iter().flatten() {
+        if av {
+            cv.line(ai.x + 14.0 * s, d, ai.r() - 14.0 * s, d, t.line, 1.0);
+        } else {
+            cv.line(d, ai.y + 14.0 * s, d, ai.b() - 14.0 * s, t.line, 1.0);
+        }
     }
     let icon_px = (ICON * s * (lay.tile / (TILE * s))).round() as u32;
     let carried = m.ddrag.clone();
@@ -855,15 +1043,15 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         let d = &dock[i];
         // tiles slide to a new place (a drag, a window that opened or closed); the magnifier moves them itself
         let key = format!("dk:{}:{}", m.bar_i, d.key);
-        // (eased relative to the island: an island that glides carries its tiles at once)
-        let x0 = lay.apps_isl.x;
-        let x = if lay.mag_on {
-            m.fxb.snap(&key, r0.x - x0);
-            r0.x
+        // (eased relative to the island: an island that glides carries its tiles at once; along it, upright too)
+        let (p0, base) = if av { (r0.y, ai.y) } else { (r0.x, ai.x) };
+        let p = if lay.mag_on {
+            m.fxb.snap(&key, p0 - base);
+            p0
         } else {
-            x0 + m.fxb.get(&key, r0.x - x0, 0.16)
+            base + m.fxb.get(&key, p0 - base, 0.16)
         };
-        let rr = R::new(x, r0.y, r0.w, r0.h);
+        let rr = if av { R::new(r0.x, p, r0.w, r0.h) } else { R::new(p, r0.y, r0.w, r0.h) };
         let r = &rr;
         // the carried app is drawn at the pointer (below)
         if carried.as_ref().is_some_and(|c| d.app_id.as_deref() == Some(c.0.as_str())) {
@@ -877,7 +1065,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         if d.attention {
             cv.fill_round(*r, 13.0 * s, t.warn.a(0.20));
         }
-        let ir = R::new(r.cx() - icon_px as f32 / 2.0, r.cy() - icon_px as f32 / 2.0 - 2.0 * s, icon_px as f32, icon_px as f32);
+        let ir = icon_rect(*r, lay.edge[APPS], icon_px as f32, s);
         // a pinned folder: a smaller icon with its name under it
         let ir = if d.folder { folder_icon(ir, s) } else { ir };
         if d.folder {
@@ -896,14 +1084,14 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 }
             }
         }
-        // marks: dim dot = open, accent pill = in front, warm = asks for attention
-        let my = r.b() - 4.0 * s;
+        // marks at the wall side: dim dot = open, accent pill = in front, warm = asks for attention
         if !d.windows.is_empty() {
+            let ed = lay.edge[APPS];
             let (mw, c) = if d.active { (16.0 * s, t.accent) } else if d.attention { (16.0 * s, t.warn) } else { (5.0 * s, t.text3) };
-            cv.fill_round(R::new(r.cx() - mw / 2.0, my - 1.5 * s, mw, 3.0 * s), 1.5 * s, c);
+            cv.fill_round(wall_mark(*r, ed, 0.0, mw, 3.0 * s, 4.0 * s), 1.5 * s, c);
             if d.windows.len() > 1 && !d.active {
-                cv.fill_round(R::new(r.cx() + 4.0 * s, my - 1.5 * s, 3.0 * s, 3.0 * s), 1.5 * s, c);
-                cv.fill_round(R::new(r.cx() - 7.0 * s, my - 1.5 * s, 3.0 * s, 3.0 * s), 1.5 * s, c);
+                cv.fill_round(wall_mark(*r, ed, 5.5 * s, 3.0 * s, 3.0 * s, 4.0 * s), 1.5 * s, c);
+                cv.fill_round(wall_mark(*r, ed, -5.5 * s, 3.0 * s, 3.0 * s, 4.0 * s), 1.5 * s, c);
             }
         }
     }
@@ -915,11 +1103,18 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             _ => None,
         });
         if let Some((r, d)) = found {
-            let cx = px.clamp(lay.apps_isl.x + r.w / 2.0, lay.apps_isl.r() - r.w / 2.0);
-            let rr = R::new(cx - r.w / 2.0, r.y - 2.0 * s, r.w, r.h);
+            // along the island under the pointer, lifted 2 px off the wall
+            let (ox, oy) = lay.edge[APPS].out();
+            let rr = if av {
+                let cy = px.clamp(ai.y + r.h / 2.0, ai.b() - r.h / 2.0);
+                R::new(r.x + ox * 2.0 * s, cy - r.h / 2.0, r.w, r.h)
+            } else {
+                let cx = px.clamp(ai.x + r.w / 2.0, ai.r() - r.w / 2.0);
+                R::new(cx - r.w / 2.0, r.y + oy * 2.0 * s, r.w, r.h)
+            };
             let a = if off { 0.45 } else { 1.0 };
             cv.fill_round(rr, 13.0 * s, t.hover.a(t.hover.3 * 1.6 * a));
-            let ir = R::new((rr.cx() - icon_px as f32 / 2.0).round(), (rr.cy() - icon_px as f32 / 2.0 - 2.0 * s).round(), icon_px as f32, icon_px as f32);
+            let ir = icon_rect(rr, lay.edge[APPS], icon_px as f32, s).snap();
             if let Some(b) = icons.get(cv, m, &d.icon, icon_px) {
                 cv.bitmap(&b, ir, a);
             }
@@ -932,9 +1127,11 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     }
     // a Start page app over the bar: a mark where it lands
     if let Some(x) = m.dock_drop.filter(|_| apps_out) {
-        let mx = lay.apps_isl.x + m.fxb.get(&format!("dockdrop:{}", m.bar_i), x - lay.apps_isl.x, 0.12);
+        let base = if av { ai.y } else { ai.x };
+        let mx = base + m.fxb.get(&format!("dockdrop:{}", m.bar_i), x - base, 0.12);
         let h = lay.tile * 0.62;
-        cv.fill_round(R::new(mx - 1.5 * s, lay.apps_isl.cy() - h / 2.0, 3.0 * s, h), 1.5 * s, t.accent);
+        let mark = if av { R::new(ai.cx() - h / 2.0, mx - 1.5 * s, h, 3.0 * s) } else { R::new(mx - 1.5 * s, ai.cy() - h / 2.0, 3.0 * s, h) };
+        cv.fill_round(mark, 1.5 * s, t.accent);
     }
     }
     // activities
@@ -979,6 +1176,10 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         return;
     }
     bar_glass(cv, t, lay, si, rad.min(si.w / 2.0), s, backdrop, blur);
+    if lay.edge[STATUS].vertical() {
+        draw_status_upright(cv, t, m, lay, s, hover);
+        return;
+    }
     // the language pop grows out of the handle: what is outside it is not drawn yet
     let status_clip = lay.lang_pop && cv.clip_round(si, rad.min(si.w / 2.0));
     let sep = |x: f32| {
@@ -1107,6 +1308,109 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     }
     if status_clip {
         cv.pop_layer();
+    }
+}
+
+/// The status island standing upright at the left or right screen edge: the same items top to bottom, each
+/// short enough for the island's width (the clock in two short lines: the time, then month/day).
+fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, lay: &BarLayout, s: f32, hover: Option<Hit>) {
+    let si = lay.status_isl;
+    let hov = |h: Hit| hover == Some(h);
+    // a line across the island between two cells
+    let sep = |y: f32| cv.line(si.x + 15.0 * s, y, si.r() - 15.0 * s, y, t.line, 1.0);
+    for (r, h) in &lay.hits {
+        let r = *r;
+        if hit_island(h) != Some(STATUS) {
+            continue;
+        }
+        let gap_after = r.b() + 2.5 * s;
+        let plate = |on: bool| {
+            if on {
+                cv.fill_round(r, 12.0 * s, t.hover);
+            }
+        };
+        match h {
+            Hit::QSettings => {
+                let on = m.fxb.get(&format!("pg:gear:{}", m.bar_i), if m.page_on == Some(Hit::QSettings) { 1.0 } else { 0.0 }, 0.16);
+                if on > 0.001 {
+                    cv.fill_round(r, 12.0 * s, t.accent_soft.a(t.accent_soft.3 * 0.8 * on));
+                    let mw = 12.0 * s * on;
+                    cv.fill_round(wall_mark(r, lay.edge[STATUS], 0.0, mw, 2.5 * s, 3.0 * s), 1.25 * s, t.accent.a(on));
+                } else {
+                    plate(hov(*h));
+                }
+                cv.glyph(g::SETTINGS, r, 14.0 * s, t.text);
+            }
+            Hit::Tray => {
+                plate(hov(*h));
+                cv.glyph(g::CHEVRON_UP, r, 11.0 * s, t.text2);
+                sep(gap_after);
+            }
+            Hit::Meter => {
+                plate(hov(*h));
+                let mt = &m.meter;
+                let mut y = r.y;
+                if m.cfg.meter {
+                    let line = |dy: f32, txt: String, c: C| cv.text(&txt, R::new(r.x, y + dy, r.w, 14.0 * s), 9.5 * s, 600, Align::Center, c);
+                    line(2.0 * s, format!("↓{}", rate_short(mt.down)), t.text);
+                    line(16.0 * s, format!("↑{}", rate_short(mt.up)), t.text2);
+                    y += 32.0 * s;
+                }
+                for (on, name, v, c) in [(m.cfg.meter_cpu, "CPU", Some(mt.cpu), t.accent), (m.cfg.meter_ram, "RAM", Some(mt.ram), t.mem), (m.cfg.meter_gpu, "GPU", mt.gpu, t.warn)] {
+                    if !on {
+                        continue;
+                    }
+                    let val = v.map(|v| format!("{:.0}%", v)).unwrap_or_else(|| "–".into());
+                    cv.text(name, R::new(r.x, y + 1.0 * s, r.w, 11.0 * s), 8.5 * s, 600, Align::Center, t.text3);
+                    cv.text(&val, R::new(r.x, y + 11.0 * s, r.w, 13.0 * s), 10.5 * s, 600, Align::Center, t.text);
+                    let rb = R::new(r.cx() - 13.0 * s, y + 26.0 * s, 26.0 * s, 3.0 * s);
+                    cv.fill_round(rb, 1.5 * s, t.track);
+                    cv.fill_round(R::new(rb.x, rb.y, rb.w * (v.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0), rb.h), 1.5 * s, c);
+                    y += 34.0 * s;
+                }
+                sep(gap_after);
+            }
+            Hit::Lang => {
+                plate(hov(*h));
+                let mark = if m.status.kb_mark.is_empty() { "ENG".to_string() } else { m.status.kb_mark.clone() };
+                if mark == "ENG" {
+                    cv.text(&mark, r, 11.0 * s, 600, Align::Center, t.text);
+                } else {
+                    cv.text_mixed(&mark, r, 14.0 * s, 500, Align::Center, t.text);
+                }
+                sep(gap_after);
+            }
+            Hit::Quick => {
+                plate(hov(*h));
+                let st = &m.status;
+                let row = |k: f32| R::new(r.cx() - 8.0 * s, r.y + 3.0 * s + k * 26.0 * s + 3.0 * s, 16.0 * s, 20.0 * s);
+                let net = if !st.wifi_ssid.is_empty() { g::WIFI[((st.wifi_signal as usize) * 4 / 101).min(3)] } else if st.online { g::ETHERNET } else { g::GLOBE };
+                let net_c = if st.online || !st.wifi_ssid.is_empty() { t.text } else { t.text3 };
+                cv.glyph(net, row(0.0), 14.0 * s, net_c);
+                // a VPN or the proxy: the small shield at the network icon's corner
+                if st.proxy_on || st.vpns.iter().any(|v| v.connected) {
+                    let gb = row(0.0);
+                    let sh = (9.0 * s).round();
+                    cv.glyph(g::SHIELD, R::new((gb.r() + 4.0 * s - sh).round(), (gb.b() - 1.0 * s - sh).round(), sh, sh), sh * 0.95, net_c);
+                }
+                let vg = if st.muted { g::MUTE } else { g::VOL[((st.volume as usize) * 4 / 101).min(3)] };
+                cv.glyph(vg, row(1.0), 14.0 * s, t.text);
+                if st.battery.present {
+                    let by = r.y + 3.0 * s + 2.0 * 26.0 * s + 3.0 * s;
+                    battery_shape(cv, t, r.cx() - 11.0 * s, by + 5.0 * s, s, st.battery.percent, st.battery.charging);
+                    cv.text(&format!("{}%", st.battery.percent), R::new(r.x, by + 12.0 * s, r.w, 13.0 * s), 9.5 * s, 500, Align::Center, t.text2);
+                }
+                sep(gap_after);
+            }
+            Hit::Clock => {
+                plate(hov(*h));
+                let (l1, l2) = clock_lines(m);
+                cv.text_mixed(&l1, R::new(r.x, r.cy() - 16.0 * s, r.w, 16.0 * s), 12.5 * s, 600, Align::Center, t.text);
+                cv.text_mixed(&month_day(&l2), R::new(r.x, r.cy() + 1.0 * s, r.w, 14.0 * s), 11.0 * s, 400, Align::Center, t.text2);
+                sep(gap_after);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1871,8 +2175,8 @@ pub fn quick_rect(m: &Model, anchor: R, s: f32) -> R {
     let pw = QW * s;
     let g = quick_grid_at(m, R::new(0.0, 0.0, pw, 0.0), quick_tiles(m).len(), s);
     let ph = quick_h(m, &g, s);
-    let px = anchor.r() - pw;
-    let py = if anchor.y < 200.0 { anchor.b() + 10.0 * s } else { anchor.y - 10.0 * s - ph };
+    let (w, h) = (if m.scr_w > 0.0 { m.scr_w } else { 1e5 }, if m.scr_h > 0.0 { m.scr_h } else { 1e5 });
+    let (px, py) = pop_place(anchor, pw, ph, w, h, 10.0 * s, m.pop_edge, true, s);
     R::new(px, py, pw, ph)
 }
 
@@ -2385,8 +2689,7 @@ pub fn draw_tip(cv: &Canvas, t: &Theme, m: &Model, text: &str, anchor: R, w: f32
     let lines: Vec<&str> = text.lines().collect();
     let tw = lines.iter().map(|l| cv.measure(l, 12.0 * s, 400)).fold(0.0f32, f32::max);
     let (pw, ph) = ((tw + 24.0 * s).round(), (lines.len() as f32 * 18.0 * s + 14.0 * s).round());
-    let px = (anchor.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s).round();
-    let py = if anchor.y - 10.0 * s - ph < 4.0 * s { anchor.b() + 10.0 * s } else { anchor.y - 10.0 * s - ph }.round();
+    let (px, py) = pop_place(anchor, pw, ph, w, if m.scr_h > 0.0 { m.scr_h } else { 1e5 }, 10.0 * s, m.pop_edge, false, s);
     let r = R::new(px, py, pw, ph);
     glass(cv, t, r, 8.0 * s, s, None, true, m.cfg.blur);
     for (i, l) in lines.iter().enumerate() {
@@ -2409,9 +2712,8 @@ pub fn draw_menu(cv: &Canvas, t: &Theme, m: &Model, rows: &[(String, u32, MenuAc
     };
     let pad = 6.0 * s;
     let ph = pad * 2.0 + rows.iter().map(|r| row_h(&r.2)).sum::<f32>().max(rh);
-    let px = (anchor.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s).round();
-    // above its button; below it when the button sits at the top (the status island at the top), never over it
-    let py = if anchor.y - 12.0 * s - ph < 8.0 * s { anchor.b() + 12.0 * s } else { anchor.y - 12.0 * s - ph }.round();
+    // beside its button, toward the middle of the screen (above it in the bottom row), never over it
+    let (px, py) = pop_place(anchor, pw, ph, w, if m.scr_h > 0.0 { m.scr_h } else { 1e5 }, 12.0 * s, m.pop_edge, false, s);
     let panel = R::new(px, py, pw, ph);
     glass(cv, t, panel, 16.0 * s, s, None, true, m.cfg.blur);
     let mut hits = vec![];
@@ -2461,8 +2763,7 @@ pub fn draw_preview(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache
     let title_h = 26.0 * s;
     let pw = pad + n as f32 * (tw + pad);
     let ph = pad + title_h + th + pad;
-    let px = (anchor.cx() - pw / 2.0).clamp(8.0 * s, w - pw - 8.0 * s);
-    let py = anchor.y - 12.0 * s - ph;
+    let (px, py) = pop_place(anchor, pw, ph, w, if m.scr_h > 0.0 { m.scr_h } else { 1e5 }, 12.0 * s, m.pop_edge, false, s);
     let panel = R::new(px, py, pw, ph);
     glass(cv, t, panel, 16.0 * s, s, None, true, m.cfg.blur);
     let mut hits = vec![];
@@ -2572,5 +2873,126 @@ mod tests {
         assert_eq!(activity_label(&a), "AIVA 30%");
         let d = rtbcore::progress::Activity { state: rtbcore::progress::State::Done, ..a.clone() };
         assert_eq!(activity_label(&d), "AIVA done");
+    }
+
+    /// A bar laid out on a 1920 x 1080 screen at 100 %, with `n` pinned apps (None: no graphics device here).
+    fn laid(cfg: Config, n: usize, mag: Option<(f32, f32)>) -> Option<(BarLayout, Vec<DockItem>)> {
+        let dev = Dev::new().ok()?;
+        let cv = Canvas::new(&dev).ok()?;
+        let mut m = Model::new(cfg);
+        m.status.battery.present = true;
+        let dock: Vec<DockItem> = (0..n).map(|i| DockItem { key: format!("k{i}"), name: format!("App {i}"), pinned: true, app_id: Some(format!("a{i}")), ..Default::default() }).collect();
+        let mo = Motion { mag, ..Default::default() };
+        Some((layout_bar(&cv, &m, &dock, 1920.0, 1080.0, 1.0, &mo), dock))
+    }
+    fn inside(outer: R, r: R) -> bool {
+        r.x >= outer.x - 0.5 && r.y >= outer.y - 0.5 && r.r() <= outer.r() + 0.5 && r.b() <= outer.b() + 0.5
+    }
+
+    #[test]
+    fn islands_touch_their_edge_and_stand_upright_at_the_sides() {
+        let (w, h) = (1920.0, 1080.0);
+        for k in [LEFT, APPS, STATUS] {
+            for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+                let mut cfg = Config::default();
+                cfg.isl_pos[k] = Some((edge, 0.5));
+                let Some((l, _)) = laid(cfg, 8, None) else { return };
+                let r = l.isl(k);
+                assert_eq!(l.edge[k], edge);
+                match edge {
+                    Edge::Left => assert_eq!(r.x, EDGE),
+                    Edge::Right => assert_eq!(r.r(), w - EDGE),
+                    Edge::Top => assert_eq!(r.y, EDGE),
+                    Edge::Bottom => assert_eq!(r.b(), h - EDGE),
+                }
+                if edge.vertical() {
+                    assert_eq!(r.w, ISL_H, "island {k} at {edge:?}: as wide as the bar is tall");
+                    assert!(r.h > r.w, "island {k} at {edge:?} stands upright: {r:?}");
+                    assert!((r.cy() - h / 2.0).abs() <= 1.0, "centred on its edge: {r:?}");
+                } else {
+                    assert!((r.cx() - w / 2.0).abs() <= 1.0, "island {k} centred on its edge: {r:?}");
+                }
+                // every item of the island is inside it, and upright ones are stacked top to bottom
+                let items: Vec<R> = l.hits.iter().filter(|(_, hh)| hit_island(hh) == Some(k)).map(|(r, _)| *r).collect();
+                assert!(!items.is_empty());
+                assert!(items.iter().all(|it| inside(r, *it)), "island {k} at {edge:?}: {items:?} in {r:?}");
+                if edge.vertical() {
+                    assert!(items.windows(2).all(|p| p[1].y >= p[0].b() - 0.5), "island {k} at {edge:?} top to bottom: {items:?}");
+                }
+            }
+        }
+        // the status island upright: the clock, the network and the gear all have their own rows
+        let mut cfg = Config::default();
+        cfg.isl_pos[STATUS] = Some((Edge::Right, 0.5));
+        let Some((l, _)) = laid(cfg, 3, None) else { return };
+        for want in [Hit::Tray, Hit::Lang, Hit::Quick, Hit::Clock, Hit::QSettings] {
+            let r = l.hits.iter().find(|(_, hh)| *hh == want).map(|(r, _)| *r).unwrap();
+            assert!(r.w >= ISL_H - 10.0 && r.h >= 26.0, "{want:?} {r:?}");
+        }
+        // the usual bottom row is as before: the apps island centred, the status island at the right end
+        let Some((l, _)) = laid(Config::default(), 8, None) else { return };
+        assert_eq!(l.edge, [Edge::Bottom; 3]);
+        assert!((l.apps_isl.cx() - w / 2.0).abs() <= 1.0);
+        assert_eq!(l.status_isl.r(), w - EDGE);
+        assert_eq!(l.apps_isl.b(), h - EDGE);
+    }
+
+    #[test]
+    fn the_magnifier_stays_on_the_screen_and_grows_away_from_the_wall() {
+        let (w, h) = (1920.0, 1080.0);
+        for (edge, at) in [(Edge::Bottom, 0.0), (Edge::Bottom, 1.0), (Edge::Top, 0.0), (Edge::Left, 0.0), (Edge::Left, 1.0), (Edge::Right, 0.5), (Edge::Right, 1.0)] {
+            let mut cfg = Config::default();
+            cfg.isl_pos[APPS] = Some((edge, at));
+            let Some((rest, _)) = laid(cfg.clone(), 10, None) else { return };
+            // the pointer on each tile in turn
+            for (tr, _) in rest.hits.iter().filter(|(_, hh)| matches!(hh, Hit::Dock(_))) {
+                let p = rest.along(APPS, tr.cx(), tr.cy());
+                let (l, _) = laid(cfg.clone(), 10, Some((p, 1.0))).unwrap();
+                assert!(l.mag_on);
+                let a = l.apps_isl;
+                assert!(a.x >= EDGE - 0.5 && a.y >= EDGE - 0.5 && a.r() <= w - EDGE + 0.5 && a.b() <= h - EDGE + 0.5, "{edge:?} {at}: the grown island {a:?} leaves the screen");
+                // the island's window (made once, at rest) holds the grown island and every grown icon
+                let win = rest.mag_window(1.0);
+                let win = R::new(win.x.max(0.0), win.y.max(0.0), win.r().min(w) - win.x.max(0.0), win.b().min(h) - win.y.max(0.0));
+                assert!(inside(win, a), "{edge:?} {at}: {a:?} outside its window {win:?}");
+                for (r, hh) in &l.hits {
+                    let Hit::Dock(i) = hh else { continue };
+                    let g = l.mag_icon(*r, *i, 1.0);
+                    assert!(inside(win, g), "{edge:?} {at}: icon {g:?} outside {win:?}");
+                    // its wall side stays where it is at rest
+                    let base = icon_rect(*r, edge, (ICON * (l.tile / TILE)).round(), 1.0);
+                    match edge {
+                        Edge::Bottom => assert!((g.b() - base.b()).abs() < 1.0),
+                        Edge::Top => assert!((g.y - base.y).abs() < 1.0),
+                        Edge::Left => assert!((g.x - base.x).abs() < 1.0),
+                        Edge::Right => assert!((g.r() - base.r()).abs() < 1.0),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pages_open_beside_their_island() {
+        let (w, h, s) = (1920.0, 1080.0, 1.0);
+        // upright at the left: to its right, centred on it, whole on the screen
+        let a = R::new(8.0, 400.0, 54.0, 300.0);
+        assert_eq!(pop_place(a, 300.0, 200.0, w, h, 10.0, Edge::Left, false, s), (72.0, 450.0));
+        // at the right, near the bottom: to its left, pushed up onto the screen
+        let a = R::new(1858.0, 900.0, 54.0, 170.0);
+        assert_eq!(pop_place(a, 300.0, 400.0, w, h, 10.0, Edge::Right, false, s), (1548.0, 672.0));
+        // in the bottom row: above it; at the top: under it; the status island's pages line up with its right end
+        let a = R::new(1500.0, 1018.0, 400.0, 54.0);
+        assert_eq!(pop_place(a, 336.0, 300.0, w, h, 10.0, Edge::Bottom, true, s), (1564.0, 708.0));
+        let a = R::new(1500.0, 8.0, 400.0, 54.0);
+        assert_eq!(pop_place(a, 336.0, 300.0, w, h, 10.0, Edge::Top, true, s), (1564.0, 72.0));
+        // a menu at the screen's corner never leaves it
+        let a = R::new(0.0, 1018.0, 40.0, 40.0);
+        assert_eq!(pop_place(a, 200.0, 100.0, w, h, 12.0, Edge::Bottom, false, s).0, 8.0);
+        // the open marks sit at the wall side of a tile
+        let t = R::new(100.0, 100.0, 44.0, 44.0);
+        assert_eq!(wall_mark(t, Edge::Bottom, 0.0, 16.0, 3.0, 4.0), R::new(114.0, 138.5, 16.0, 3.0));
+        assert_eq!(wall_mark(t, Edge::Left, 0.0, 16.0, 3.0, 4.0), R::new(102.5, 114.0, 3.0, 16.0));
+        assert_eq!(wall_mark(t, Edge::Right, 5.5, 3.0, 3.0, 4.0).x, 138.5);
     }
 }

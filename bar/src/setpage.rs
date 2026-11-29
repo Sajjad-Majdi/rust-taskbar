@@ -129,7 +129,6 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
             rows: vec![
                 Row::Seg(0xE8A1, "Bar".into(), two((0xE8A1, "Islands"), (0xE7FB, "Full width"), 35), c.full as usize, "bar".into()),
                 Row::Seg(g::APPS, "Apps".into(), two((0xE8E3, "Centre"), (0xE8E4, "Left"), 36), c.apps_left as usize, "apps".into()),
-                Row::Seg(0xE823, "Status island".into(), two((0xE74B, "Bottom"), (0xE74A, "Top"), 5), c.status_top as usize, "status".into()),
                 // what the left island holds, or no left island (it comes back with what it held)
                 Row::Seg(0xE7C4, "Left island".into(), vec![(0xE8FD, "Workspaces", Hit::SetOpt(12, 0)), (0xE7C4, "Desktops", Hit::SetOpt(12, 1)), (0xE711, "Off", Hit::SetOpt(30, 2))], c.left.min(2) as usize, "left".into()),
                 Row::Seg(g::SEARCH, "Search opens".into(), two((0xE740, "Centre"), (0xE74B, "Bottom"), 4), if c.launcher_center { 0 } else { 1 }, "search".into()),
@@ -536,7 +535,7 @@ mod tests {
         assert_eq!(page(&m, 2)[0].rows.len(), 2);
         // Island places shows only once an island was dragged (not on the full-width bar)
         assert_eq!(page(&m, 2)[1].rows.len(), 1);
-        m.cfg.isl_pos[APPS] = Some((0.5, 0.1));
+        m.cfg.isl_pos[APPS] = Some((crate::model::Edge::Top, 0.5));
         assert_eq!(page(&m, 2)[0].rows.len(), 3);
         m.cfg.full = true;
         assert_eq!(page(&m, 2)[0].rows.len(), 2);

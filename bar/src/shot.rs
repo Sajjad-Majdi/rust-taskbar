@@ -132,11 +132,13 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "pinpath" => m.cfg.pins.insert(1.min(m.cfg.pins.len()), format!("{PATH_PIN}{v}")),
             "strength" => m.cfg.strength = n as u8,
             "left" => m.cfg.left = n as u8,
-            "top" => m.cfg.status_top = n > 0.0,
-            // an island dragged to a place: "isl0" / "isl1" / "isl2" = "x:y" (its centre, parts of the screen)
+            // the status island dragged to the top edge (the old "status at the top" setting)
+            "top" => m.cfg.isl_pos[STATUS] = (n > 0.0).then_some((Edge::Top, 1.0)),
+            // an island dragged to a screen edge: "isl0" / "isl1" / "isl2" = "edge:at" (left:0.5 = the middle of the
+            // left edge; at = its centre along the edge, a part of its length)
             "isl0" | "isl1" | "isl2" => {
                 let k = (k.as_bytes()[3] - b'0') as usize;
-                m.cfg.isl_pos[k] = v.split_once(':').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
+                m.cfg.isl_pos[k] = v.split_once(':').and_then(|(e, at)| Some((Edge::from_name(e)?, at.parse::<f32>().ok()?.clamp(0.0, 1.0))));
             }
             // islands hidden at their edge: fold (old name) / svis = status, lvis = left, avis = apps; max = a
             // maximized app (all away); foldk = how far out every hidden one is (0 away .. 1 out)
@@ -153,7 +155,8 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "cpu" => m.cfg.meter_cpu = n > 0.0,
             "ram" => m.cfg.meter_ram = n > 0.0,
             "gpu" => m.cfg.meter_gpu = n > 0.0,
-            "magx" => mo.mag = Some((n * o.scale, 1.0)),
+            // the magnifier with the pointer at x (a row) / y (an upright apps island), in 100 % pixels
+            "magx" | "magy" => mo.mag = Some((n * o.scale, 1.0)),
             "desks" => m.vdesks = (1..=(n as usize).max(1)).map(|i| i.to_string()).collect(),
             // the Settings window: the open section; a signed-in AI search account (a Persian test name); an island
             // dragged away (the Reset row); islands kept over a maximized app
@@ -167,7 +170,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             }
             // aifail=1: AI search did not answer (its one plain line under "Ask AI"); 2: nobody signed in
             "aifail" => ai_fail = n as u8,
-            "moved" => m.cfg.isl_pos[APPS] = (n > 0.0).then_some((0.5, 0.2)),
+            "moved" => m.cfg.isl_pos[APPS] = (n > 0.0).then_some((Edge::Top, 0.5)),
             "keep" => m.cfg.hide_on_max = n <= 0.0,
             // VPN tiles as if these apps were here (nothing is read or switched): Windscribe on, OpenVPN
             // connecting, WireGuard (opens its app), NordVPN off; "vpn=2" puts the VPN tiles on the first page
@@ -235,6 +238,17 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     let monitor = None; // a shot shows every window on its one bar
     let dock = dock(&m.cfg.pins, &m.apps, &m.windows, m.fg, monitor);
     let lay = layout_bar(&cv, &m, &dock, w as f32, h as f32, s, &mo);
+    // a page opens beside the island it belongs to (as the live bar does)
+    m.scr_w = w as f32;
+    m.scr_h = h as f32;
+    let p = o.panel.as_str();
+    m.pop_edge = if p.starts_with("quick") || p.starts_with("tray") || p.starts_with("calendar") || p.starts_with("tip") {
+        lay.edge[STATUS]
+    } else if p == "wsmenu" {
+        lay.edge[LEFT]
+    } else {
+        lay.edge[APPS]
+    };
     unsafe {
         cv.dc.BeginDraw();
         cv.bitmap(&back_bmp, R::new(0.0, 0.0, w as f32, h as f32), 1.0);
@@ -255,7 +269,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         }
         match o.panel.as_str() {
             "launcher" | "search" => {
-                let _ = draw_launcher(&cv, &t, &mut m, &mut icons, w as f32, h as f32, s, lay.apps_isl.y, Some(&blurred));
+                let _ = draw_launcher(&cv, &t, &mut m, &mut icons, w as f32, h as f32, s, if lay.edge[APPS] == Edge::Bottom { lay.apps_isl.y } else { h as f32 }, Some(&blurred));
             }
             "start" | "start-all" | "start-letters" | "start-power" | "start-menu" | "start-search" | "start-search-centre" | "start-folder" | "start-folders" | "start-drag-gap" | "start-drag-row" | "start-drag-merge" | "start-drag-folder" | "start-drag-out" => {
                 // a carried tile (pictures of the drop marks): gap/row = between two tiles, merge = on a tile,

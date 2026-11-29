@@ -12,108 +12,93 @@
 //! The first folder that knows an app takes it.
 use crate::apps::App;
 
-pub const INTERNET: &str = "Internet";
 pub const PROGRAMMING: &str = "Programming";
 pub const AI: &str = "AI";
-pub const CHAT: &str = "Chat";
-pub const OFFICE: &str = "Office";
-pub const MEDIA: &str = "Media";
+pub const INTERNET_CHAT: &str = "Internet & Chat";
+pub const WORK_DOCS: &str = "Work & Docs";
+pub const MEDIA_FUN: &str = "Media & Fun";
 pub const TOOLS: &str = "Tools";
-pub const NETWORK: &str = "Network";
-pub const GAMES: &str = "Games";
 
-/// The folders, in the order they take on the Start page, with the keys of their apps.
+/// The six folders (Sajjad 2026-11-30: exactly these, in this order), with the keys of their apps. Browsers, chat
+/// apps and VPN apps go together; games go with media; remote-desktop apps are tools.
 pub const FOLDERS: &[(&str, &[&str])] = &[
     (
-        INTERNET,
+        PROGRAMMING,
         &[
-            "x:chrome.exe", "Google Chrome", "x:msedge.exe", "Microsoft Edge", "x:firefox.exe", "Mozilla Firefox", "Firefox", "x:opera.exe", "Opera",
-            "Opera GX", "x:brave.exe", "Brave", "x:vivaldi.exe", "Vivaldi", "Tor Browser", "x:zen.exe", "Zen Browser", "Arc", "Yandex", "x:browser.exe", "Waterfox", "LibreWolf",
-            "Thorium", "Chromium", "x:qbittorrent.exe", "qBittorrent", "uTorrent", "BitTorrent", "x:filezilla.exe", "FileZilla", "Free Download Manager", "x:fdm.exe",
+            "Visual Studio Code", "x:code.exe", "i:Microsoft.VisualStudioCode", "Visual Studio Code - Insiders", "Visual Studio", "x:devenv.exe", "Cursor",
+            "x:cursor.exe", "Windsurf", "Antigravity", "Qoder", "Kiro", "Trae", "ZCode", "Zed", "IntelliJ IDEA", "PyCharm", "WebStorm", "CLion", "Rider", "GoLand",
+            "PhpStorm", "RubyMine", "DataGrip", "DataSpell", "RustRover", "Fleet", "JetBrains Toolbox", "Android Studio", "x:studio64.exe", "Eclipse", "x:eclipse.exe",
+            "NetBeans", "Apache NetBeans", "Sublime Text", "x:sublime_text.exe", "Notepad++", "x:notepad++.exe", "=Git Bash", "GitHub Desktop", "Sourcetree",
+            "GitKraken", "Fork", "=Terminal", "i:Microsoft.WindowsTerminal", "Windows Terminal", "=Windows PowerShell", "PowerShell 7", "=PowerShell", "x:pwsh.exe",
+            "=Command Prompt", "Python", "Node.js", "Docker Desktop", "x:docker desktop.exe", "Postman", "x:postman.exe", "Insomnia", "Bruno", "=WSL", "Ubuntu",
+            "Debian", "Kali Linux", "MATLAB", "RStudio", "Anaconda Navigator", "Anaconda Prompt", "Jupyter Notebook", "Spyder", "Unity Hub", "Unity", "Godot",
+            "Unreal Engine", "Epic Games Launcher (Unreal)", "Qt Creator", "Arduino IDE", "Code::Blocks", "DBeaver", "MySQL Workbench", "pgAdmin 4", "HeidiSQL",
+            "SQL Server Management Studio", "Azure Data Studio", "MongoDB Compass", "VirtualBox", "Oracle VM VirtualBox", "VMware Workstation", "PuTTY", "x:putty.exe",
+            "WinSCP", "MobaXterm", "Termius", "Wireshark", "Advanced IP Scanner",
         ],
     ),
     (
         AI,
         &[
-            "ChatGPT", "i:OpenAI.", "Codex", "=Claude", "i:Claude_", "i:com.squirrel.AnthropicClaude", "x:claude.exe", "Copilot", "i:Microsoft.Copilot", "Microsoft Copilot",
-            "Gemini", "i:com.google.gemini", "Perplexity", "LM Studio", "x:lm studio.exe", "Ollama", "x:ollama app.exe", "Jan", "GPT4All", "Msty", "AnythingLLM", "Unsloth",
-            "DeepSeek", "Grok", "Poe", "Le Chat", "Mistral", "Cline", "OpenCode", "MiniMax Hub", "WorkBuddy AI", "OpenClaw Companion", "Kimi", "Qwen", "Doubao", "Pinokio",
-            "ComfyUI", "Stability Matrix", "Upscayl", "Krea", "Midjourney",
+            "ChatGPT", "i:OpenAI.", "Codex", "=Claude", "i:Claude_", "i:com.squirrel.AnthropicClaude", "x:claude.exe", "Copilot", "i:Microsoft.Copilot",
+            "Microsoft Copilot", "Gemini", "i:com.google.gemini", "Perplexity", "LM Studio", "x:lm studio.exe", "Ollama", "x:ollama app.exe", "Jan", "GPT4All", "Msty",
+            "AnythingLLM", "Unsloth", "DeepSeek", "Grok", "Poe", "Le Chat", "Mistral", "Cline", "OpenCode", "MiniMax Hub", "WorkBuddy AI", "OpenClaw Companion", "Kimi",
+            "Qwen", "Doubao", "Pinokio", "ComfyUI", "Stability Matrix", "Upscayl", "Krea", "Midjourney",
         ],
     ),
     (
-        PROGRAMMING,
+        INTERNET_CHAT,
         &[
-            "Visual Studio Code", "x:code.exe", "i:Microsoft.VisualStudioCode", "Visual Studio Code - Insiders", "Visual Studio", "x:devenv.exe", "Cursor", "x:cursor.exe", "Windsurf", "Antigravity", "Qoder", "Kiro",
-            "Trae", "ZCode", "Zed", "IntelliJ IDEA", "PyCharm", "WebStorm", "CLion", "Rider", "GoLand", "PhpStorm", "RubyMine", "DataGrip", "DataSpell", "RustRover", "Fleet",
-            "JetBrains Toolbox", "Android Studio", "x:studio64.exe", "Eclipse", "x:eclipse.exe", "NetBeans", "Apache NetBeans", "Sublime Text", "x:sublime_text.exe",
-            "Notepad++", "x:notepad++.exe", "=Git Bash", "GitHub Desktop", "Sourcetree", "GitKraken", "Fork", "=Terminal",
-            "i:Microsoft.WindowsTerminal", "Windows Terminal", "=Windows PowerShell", "PowerShell 7", "=PowerShell", "x:pwsh.exe", "=Command Prompt", "Python",
-            "Node.js", "Docker Desktop", "x:docker desktop.exe", "Postman", "x:postman.exe", "Insomnia", "Bruno", "=WSL", "Ubuntu", "Debian", "Kali Linux", "MATLAB", "RStudio", "Anaconda Navigator", "Anaconda Prompt", "Jupyter Notebook", "Spyder", "Unity Hub", "Unity", "Godot",
-            "Unreal Engine", "Epic Games Launcher (Unreal)", "Qt Creator", "Arduino IDE", "Code::Blocks", "DBeaver", "MySQL Workbench", "pgAdmin 4", "HeidiSQL",
-            "SQL Server Management Studio", "Azure Data Studio", "MongoDB Compass", "VirtualBox", "Oracle VM VirtualBox", "VMware Workstation",
-        ],
-    ),
-    (
-        CHAT,
-        &[
+            "x:chrome.exe", "Google Chrome", "x:msedge.exe", "Microsoft Edge", "x:firefox.exe", "Mozilla Firefox", "Firefox", "x:opera.exe", "Opera", "Opera GX",
+            "x:brave.exe", "Brave", "x:vivaldi.exe", "Vivaldi", "Tor Browser", "x:zen.exe", "Zen Browser", "Arc", "Yandex", "x:browser.exe", "Waterfox", "LibreWolf",
+            "Thorium", "Chromium", "x:qbittorrent.exe", "qBittorrent", "uTorrent", "BitTorrent", "x:filezilla.exe", "FileZilla", "Free Download Manager", "x:fdm.exe",
             "x:telegram.exe", "i:Telegram.TelegramDesktop", "Telegram", "Telegram Desktop", "Telegram Web", "WhatsApp", "i:5319275A.WhatsAppDesktop", "x:whatsapp.exe",
             "Discord", "x:discord.exe", "Microsoft Teams", "i:MSTeams", "Teams", "Zoom", "Zoom Workplace", "x:zoom.exe", "Skype", "Slack", "x:slack.exe", "Signal",
             "Viber", "Messenger", "Instagram", "LINE", "WeChat", "Element", "Bale", "Bale Web", "Eitaa", "Eitaa Web", "Rubika", "Soroush", "Soroush Plus", "Google Meet",
-            "Mail", "Thunderbird", "x:thunderbird.exe", "Phone Link", "i:Microsoft.YourPhone",
+            "Mail", "Thunderbird", "x:thunderbird.exe", "Phone Link", "i:Microsoft.YourPhone", "v2rayN", "x:v2rayn.exe", "NekoRay", "Nekobox", "Hiddify", "Clash Verge",
+            "Clash for Windows", "Clash", "Windscribe", "x:windscribe.exe", "OpenVPN GUI", "OpenVPN Connect", "OpenVPN", "WireGuard", "x:wireguard.exe",
+            "Cloudflare WARP", "1.1.1.1", "Proton VPN", "ProtonVPN", "NordVPN", "ExpressVPN", "Surfshark", "Mullvad VPN", "Psiphon", "x:psiphon3.exe", "Outline",
+            "Lantern", "Cisco AnyConnect Secure Mobility Client", "Cisco Secure Client", "FortiClient", "Tailscale", "ZeroTier", "Speedtest",
         ],
     ),
     (
-        OFFICE,
+        WORK_DOCS,
         &[
             "=Word", "i:Microsoft.Office.WINWORD", "x:winword.exe", "=Excel", "i:Microsoft.Office.EXCEL", "x:excel.exe", "=PowerPoint", "i:Microsoft.Office.POWERPNT",
             "x:powerpnt.exe", "=Outlook", "i:Microsoft.OutlookForWindows", "i:Microsoft.Office.OUTLOOK", "x:outlook.exe", "OneNote", "i:Microsoft.Office.ONENOTE",
-            "x:onenote.exe", "=Access", "=Publisher", "Microsoft 365", "Microsoft 365 Copilot", "=Notepad", "i:Microsoft.WindowsNotepad", "x:notepad.exe", "Sticky Notes",
-            "i:Microsoft.MicrosoftStickyNotes", "Microsoft To Do", "i:Microsoft.Todos", "Notion", "Obsidian", "Evernote", "Joplin", "Logseq", "Typora", "Adobe Acrobat",
-            "Adobe Acrobat Reader", "Acrobat Reader", "x:acrobat.exe", "Foxit PDF Reader", "Foxit PDF Editor", "SumatraPDF", "PDF-XChange Editor", "LibreOffice",
-            "LibreOffice Writer", "LibreOffice Calc", "LibreOffice Impress", "WPS Office", "OnlyOffice", "ONLYOFFICE", "Zotero", "Mendeley Reference Manager", "TeXworks",
-            "TeXstudio", "MiKTeX Console", "Overleaf", "Calendar", "Google Drive", "Dropbox",
+            "x:onenote.exe", "=Access", "=Publisher", "Microsoft 365", "Microsoft 365 Copilot", "=Notepad", "i:Microsoft.WindowsNotepad", "x:notepad.exe",
+            "Sticky Notes", "i:Microsoft.MicrosoftStickyNotes", "Microsoft To Do", "i:Microsoft.Todos", "Notion", "Obsidian", "Evernote", "Joplin", "Logseq", "Typora",
+            "Adobe Acrobat", "Adobe Acrobat Reader", "Acrobat Reader", "x:acrobat.exe", "Foxit PDF Reader", "Foxit PDF Editor", "SumatraPDF", "PDF-XChange Editor",
+            "LibreOffice", "LibreOffice Writer", "LibreOffice Calc", "LibreOffice Impress", "WPS Office", "OnlyOffice", "ONLYOFFICE", "Zotero",
+            "Mendeley Reference Manager", "TeXworks", "TeXstudio", "MiKTeX Console", "Overleaf", "Calendar", "Google Drive", "Dropbox",
         ],
     ),
     (
-        MEDIA,
+        MEDIA_FUN,
         &[
-            "VLC media player", "x:vlc.exe", "PotPlayer", "MPC-HC", "MPC-BE", "KMPlayer", "GOM Player", "Spotify", "x:spotify.exe", "=Photos", "i:Microsoft.Windows.Photos",
-            "=Media Player", "i:Microsoft.ZuneMusic", "Movies & TV", "Films & TV", "i:Microsoft.ZuneVideo", "=Paint",
-            "i:Microsoft.Paint", "Paint 3D", "Paint.NET", "Adobe Photoshop", "Photoshop", "Adobe Lightroom", "Adobe Lightroom Classic", "Adobe Premiere Pro", "Adobe After Effects",
-            "Adobe Illustrator", "Adobe Audition", "GIMP", "Krita", "Inkscape", "Blender", "OBS Studio", "x:obs64.exe", "CapCut", "DaVinci Resolve", "Audacity", "x:audacity.exe",
-            "Microsoft Clipchamp", "Clipchamp", "i:Clipchamp.Clipchamp", "=Camera", "i:Microsoft.WindowsCamera", "Sound Recorder", "i:Microsoft.WindowsSoundRecorder",
-            "Voice Recorder", "HandBrake", "Figma", "Canva", "foobar2000", "AIMP", "MusicBee", "iTunes", "Apple Music", "Kdenlive", "Shotcut", "ShareX", "IrfanView", "XnView MP",
-            "FastStone Image Viewer", "ImageGlass", "Affinity Photo", "Affinity Designer", "CorelDRAW",
+            "VLC media player", "x:vlc.exe", "PotPlayer", "MPC-HC", "MPC-BE", "KMPlayer", "GOM Player", "Spotify", "x:spotify.exe", "=Photos",
+            "i:Microsoft.Windows.Photos", "=Media Player", "i:Microsoft.ZuneMusic", "Movies & TV", "Films & TV", "i:Microsoft.ZuneVideo", "=Paint", "i:Microsoft.Paint",
+            "Paint 3D", "Paint.NET", "Adobe Photoshop", "Photoshop", "Adobe Lightroom", "Adobe Lightroom Classic", "Adobe Premiere Pro", "Adobe After Effects",
+            "Adobe Illustrator", "Adobe Audition", "GIMP", "Krita", "Inkscape", "Blender", "OBS Studio", "x:obs64.exe", "CapCut", "DaVinci Resolve", "Audacity",
+            "x:audacity.exe", "Microsoft Clipchamp", "Clipchamp", "i:Clipchamp.Clipchamp", "=Camera", "i:Microsoft.WindowsCamera", "Sound Recorder",
+            "i:Microsoft.WindowsSoundRecorder", "Voice Recorder", "HandBrake", "Figma", "Canva", "foobar2000", "AIMP", "MusicBee", "iTunes", "Apple Music", "Kdenlive",
+            "Shotcut", "ShareX", "IrfanView", "XnView MP", "FastStone Image Viewer", "ImageGlass", "Affinity Photo", "Affinity Designer", "CorelDRAW", "Steam",
+            "x:steam.exe", "Epic Games Launcher", "x:epicgameslauncher.exe", "=Xbox", "i:Microsoft.GamingApp", "i:Microsoft.XboxApp", "Game Bar",
+            "i:Microsoft.XboxGamingOverlay", "Battle.net", "EA", "EA app", "Ubisoft Connect", "GOG GALAXY", "GOG Galaxy", "Riot Client", "League of Legends", "VALORANT",
+            "Minecraft Launcher", "Minecraft", "Roblox Player", "Rockstar Games Launcher", "Solitaire & Casual Games", "Microsoft Solitaire Collection",
+            "i:Microsoft.MicrosoftSolitaireCollection", "Playnite", "Heroic Games Launcher", "Amazon Games", "itch",
         ],
     ),
     (
         TOOLS,
         &[
             "=File Explorer", "i:Microsoft.Windows.Explorer", "=Settings", "i:windows.immersivecontrolpanel", "=Control Panel", "i:Microsoft.Windows.ControlPanel",
-            "Task Manager", "x:taskmgr.exe", "=Calculator", "i:Microsoft.WindowsCalculator", "Snipping Tool", "i:Microsoft.ScreenSketch", "=Clock", "i:Microsoft.WindowsAlarms",
-            "Microsoft Store", "i:Microsoft.WindowsStore", "Windows Security", "i:Microsoft.SecHealthUI", "Rust File Explorer", "Rust Task Manager", "Rust Seek & Date", "7-Zip File Manager", "7-Zip", "x:7zfm.exe", "WinRAR",
-            "x:winrar.exe", "PeaZip", "Bandizip", "NanaZip", "Internet Download Manager", "x:idman.exe", "Everything", "x:everything.exe", "PowerToys", "Process Explorer",
-            "Revo Uninstaller", "CCleaner", "Rufus", "CrystalDiskInfo", "CPU-Z", "HWiNFO", "Ditto", "AutoHotkey",
-        ],
-    ),
-    (
-        NETWORK,
-        &[
-            "v2rayN", "x:v2rayn.exe", "NekoRay", "Nekobox", "Hiddify", "Clash Verge", "Clash for Windows", "Clash", "Windscribe", "x:windscribe.exe", "OpenVPN GUI",
-            "OpenVPN Connect", "OpenVPN", "WireGuard", "x:wireguard.exe", "Cloudflare WARP", "1.1.1.1", "Proton VPN", "ProtonVPN", "NordVPN", "ExpressVPN", "Surfshark",
-            "Mullvad VPN", "Psiphon", "x:psiphon3.exe", "Outline", "Lantern", "Cisco AnyConnect Secure Mobility Client", "Cisco Secure Client", "FortiClient", "Tailscale",
-            "ZeroTier", "Remote Desktop Connection", "i:Microsoft.Windows.RemoteDesktop", "x:mstsc.exe", "Windows App", "AnyDesk", "TeamViewer", "RustDesk", "PuTTY",
-            "x:putty.exe", "WinSCP", "MobaXterm", "Termius", "Wireshark", "Advanced IP Scanner", "Speedtest",
-        ],
-    ),
-    (
-        GAMES,
-        &[
-            "Steam", "x:steam.exe", "Epic Games Launcher", "x:epicgameslauncher.exe", "=Xbox", "i:Microsoft.GamingApp", "i:Microsoft.XboxApp", "Game Bar",
-            "i:Microsoft.XboxGamingOverlay", "Battle.net", "EA", "EA app", "Ubisoft Connect", "GOG GALAXY", "GOG Galaxy", "Riot Client", "League of Legends", "VALORANT",
-            "Minecraft Launcher", "Minecraft", "Roblox Player", "Rockstar Games Launcher", "Solitaire & Casual Games", "Microsoft Solitaire Collection",
-            "i:Microsoft.MicrosoftSolitaireCollection", "Playnite", "Heroic Games Launcher", "Amazon Games", "itch",
+            "Task Manager", "x:taskmgr.exe", "=Calculator", "i:Microsoft.WindowsCalculator", "Snipping Tool", "i:Microsoft.ScreenSketch", "=Clock",
+            "i:Microsoft.WindowsAlarms", "Microsoft Store", "i:Microsoft.WindowsStore", "Windows Security", "i:Microsoft.SecHealthUI", "Rust File Explorer",
+            "Rust Task Manager", "Rust Seek & Date", "7-Zip File Manager", "7-Zip", "x:7zfm.exe", "WinRAR", "x:winrar.exe", "PeaZip", "Bandizip", "NanaZip",
+            "Internet Download Manager", "x:idman.exe", "Everything", "x:everything.exe", "PowerToys", "Process Explorer", "Revo Uninstaller", "CCleaner", "Rufus",
+            "CrystalDiskInfo", "CPU-Z", "HWiNFO", "Ditto", "AutoHotkey", "Remote Desktop Connection", "i:Microsoft.Windows.RemoteDesktop", "x:mstsc.exe", "Windows App",
+            "AnyDesk", "TeamViewer", "RustDesk",
         ],
     ),
 ];
@@ -249,20 +234,20 @@ mod tests {
     #[test]
     fn topics_of_well_known_apps() {
         let t = |name: &str, id: &str, path: &str| topic(&app(name, id, path));
-        assert_eq!(t("Google Chrome", "Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"), Some(INTERNET));
+        assert_eq!(t("Google Chrome", "Chrome", r"C:\Program Files\Google\Chrome\Application\chrome.exe"), Some(INTERNET_CHAT));
         assert_eq!(t("Visual Studio Code", "Microsoft.VisualStudioCode", r"C:\x\Code.exe"), Some(PROGRAMMING));
         assert_eq!(t("Terminal", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", ""), Some(PROGRAMMING));
         assert_eq!(t("Claude", "Claude_pzs8sxrjxfjjc!Claude", ""), Some(AI));
         assert_eq!(t("ChatGPT", "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0!ChatGPT", ""), Some(AI));
-        assert_eq!(t("Telegram", "Telegram.TelegramDesktop", r"C:\x\Telegram.exe"), Some(CHAT));
-        assert_eq!(t("Excel", "Microsoft.Office.EXCEL.EXE.15", r"C:\x\EXCEL.EXE"), Some(OFFICE));
-        assert_eq!(t("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", ""), Some(OFFICE));
-        assert_eq!(t("Media Player", "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic", ""), Some(MEDIA));
+        assert_eq!(t("Telegram", "Telegram.TelegramDesktop", r"C:\x\Telegram.exe"), Some(INTERNET_CHAT));
+        assert_eq!(t("Excel", "Microsoft.Office.EXCEL.EXE.15", r"C:\x\EXCEL.EXE"), Some(WORK_DOCS));
+        assert_eq!(t("Notepad", "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", ""), Some(WORK_DOCS));
+        assert_eq!(t("Media Player", "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic", ""), Some(MEDIA_FUN));
         assert_eq!(t("Snipping Tool", "Microsoft.ScreenSketch_8wekyb3d8bbwe!App", ""), Some(TOOLS));
         assert_eq!(t("Explorador de archivos", "Microsoft.Windows.Explorer", ""), Some(TOOLS));
         assert_eq!(t("Configuración", "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel", ""), Some(TOOLS));
-        assert_eq!(t("v2rayN", r"C:\v2rayN\v2rayN.exe", r"C:\v2rayN\v2rayN.exe"), Some(NETWORK));
-        assert_eq!(t("Steam", "Steam", r"C:\Program Files (x86)\Steam\steam.exe"), Some(GAMES));
+        assert_eq!(t("v2rayN", r"C:\v2rayN\v2rayN.exe", r"C:\v2rayN\v2rayN.exe"), Some(INTERNET_CHAT));
+        assert_eq!(t("Steam", "Steam", r"C:\Program Files (x86)\Steam\steam.exe"), Some(MEDIA_FUN));
         // a shortcut that only starts a host program (Codex runs explorer.exe here) is not File Explorer
         assert_eq!(t("Codex", "Microsoft.AutoGenerated.{CE70}", r"C:\Windows\explorer.exe"), Some(AI));
         assert_eq!(t("claude-sandbox", "Microsoft.AutoGenerated.{4A9C}", r"C:\Windows\System32\wsl.exe"), None);
@@ -286,8 +271,10 @@ mod tests {
         ];
         let g = group(&apps);
         let names: Vec<&str> = g.iter().map(|x| x.0).collect();
-        assert_eq!(names, [INTERNET, AI, PROGRAMMING, CHAT]);
+        assert_eq!(names, [PROGRAMMING, AI, INTERNET_CHAT]);
         assert_eq!(g[1].1, ["com.squirrel.AnthropicClaude.claude"]);
+        assert_eq!(g[2].1, ["Chrome", "Telegram.TelegramDesktop"]);
+        assert_eq!(FOLDERS.iter().map(|f| f.0).collect::<Vec<_>>(), ["Programming", "AI", "Internet & Chat", "Work & Docs", "Media & Fun", "Tools"]);
         assert!(!g.iter().any(|x| x.1.iter().any(|id| id == "weird")));
     }
 }
