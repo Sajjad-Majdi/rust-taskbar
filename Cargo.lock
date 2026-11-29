@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "rtbcore"
-version = "0.4.14"
+version = "0.4.15"
 dependencies = [
  "serde_json",
  "webview2-com",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "rustbar"
-version = "0.4.14"
+version = "0.4.15"
 dependencies = [
  "rtbcore",
  "serde_json",

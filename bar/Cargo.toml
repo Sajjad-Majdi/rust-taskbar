@@ -1,6 +1,6 @@
 [package]
 name = "rustbar"
-version = "0.4.14"
+version = "0.4.15"
 edition = "2024"
 description = "Rust Taskbar: the bar, the launcher and the quick panel (Win32 + Direct2D + DirectComposition)"
 
