@@ -14,11 +14,13 @@ mod gfx;
 mod live;
 mod model;
 mod pages;
+mod startlay;
 mod qpages;
 mod setpage;
 mod shot;
 mod theme;
 mod ui;
+mod usage;
 mod workspaces;
 
 fn main() {

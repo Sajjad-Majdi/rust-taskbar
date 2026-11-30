@@ -135,6 +135,11 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
                 Row::Switch(0xE8A3, "Magnify icons", c.magnify, Hit::SetOpt(14, 0), "mag"),
             ],
         }],
+        // the full-width bar is one bar: one choice for all of it (the islands' own choices wait for the islands)
+        2 if c.full => {
+            let bar = vec![Row::Seg(0xE7FB, "Bar".into(), shown_auto(38), c.full_autohide as usize, "visfull".into())];
+            vec![Group { name: Some("Full-width bar"), rows: bar }]
+        }
         2 => {
             let mut each = vec![];
             if c.left < 2 {
@@ -537,9 +542,20 @@ mod tests {
         assert_eq!(page(&m, 2)[1].rows.len(), 1);
         m.cfg.isl_pos[APPS] = Some((crate::model::Edge::Top, 0.5));
         assert_eq!(page(&m, 2)[0].rows.len(), 3);
+        // the full-width bar: one choice for the whole bar, no per-island rows, no "maximized" card; the islands'
+        // own choices are kept for when they come back
+        m.cfg.autohide = [false, true, false];
         m.cfg.full = true;
-        assert_eq!(page(&m, 2)[0].rows.len(), 2);
+        let p = page(&m, 2);
+        assert!(p.len() == 1 && p[0].rows.len() == 1 && matches!(&p[0].rows[0], Row::Seg(_, l, _, 0, _) if l == "Bar"));
+        assert!(m.cfg.hides(APPS) == m.cfg.hides(STATUS) && !m.cfg.hides(APPS));
+        m.cfg.full_autohide = true;
+        assert!(m.cfg.hides(LEFT) && m.cfg.hides(APPS) && m.cfg.hides(STATUS) && !m.cfg.reserves());
+        m.cfg.full_autohide = false;
+        assert!(m.cfg.reserves());
         m.cfg.full = false;
+        assert!(m.cfg.hides(APPS) && !m.cfg.hides(STATUS) && !m.cfg.reserves());
+        m.cfg.autohide = [false; 3];
         // no VPN rows: the Status page is the live meter only
         assert_eq!(page(&m, 3).len(), 1);
         // signed out: one Account row with both sign-in buttons

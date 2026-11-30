@@ -128,6 +128,17 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 let apps = m.apps.clone();
                 m.cfg.start_defaults(&apps);
             }
+            // Start's Frequent row: launch counts for the first apps of the groups (in memory only)
+            "freq" => {
+                let score = HashMap::new();
+                let ids: Vec<String> = m.cfg.start_sections().iter().filter(|k| is_group(k)).flat_map(|k| m.cfg.group_shown(k, &score)).take(n.max(1.0) as usize).collect();
+                let v: Vec<(String, u32)> = ids.into_iter().enumerate().map(|(i, id)| (id, 20 - 2 * i as u32)).collect();
+                crate::usage::seed(&v);
+            }
+            // nothing installed lately: Recently added is not there
+            "norecent" => m.new_apps.clear(),
+            // the All apps column at the right
+            "allright" => m.cfg.start_all_right = n > 0.0,
             // one more bar pin by its path (a folder shows its name under it)
             "pinpath" => m.cfg.pins.insert(1.min(m.cfg.pins.len()), format!("{PATH_PIN}{v}")),
             "strength" => m.cfg.strength = n as u8,
@@ -149,6 +160,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "foldk" => foldk = Some(n),
             "magnify" => m.cfg.magnify = n > 0.0,
             "full" => m.cfg.full = n > 0.0,
+            "fullauto" => m.cfg.full_autohide = n > 0.0,
             "appsleft" => m.cfg.apps_left = n > 0.0,
             "langpop" => m.lang_pop = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(600)),
             "net" => m.cfg.meter = n > 0.0,
@@ -194,7 +206,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         mo.fold[LEFT] = 0.0;
     }
     for k in 0..3 {
-        if m.cfg.autohide[k] || (maxed && m.cfg.hide_on_max) {
+        if m.cfg.hides(k) || (maxed && m.cfg.hide_on_max && !m.cfg.full) {
             mo.fold[k] = foldk.unwrap_or(0.0);
         }
     }
@@ -249,6 +261,10 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     } else {
         lay.edge[APPS]
     };
+    // the status island's pages line up with its end at a screen wall (as the live bar does)
+    if p.starts_with("quick") || p.starts_with("tray") || p.starts_with("calendar") {
+        m.pop_isl = lay.status_isl;
+    }
     unsafe {
         cv.dc.BeginDraw();
         cv.bitmap(&back_bmp, R::new(0.0, 0.0, w as f32, h as f32), 1.0);
@@ -271,13 +287,12 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "launcher" | "search" => {
                 let _ = draw_launcher(&cv, &t, &mut m, &mut icons, w as f32, h as f32, s, if lay.edge[APPS] == Edge::Bottom { lay.apps_isl.y } else { h as f32 }, Some(&blurred));
             }
-            "start" | "start-all" | "start-letters" | "start-power" | "start-menu" | "start-search" | "start-search-centre" | "start-folder" | "start-folders" | "start-drag-gap" | "start-drag-row" | "start-drag-merge" | "start-drag-folder" | "start-drag-out" => {
-                // a carried tile (pictures of the drop marks): gap/row = between two tiles, merge = on a tile,
-                // folder = a new place inside the open folder, out = carried out of the folder to the main grid
-                let drag = o.panel.strip_prefix("start-drag-");
-                if o.panel == "start-all" || o.panel == "start-letters" {
-                    m.start_view = StartView::AllApps;
-                    m.letters = o.panel == "start-letters";
+            "start" | "start-letters" | "start-power" | "start-menu" | "start-search" | "start-search-centre" | "start-expand" | "start-edit" | "start-edit-hidden" | "start-drag" | "start-drag-merge" => {
+                // the two-column Start page: start-expand = its first group open ("Show all"); start-edit = edit mode
+                // (start-edit-hidden: Recently added and a group hidden); start-drag = a pinned app carried into a
+                // group, start-drag-merge = on another pinned app (a new group)
+                if o.panel == "start-letters" {
+                    m.letters = true;
                 }
                 if o.panel == "start-search" || o.panel == "start-search-centre" {
                     m.start_view = StartView::Search;
@@ -286,56 +301,66 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                     m.page_centre = true;
                     m.scr_h = h as f32;
                 }
-                if o.panel == "start-folder" || o.panel == "start-folders" || matches!(drag, Some("folder" | "out")) {
-                    // in memory only: a folder made of pins 2..4 (bar.json is not written by shots)
-                    let ids: Vec<String> = m.cfg.start_pins.clone().unwrap_or_default().into_iter().skip(1).take(3).collect();
-                    if let Some(first) = ids.first() {
-                        let name = m.cfg.new_folder(first);
-                        for id in &ids[1..] {
-                            m.cfg.add_to_folder(id, &name);
-                        }
-                        let _ = m.cfg.rename_folder(&name, "Dev tools");
+                if o.panel.starts_with("start-edit") {
+                    m.start_edit = true;
+                }
+                if o.panel == "start-edit-hidden" {
+                    m.cfg.hide_section(SEC_RECENT);
+                    if let Some(k) = m.cfg.start_sections().into_iter().filter(|k| k.starts_with(FOLDER)).last() {
+                        m.cfg.hide_section(&k);
                     }
-                    if o.panel == "start-folder" || drag == Some("folder") {
-                        m.start_view = StartView::Folder(1);
+                }
+                if o.panel == "start-expand" {
+                    let score = crate::usage::scores();
+                    let k = m.cfg.start_shown().into_iter().find(|k| is_group(k) && m.cfg.group_shown(k, &score).len() > 5);
+                    if let Some(k) = k {
+                        m.sec_open.insert(k);
                     }
+                }
+                // a pinned app or two for the drag pictures (in memory only: shots never write bar.json)
+                if o.panel.starts_with("start-drag") && m.cfg.group_ids(SEC_PINNED).len() < 2 {
+                    let extra: Vec<String> = m.apps.iter().filter(|a| !m.cfg.on_start(&a.id)).take(3).map(|a| a.id.clone()).collect();
+                    m.cfg.start_pins.get_or_insert_with(Vec::new).extend(extra);
                 }
                 // first draw lays the page out; the menus anchor to what it drew
                 let l = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));
                 let anchor = |h: Hit| l.hits.iter().find(|(_, x)| *x == h).map(|(r, _)| *r).unwrap_or_default();
+                let sec_of = |m: &Model, key: &str| m.start_secs.iter().position(|x| x.key == key);
                 if o.panel == "start-power" {
                     let r = anchor(Hit::Foot(2));
                     m.ctx = Some(Ctx { rows: crate::live::power_rows(), anchor: r, armed: Some(4) });
                     m.hover = Some(Hit::Ctx(0));
                 } else if o.panel == "start-menu" {
-                    let r = anchor(Hit::StartApp(1));
-                    let id = crate::pages::start_pins(&m).get(1).map(|x| x.0.clone()).unwrap_or_default();
-                    m.ctx = Some(Ctx { rows: vec![("Open".into(), g::OPEN_EXT, CtxAct::Launch(id.clone())), ("Run as administrator".into(), g::ADMIN, CtxAct::RunAdmin(id.clone())), ("Open file location".into(), g::FOLDER, CtxAct::Locate(id.clone())), (String::new(), 0, CtxAct::Separator), ("Unpin from Start".into(), g::UNPIN, CtxAct::UnpinStart(id.clone())), ("Move to front".into(), 0xE74A, CtxAct::MoveFirst(id.clone())), ("Unpin from the bar".into(), g::UNPIN, CtxAct::UnpinBar(id))], anchor: R::new(r.x + 40.0 * s, r.y + 50.0 * s, 0.0, 0.0), armed: None });
+                    let si = m.start_secs.iter().position(|x| x.key.starts_with(FOLDER)).unwrap_or(0);
+                    let r = anchor(Hit::Tile(si, 1));
+                    let id = m.start_secs.get(si).and_then(|x| x.ids.get(1)).cloned().unwrap_or_default();
+                    let mut rows = vec![("Open".into(), g::OPEN_EXT, CtxAct::Launch(id.clone())), ("Run as administrator".into(), g::ADMIN, CtxAct::RunAdmin(id.clone())), ("Open file location".into(), g::FOLDER, CtxAct::Locate(id.clone())), (String::new(), 0, CtxAct::Separator), ("Unpin from Start".into(), g::UNPIN, CtxAct::UnpinStart(id.clone())), (String::new(), 0, CtxAct::Separator), ("New group".into(), 0xE8F4, CtxAct::NewFolder(id.clone()))];
+                    rows.push(("Move to Pinned".into(), g::PIN, CtxAct::RemoveFromFolder(id.clone(), String::new())));
+                    m.ctx = Some(Ctx { rows, anchor: R::new(r.x + 40.0 * s, r.y + 50.0 * s, 0.0, 0.0), armed: None });
                 }
-                if let Some(kind) = drag {
-                    let pins = crate::pages::start_pins(&m);
-                    let apps = m.cfg.folder_apps("Dev tools");
+                if let (Some(kind), Some(pi)) = (o.panel.strip_prefix("start-drag"), sec_of(&m, SEC_PINNED)) {
+                    let pins = m.start_secs[pi].ids.clone();
                     let app = |id: &str| (id.to_string(), m.apps.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_default());
-                    let pin = |i: usize| pins.get(i).cloned().unwrap_or_default();
-                    // what is carried, the folder it is in / came out of, the tile the pointer is on and where on it
-                    let (it, folder, from, on, fx) = match kind {
-                        "folder" => (app(apps.first().map(String::as_str).unwrap_or("")), Some("Dev tools".to_string()), None, anchor(Hit::FolderApp(2)), 0.9),
-                        "out" => (app(apps.first().map(String::as_str).unwrap_or("")), None, Some("Dev tools".to_string()), anchor(Hit::StartApp(3)), 0.08),
-                        "merge" => (pin(0), None, None, anchor(Hit::StartApp(4)), 0.5),
-                        "row" => (pin(0), None, None, anchor(Hit::StartApp(6)), 0.08),
-                        _ => (pin(0), None, None, anchor(Hit::StartApp(3)), 0.92),
+                    let it = app(pins.first().map(String::as_str).unwrap_or(""));
+                    // over a group's second tile (its right quarter), or on the Pinned row's second tile
+                    let gi = m.start_secs.iter().position(|x| x.key.starts_with(FOLDER) && x.ids.len() > 2);
+                    let (key_i, on, fx) = match (kind, gi) {
+                        ("-merge", _) | (_, None) => (pi, anchor(Hit::Tile(pi, 1)), 0.5),
+                        (_, Some(gi)) => (gi, anchor(Hit::Tile(gi, 1)), 0.9),
                     };
                     let (x, y) = (on.x + on.w * fx, on.y + on.h * 0.55);
-                    let (grid, hole) = match &folder {
-                        Some(_) => (m.fgrid, apps.iter().position(|a| *a == it.0)),
-                        None => (m.sgrid, pins.iter().position(|p| p.0 == it.0)),
-                    };
-                    let at = grid.map(|g| g.drop_at(x, y, hole, folder.is_none(), DropAt::None)).unwrap_or_default();
+                    let sec = m.start_secs[key_i].clone();
+                    let g = sec.grid.unwrap_or_default();
+                    let hole = if key_i == pi { Some(0) } else { None };
+                    let at = g.drop_at(x, y, hole, key_i == pi, DropAt::None);
                     let now = std::time::Instant::now();
                     let since = now.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(now);
-                    m.sdrag = Some(SDrag { id: it.0, name: it.1, folder, from, x0: x, y0: y, x, y, grab: (on.w * 0.5, on.h * 0.45), size: (on.w, on.h), moved: true, at, since, out: None, bar_at: None });
+                    m.sdrag = Some(SDrag { id: it.0, name: it.1, src: Some(SEC_PINNED.to_string()), x0: x, y0: y, x, y, grab: (on.w * 0.5, on.h * 0.45), size: (on.w, on.h), moved: true, over: Some(sec.key.clone()), at, since, bar_at: None });
                     // every mark at its full size (the first draw fixed the resting values)
                     m.fx = Fx::default();
+                    if m.start_edit {
+                        m.fx.snap("st:edit", 1.0);
+                    }
                 }
                 if m.ctx.is_some() || m.sdrag.is_some() {
                     cv.bitmap(&back_bmp, R::new(0.0, 0.0, w as f32, h as f32), 1.0);
@@ -343,6 +368,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                     let _ = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));
                 }
             }
+
             "menu" | "preview" => {
                 // the first app with an open window (else the first app)
                 let i = dock.iter().position(|d| !d.windows.is_empty()).unwrap_or(0);

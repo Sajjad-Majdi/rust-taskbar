@@ -1,11 +1,10 @@
 //! The Start page and the search page (v4, Sajjad's review round 3: rethought from zero, sharp, smooth).
 //!
-//! Start page (Start button or Win; bottom centre, just above the bar), top to bottom:
-//!   search field (typing or a click moves to the search page) · Pinned (6 columns, "All apps" button on the
-//!   heading) · Recent files (2 columns, folder and age) · footer: the user on the left, Downloads, Settings and
-//!   ONE small power button on the right (its menu: Lock, Sleep, Sign out, Restart, Shut down).
-//!   "All apps" slides the middle part over to an A-Z list (letter headings, two columns, smooth wheel scroll;
-//!   a letter heading opens a letter grid to jump). Right-click on any app or file: an in-page menu.
+//! Start page (Start button or Win; beside the island it opens from), top to bottom:
+//!   search field (typing or a click moves to the search page) · the home in two columns (startlay.rs: an A-Z
+//!   All apps column, and Frequent, Pinned, Recently added and the open groups) · footer: the user on the left,
+//!   the edit-layout pencil (and Reset layout while editing), Downloads, Settings and ONE small power button on
+//!   the right (its menu: Lock, Sleep, Sign out, Restart, Shut down). Right-click on any app: an in-page menu.
 //! Search page (search icon or typing; centre of the screen): field · scope chips (All, Apps, Files, Settings,
 //!   Windows; Tab moves) · before typing: recent searches and recent files · while typing: the best match as a
 //!   card with its actions, then groups; the selected row shows its quick actions as small buttons · nothing
@@ -19,24 +18,18 @@ use rtbcore::apps::App;
 use rtbcore::search::Hit as SHit;
 use windows::Win32::Graphics::Direct2D::ID2D1Image;
 
-pub const START_W: f32 = 616.0;
-pub const COLS: usize = 6;
-const CELL_H: f32 = 90.0;
-const REC_H: f32 = 50.0;
-/// how far the two tiles next to a drop mark move aside
-const PART: f32 = 14.0;
-pub const ROW_H: f32 = 40.0;
-pub const LET_H: f32 = 34.0;
-/// pinned rows shown (more pins scroll into a third row)
-const PIN_ROWS: usize = 2;
 pub const RECENT_N: usize = 6;
 /// footer buttons: Downloads, Settings, Power
 pub const FOOT: [(u32, &str); 3] = [(0xE896, "Downloads"), (g::SETTINGS, "Settings"), (g::POWER, "Power")];
 pub const SCOPES: [&str; 5] = ["All", "Apps", "Files", "Settings", "Windows"];
-const GLYPH_BACK: u32 = 0xE76B;
 const GLYPH_COPY: u32 = 0xE8C8;
+/// a search result row
+pub const ROW_H: f32 = 40.0;
+/// the Start page's size at 100 % (a smaller screen gets less: the tiles shrink, nothing is cut off)
+pub const START_W: f32 = 860.0;
+pub const START_H: f32 = 720.0;
+const GLYPH_EDIT: u32 = 0xE70F;
 
-/// Apps pinned to the Start page, in order: (id, name).
 /// Apps pinned to the Start page, in order: (id, name). A folder comes as ("folder:<name>", name).
 pub fn start_pins(m: &Model) -> Vec<(String, String)> {
     let ids = m.cfg.start_pins.clone().unwrap_or_default();
@@ -45,12 +38,7 @@ pub fn start_pins(m: &Model) -> Vec<(String, String)> {
             Some(name) => m.cfg.start_folders.iter().any(|f| f.0 == name).then(|| (p.clone(), name.to_string())),
             None => m.apps.iter().find(|a| &a.id == p).map(|a| (a.id.clone(), a.name.clone())),
         })
-        .take(COLS * 3)
         .collect()
-}
-
-fn pin_rows(n: usize) -> usize {
-    n.div_ceil(COLS).clamp(PIN_ROWS, 3)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -107,32 +95,6 @@ pub fn app_groups(apps: &[App]) -> Vec<(String, Vec<usize>)> {
     groups
 }
 
-/// One line of the All apps list: a letter heading, or up to two apps side by side. `y` from the list top.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Line {
-    Head(usize, f32),
-    Apps([Option<usize>; 2], f32),
-}
-
-pub fn all_lines(groups: &[(String, Vec<usize>)], s: f32) -> (Vec<Line>, f32) {
-    let mut v = vec![];
-    let mut y = 0.0;
-    for (gi, (_, ids)) in groups.iter().enumerate() {
-        v.push(Line::Head(gi, y));
-        y += LET_H * s;
-        for pair in ids.chunks(2) {
-            v.push(Line::Apps([pair.first().copied(), pair.get(1).copied()], y));
-            y += ROW_H * s;
-        }
-    }
-    (v, y)
-}
-
-/// The apps in the order the list shows them (left, right, next row ...): keyboard selection indexes this.
-pub fn all_order(lines: &[Line]) -> Vec<usize> {
-    lines.iter().flat_map(|l| if let Line::Apps(p, _) = l { p.iter().flatten().copied().collect() } else { vec![] }).collect()
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Nav {
     Left,
@@ -141,112 +103,15 @@ pub enum Nav {
     Down,
 }
 
-/// Keyboard move in All apps: left/right in the row, up/down to the same side of the next app row.
-pub fn all_nav(lines: &[Line], sel: usize, k: Nav) -> usize {
-    let rows: Vec<[Option<usize>; 2]> = lines.iter().filter_map(|l| if let Line::Apps(p, _) = l { Some(*p) } else { None }).collect();
-    let order = all_order(lines);
-    if order.is_empty() {
-        return 0;
-    }
-    let sel = sel.min(order.len() - 1);
-    let mut pos = 0;
-    let mut at = (0, 0);
-    'outer: for (r, p) in rows.iter().enumerate() {
-        for (c, x) in p.iter().enumerate() {
-            if x.is_some() {
-                if pos == sel {
-                    at = (r, c);
-                    break 'outer;
-                }
-                pos += 1;
-            }
-        }
-    }
-    let index_of = |r: usize, c: usize| -> usize {
-        let mut n = 0;
-        for (rr, p) in rows.iter().enumerate() {
-            for (cc, x) in p.iter().enumerate() {
-                if x.is_some() {
-                    if rr == r && cc == c {
-                        return n;
-                    }
-                    n += 1;
-                }
-            }
-        }
-        n.saturating_sub(1)
-    };
-    match k {
-        Nav::Left => sel.saturating_sub(1),
-        Nav::Right => (sel + 1).min(order.len() - 1),
-        Nav::Down => {
-            let r = (at.0 + 1).min(rows.len() - 1);
-            let c = if rows[r][at.1].is_some() { at.1 } else { 0 };
-            index_of(r, c)
-        }
-        Nav::Up => {
-            let r = at.0.saturating_sub(1);
-            let c = if rows[r][at.1].is_some() { at.1 } else { 0 };
-            index_of(r, c)
-        }
-    }
-}
-
-/// Keyboard move on the Start page's home view: pinned grid (6 columns) then recent files (2 columns).
-pub fn home_nav(np: usize, nr: usize, sel: usize, k: Nav) -> usize {
-    let total = np + nr;
-    if total == 0 {
-        return 0;
-    }
-    let sel = sel.min(total - 1);
-    match k {
-        Nav::Left => sel.saturating_sub(1),
-        Nav::Right => (sel + 1).min(total - 1),
-        Nav::Down => {
-            if sel < np {
-                if sel + COLS < np {
-                    sel + COLS
-                } else if nr > 0 {
-                    np + if sel % COLS >= COLS / 2 { 1.min(nr - 1) } else { 0 }
-                } else {
-                    sel
-                }
-            } else if sel + 2 < total {
-                sel + 2
-            } else {
-                sel
-            }
-        }
-        Nav::Up => {
-            if sel >= np {
-                if sel >= np + 2 {
-                    sel - 2
-                } else if np > 0 {
-                    // the last pinned row, same side
-                    let last_row = (np - 1) / COLS * COLS;
-                    let col = if sel - np == 1 { COLS - 1 } else { 0 };
-                    (last_row + col).min(np - 1)
-                } else {
-                    sel
-                }
-            } else if sel >= COLS {
-                sel - COLS
-            } else {
-                sel
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------------------------------------------
 // shared pieces
 
-fn heading(cv: &Canvas, t: &Theme, r: R, text: &str, s: f32) {
+pub(crate) fn heading(cv: &Canvas, t: &Theme, r: R, text: &str, s: f32) {
     cv.text(text, R::new(r.x, r.y, r.w, r.h), 12.5 * s, 600, Align::Left, t.text2);
 }
 
 /// The selection plate (it glides while `m.plate` is set) and the press effect.
-fn plate(cv: &Canvas, t: &Theme, m: &Model, r: R, hit: Hit, selected: bool, rad: f32) {
+pub(crate) fn plate(cv: &Canvas, t: &Theme, m: &Model, r: R, hit: Hit, selected: bool, rad: f32) {
     if selected {
         cv.fill_round(m.plate.unwrap_or(r), rad, t.hover);
     } else if m.hover == Some(hit) {
@@ -258,7 +123,7 @@ fn plate(cv: &Canvas, t: &Theme, m: &Model, r: R, hit: Hit, selected: bool, rad:
 }
 
 /// A small round icon button.
-fn icon_button(cv: &Canvas, t: &Theme, m: &Model, r: R, glyph: u32, hit: Hit, c: C, s: f32) {
+pub(crate) fn icon_button(cv: &Canvas, t: &Theme, m: &Model, r: R, glyph: u32, hit: Hit, c: C, s: f32) {
     if m.hover == Some(hit) || m.pressed == Some(hit) {
         cv.fill_round(r, r.h / 2.0, t.hover);
     }
@@ -269,7 +134,7 @@ fn icon_button(cv: &Canvas, t: &Theme, m: &Model, r: R, glyph: u32, hit: Hit, c:
 }
 
 /// A pill button with a label.
-fn pill(cv: &Canvas, t: &Theme, m: &Model, r: R, label: &str, glyph: Option<(u32, bool)>, hit: Hit, s: f32) {
+pub(crate) fn pill(cv: &Canvas, t: &Theme, m: &Model, r: R, label: &str, glyph: Option<(u32, bool)>, hit: Hit, s: f32) {
     cv.fill_round(r, r.h / 2.0, t.tile);
     cv.stroke_round(r, r.h / 2.0, t.tile_border, 1.0);
     if m.hover == Some(hit) || m.pressed == Some(hit) {
@@ -289,7 +154,7 @@ fn pill(cv: &Canvas, t: &Theme, m: &Model, r: R, label: &str, glyph: Option<(u32
     }
 }
 
-fn icon_or_letter(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, key: &str, name: &str, r: R, s: f32) {
+pub(crate) fn icon_or_letter(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, key: &str, name: &str, r: R, s: f32) {
     match icons.get(cv, m, key, r.w.round() as u32) {
         Some(b) => cv.bitmap(&b, r, 1.0),
         None => {
@@ -299,20 +164,6 @@ fn icon_or_letter(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
             let _ = s;
         }
     }
-}
-
-/// "Downloads · 2 h": the folder (any script) and the age as separate runs.
-#[allow(dead_code)]
-fn detail_line(cv: &Canvas, t: &Theme, rc: &Recent, r: R, size: f32) {
-    let aw = cv.measure(&rc.age, size, 400).ceil();
-    if rc.folder.is_empty() {
-        cv.text(&rc.age, r, size, 400, Align::Left, t.text3);
-        return;
-    }
-    let dot = cv.measure(" · ", size, 400).ceil();
-    let fw = (cv.measure(&rc.folder, size, 400) + 2.0).min(r.w - aw - dot).max(0.0);
-    cv.text(&rc.folder, R::new(r.x, r.y, fw, r.h), size, 400, Align::Left, t.text3);
-    cv.text(&format!("· {}", rc.age), R::new(r.x + fw + 4.0, r.y, aw + dot, r.h), size, 400, Align::Left, t.text3);
 }
 
 /// The in-page menu (right-click, power), drawn over the page; returns its row hits.
@@ -384,15 +235,23 @@ fn ctx_card(cv: &Canvas, t: &Theme, m: &Model, c: &Ctx, page: R, s: f32, k: f32)
 // ---------------------------------------------------------------------------------------------------------------
 // Start page
 
-pub fn start_size(m: &Model, s: f32) -> (f32, f32) {
-    let np = start_pins(m).len();
-    let content = 34.0 + pin_rows(np) as f32 * CELL_H + 14.0 + 34.0 + 3.0 * REC_H;
-    let h = 18.0 + 40.0 + 18.0 + content + 14.0 + 62.0;
-    ((START_W * s).round(), (h * s).round())
+/// The Start page's size: START_W x START_H, or what the screen has beside its island (a smaller screen gets a
+/// smaller page; its tiles shrink, nothing is cut off).
+pub fn start_size(m: &Model, s: f32, w: f32, island: R) -> (f32, f32) {
+    use crate::model::Edge;
+    let h = if m.scr_h > 0.0 { m.scr_h } else { 1080.0 * s };
+    let (aw, ah) = match m.pop_edge {
+        _ if m.page_centre => (w - 16.0 * s, h - 16.0 * s),
+        Edge::Bottom => (w - 16.0 * s, island.y - 18.0 * s),
+        Edge::Top => (w - 16.0 * s, h - island.b() - 18.0 * s),
+        Edge::Left => (w - island.r() - 18.0 * s, h - 16.0 * s),
+        Edge::Right => (island.x - 18.0 * s, h - 16.0 * s),
+    };
+    ((START_W * s).min(aw).max(420.0 * s).round(), (START_H * s).min(ah).max(380.0 * s).round())
 }
 
 pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, w: f32, s: f32, island: R, backdrop: Option<&ID2D1Image>) -> LauncherLayout {
-    let (pw, ph) = start_size(m, s);
+    let (pw, ph) = start_size(m, s, w, island);
     let pw = pw.min(w - 16.0 * s);
     let edge = m.pop_edge;
     let above = if edge == crate::model::Edge::Bottom { island.y - 10.0 * s - ph } else { f32::MAX };
@@ -425,42 +284,29 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     let field = R::new(ix, py + pad, iw, (40.0 * s).round());
     let searching = m.start_view == StartView::Search;
     draw_field(cv, t, m, field, 12.0 * s, 13.5 * s, 14.0 * s, "Search apps, files and settings", searching, &mut hits, s);
-    // 2. the middle part: home, All apps, a folder or search results; views slide sideways
-    let top = field.b() + (18.0 * s).round();
-    let content_h = content_h(m, s);
+    // 2. the middle part: the two columns, or the search results in their place (at once: typing feels instant)
+    let top = field.b() + (16.0 * s).round();
+    let foot_h = (62.0 * s).round();
+    let content_h = (panel.b() - foot_h - (12.0 * s).round() - top).max(0.0);
     let area = R::new(px, top, pw, content_h);
-    let k = m.view_t0.map(|t0| (t0.elapsed().as_secs_f32() / (0.22 * crate::model::ANIM)).min(1.0)).unwrap_or(1.0);
-    let e = 1.0 - (1.0 - k).powi(3);
-    let shift = (pw * 0.35).round();
-    // going deeper (All apps, a folder) comes in from the right; going back comes in from the left
-    let deeper = |v: StartView| matches!(v, StartView::AllApps | StartView::Folder(_));
-    let dir = if deeper(m.start_view) && !deeper(m.prev_view) { 1.0 } else { -1.0 };
-    let animating = k < 1.0 && m.prev_view != m.start_view;
     cv.clip(area);
-    if animating {
-        let prev = m.prev_view;
-        let layer = cv.push_opacity(area, 1.0 - e);
-        let _ = draw_view(cv, t, m, icons, prev, ix + (-dir * e * shift).round(), top, iw, content_h, s);
-        if layer {
-            cv.pop_layer();
-        }
-    }
     {
-        let cur = m.start_view;
-        let layer = animating && cv.push_opacity(area, e);
-        let dx = if animating { (dir * (1.0 - e) * shift).round() } else { 0.0 };
-        let (h, sr) = draw_view(cv, t, m, icons, cur, ix + dx, top, iw, content_h, s);
-        if layer {
-            cv.pop_layer();
-        }
-        if !animating {
-            hits.extend(h);
-            sel_rect = sr;
-        }
+        let (h, sr) = match m.start_view {
+            StartView::Home => crate::startlay::draw_home(cv, t, m, icons, R::new(ix, top, iw, content_h), s),
+            StartView::Search if m.query.text.trim().is_empty() => (vec![], None),
+            StartView::Search => {
+                let mut hits = vec![];
+                let y = draw_chips(cv, t, m, ix, top, &mut hits, s) + (12.0 * s).round();
+                let sr = draw_results(cv, t, m, icons, ix, iw, y, top + content_h, &mut hits, s);
+                (hits, sr)
+            }
+        };
+        hits.extend(h);
+        sel_rect = sr.or(sel_rect);
     }
     cv.unclip();
-    // 3. the footer: the user, then Downloads, Settings and the one power button
-    let fy = area.b() + (14.0 * s).round();
+    // 3. the footer: the user, then (in edit mode Reset layout and Done) the pencil, Downloads, Settings, Power
+    let fy = panel.b() - foot_h;
     cv.line(px + 1.0, fy + 0.5, panel.r() - 1.0, fy + 0.5, t.line, 1.0);
     let fr = R::new(px + 1.0, fy + 1.0, pw - 2.0, panel.b() - fy - 1.0);
     if cv.clip_round(R::new(px, py, pw, ph), 24.0 * s) {
@@ -478,18 +324,46 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     cv.text(&user, R::new(av.r() + 10.0 * s, ur.y, nw + 8.0 * s, ur.h), 13.0 * s, 500, Align::Left, t.text);
     hits.push((ur, Hit::User));
     let bw = (36.0 * s).round();
+    let by = fy + 13.0 * s;
+    let mut left = ix + iw;
     for (i, (gl, _)) in FOOT.iter().enumerate() {
-        let r = R::new(ix + iw - (FOOT.len() - i) as f32 * (bw + 6.0 * s) + 6.0 * s, fy + 13.0 * s, bw, bw).snap();
+        let r = R::new(ix + iw - (FOOT.len() - i) as f32 * (bw + 6.0 * s) + 6.0 * s, by, bw, bw).snap();
         let open = i == 2 && m.ctx.as_ref().is_some_and(|c| matches!(c.rows.first().map(|r| &r.2), Some(CtxAct::Power(_))));
         if open {
             cv.fill_round(r, r.h / 2.0, t.hover);
         }
         icon_button(cv, t, m, r, *gl, Hit::Foot(i), t.text, s);
         hits.push((r, Hit::Foot(i)));
+        left = left.min(r.x);
     }
-    // a carried tile floats over the whole page (the views slide under it)
+    // the pencil: edit mode on and off (it turns into an accent "done" mark); Reset layout comes beside it
+    let ek = m.fx.get("st:edit", if m.start_edit { 1.0 } else { 0.0 }, 0.2);
+    let er = R::new(left - 6.0 * s - bw, by, bw, bw).snap();
+    let hk = m.fx.get("ft:edit", if m.hover == Some(Hit::EditBtn) || m.pressed == Some(Hit::EditBtn) { 1.0 } else { 0.0 }, 0.12);
+    if ek > 0.001 {
+        cv.fill_round(er, er.h / 2.0, t.accent.a(ek));
+    }
+    if hk > 0.001 {
+        cv.fill_round(er, er.h / 2.0, if ek > 0.5 { t.on_accent.a(0.16 * hk) } else { t.hover.a(t.hover.3 * hk) });
+    }
+    cv.glyph(if ek > 0.5 { g::CHECK } else { GLYPH_EDIT }, er, 13.0 * s, t.text.mix(t.on_accent, ek));
+    hits.push((er, Hit::EditBtn));
+    if ek > 0.001 {
+        let label = "Reset layout";
+        let rw = (cv.measure(label, 12.5 * s, 500) + 42.0 * s).round();
+        let rr = R::new(er.x - 10.0 * s - rw + (1.0 - ek) * 12.0 * s, by + 2.0 * s, rw, bw - 4.0 * s).snap();
+        let layer = ek < 0.999 && cv.push_opacity(rr.inset(-4.0 * s, -4.0 * s), ek);
+        pill(cv, t, m, rr, label, Some((g::RESTART, false)), Hit::EditReset, s);
+        if layer {
+            cv.pop_layer();
+        }
+        if ek > 0.5 {
+            hits.push((rr, Hit::EditReset));
+        }
+    }
+    // a carried tile floats over the whole page
     if let Some(d) = m.sdrag.clone().filter(|d| d.moved) {
-        carried_tile(cv, t, m, icons, &d, s);
+        crate::startlay::carried_tile(cv, t, m, icons, &d, s);
     }
     // 4. an in-page menu on top of everything: its rows are hit first
     let (_, ch) = draw_ctx(cv, t, m, panel, s);
@@ -500,12 +374,6 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     }
     hits.push((field, Hit::StartField));
     LauncherLayout { panel, field, hits, sel: sel_rect }
-}
-
-/// Height of the Start page's middle part (the same for every view, so the page never jumps).
-pub fn content_h(m: &Model, s: f32) -> f32 {
-    let np = start_pins(m).len();
-    ((34.0 + pin_rows(np) as f32 * CELL_H + 14.0 + 34.0 + 3.0 * REC_H) * s).round()
 }
 
 /// A search field: glyph, the typed text or a dim placeholder, the blinking caret, a clear button; the
@@ -823,117 +691,10 @@ fn draw_results(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix
     sel_rect
 }
 
-/// One view of the Start page's middle part at `ix`.
-#[allow(clippy::too_many_arguments)]
-fn draw_view(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, v: StartView, ix: f32, top: f32, iw: f32, h: f32, s: f32) -> (Vec<(R, Hit)>, Option<R>) {
-    match v {
-        StartView::Home => draw_home(cv, t, m, icons, ix, top, iw, s),
-        StartView::AllApps => draw_all(cv, t, m, icons, ix, top, iw, h, s),
-        StartView::Folder(i) => draw_folder(cv, t, m, icons, i, ix, top, iw, s),
-        StartView::Search if m.query.text.trim().is_empty() => (vec![], None),
-        StartView::Search => {
-            let mut hits = vec![];
-            let y = draw_chips(cv, t, m, ix, top, &mut hits, s) + (12.0 * s).round();
-            let sr = draw_results(cv, t, m, icons, ix, iw, y, top + h, &mut hits, s);
-            (hits, sr)
-        }
-    }
-}
-
-/// The apps of the folder pinned at `pin`: grid of the folder's apps, with the folder's name (typed in place
-/// while renaming).
-#[allow(clippy::too_many_arguments)]
-fn draw_folder(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pin: usize, ix: f32, top: f32, iw: f32, s: f32) -> (Vec<(R, Hit)>, Option<R>) {
-    let mut hits = vec![];
-    let mut sel_rect = None;
-    let hh = (28.0 * s).round();
-    let bw = (cv.measure("Back", 12.5 * s, 500) + 42.0 * s).round();
-    let br = R::new(ix, top, bw, hh);
-    pill(cv, t, m, br, "Back", Some((GLYPH_BACK, false)), Hit::BackBtn, s);
-    hits.push((br, Hit::BackBtn));
-    let pins = start_pins(m);
-    let Some((id, name)) = pins.get(pin).cloned() else { return (hits, None) };
-    let fname = id.strip_prefix(FOLDER).unwrap_or(&name).to_string();
-    // the name: plain text, or a field while it is being renamed (click it to rename)
-    let nr = R::new(br.r() + 12.0 * s, top, iw - bw - 12.0 * s, hh);
-    match &m.renaming {
-        Some(_) => {
-            let size = 14.0 * s;
-            let caret_on = m.caret;
-            let ptr = m.fptr.take();
-            let Some(fld) = m.renaming.as_mut() else { return (hits, None) };
-            let w = (cv.measure(&fld.text, size, 600) + 28.0 * s).max(160.0 * s).min(nr.w).round();
-            let f = R::new(nr.x, nr.y - 2.0 * s, w, hh + 4.0 * s).snap();
-            cv.fill_round(f, 8.0 * s, t.field);
-            cv.stroke_round(f, 8.0 * s, t.accent.a(0.7), 1.0);
-            let view = R::new(f.x + 10.0 * s, f.y, f.w - 20.0 * s, f.h);
-            crate::ui::field_body(cv, t, fld, ptr, view, size, 600, t.text, false, true, caret_on, s);
-            hits.push((f, Hit::FolderName));
-        }
-        None => {
-            let w = (cv.measure(&fname, 14.0 * s, 600) + 16.0 * s).min(nr.w);
-            let f = R::new(nr.x, nr.y, w, hh);
-            if m.hover == Some(Hit::FolderName) {
-                cv.fill_round(f, 8.0 * s, t.hover);
-            }
-            cv.text(&fname, R::new(f.x + 8.0 * s, f.y, f.w - 8.0 * s, f.h), 14.0 * s, 600, Align::Left, t.text);
-            hits.push((f, Hit::FolderName));
-        }
-    }
-    let apps = m.cfg.folder_apps(&fname);
-    let gy = top + (40.0 * s).round();
-    let cell_w = (iw / COLS as f32).floor();
-    let gx = ix + ((iw - cell_w * COLS as f32) / 2.0).floor();
-    let ch = (CELL_H * s).round();
-    // as many rows as the middle part holds (three at 100%)
-    let rows_fit = ((content_h(m, s) - 40.0 * s) / ch).floor().max(1.0) as usize;
-    let grid = SGrid { x: gx, y: gy, cw: cell_w, ch, n: apps.len().min(rows_fit * COLS), cols: COLS };
-    m.fgrid = Some(grid);
-    // one of its apps is carried: inside it (a new place here), or already out of it (it stays hidden meanwhile)
-    let drag = m.sdrag.clone().filter(|d| d.moved);
-    let carried = drag.clone().filter(|d| d.folder.as_deref() == Some(fname.as_str()));
-    let away = drag.filter(|d| d.folder.as_deref() == Some(fname.as_str()) || d.from.as_deref() == Some(fname.as_str())).map(|d| d.id);
-    let hole = carried.as_ref().and_then(|d| apps.iter().position(|a| *a == d.id));
-    let gap = carried.as_ref().and_then(|d| d.gap(hole));
-    let stay = carried.as_ref().is_some_and(|d| matches!(d.at, DropAt::Gap { at, .. } if SGrid::stays(at, hole)));
-    // the folder's box shows while an app is carried in it: outside the box the app comes out (the box dims)
-    let leaving = carried.as_ref().is_some_and(|d| d.out.is_some());
-    let bk = m.fx.get("fa:box", if carried.is_none() { 0.0 } else if leaving { 0.4 } else { 1.0 }, 0.16);
-    if bk > 0.001 {
-        let b = grid.bounds().inset(-6.0 * s, -4.0 * s).snap();
-        cv.fill_round(b, 16.0 * s, t.tile.a(t.tile.3 * 0.5 * bk));
-        cv.stroke_round(b, 16.0 * s, t.tile_border.a(t.tile_border.3 * bk), 1.0);
-    }
-    drop_marks(cv, t, m, &grid, "fa", hole, gap, stay, s);
-    for (i, aid) in apps.iter().enumerate().take(rows_fit * COLS) {
-        let Some(a) = m.apps.iter().find(|a| &a.id == aid).cloned() else { continue };
-        let r0 = R::new(gx + (i % COLS) as f32 * cell_w, gy + (i / COLS) as f32 * ch, cell_w, ch).inset(2.0 * s, 1.0 * s).snap();
-        hits.push((r0, Hit::FolderApp(i)));
-        // the tiles next to the drop mark move aside a little
-        let part = m.fx.get(&format!("fa:{aid}:n"), grid.part(i, gap) * PART * s, 0.16);
-        let r = R::new((gx + m.fx.get(&format!("fa:{aid}:x"), r0.x - gx, 0.18) + part).round(), (gy + m.fx.get(&format!("fa:{aid}:y"), r0.y - gy, 0.18)).round(), r0.w, r0.h);
-        if away.as_ref() == Some(aid) {
-            continue;
-        }
-        landing_plate(cv, t, m, aid, r, s);
-        let sel = m.sel == i && carried.is_none();
-        plate(cv, t, m, r, Hit::FolderApp(i), sel, 12.0 * s);
-        if sel {
-            sel_rect = Some(r);
-        }
-        let dip = if m.pressed == Some(Hit::FolderApp(i)) { 1.0 * s } else { 0.0 };
-        let isz = (32.0 * s).round();
-        let ir = R::new((r.cx() - isz / 2.0).round(), r.y + (14.0 * s).round() + dip, isz, isz);
-        icon_or_letter(cv, t, m, icons, &format!("app:{}", a.id), &a.name, ir, s);
-        cv.text_wrap(&a.name, R::new(r.x + 3.0 * s, r.y + 52.0 * s, r.w - 6.0 * s, 32.0 * s), 12.0 * s, 400, t.text, 2);
-    }
-    (hits, sel_rect)
-}
-
 /// The marks of a carried tile on a grid: a soft plate at its own place (it goes back there; an accent rim when it
 /// would stay) and a line between the two tiles it would land between. Each grows in and fades out.
 #[allow(clippy::too_many_arguments)]
-fn drop_marks(cv: &Canvas, t: &Theme, m: &mut Model, g: &SGrid, pre: &str, hole: Option<usize>, gap: Option<(usize, bool)>, stay: bool, s: f32) {
+pub(crate) fn drop_marks(cv: &Canvas, t: &Theme, m: &mut Model, g: &SGrid, pre: &str, hole: Option<usize>, gap: Option<(usize, bool)>, stay: bool, s: f32) {
     // only while a tile is carried, and a moment after it is let go (the marks fade out)
     if !(m.sdrag.as_ref().is_some_and(|d| d.moved) || m.sdrag_end.as_ref().is_some_and(|e| e.0.elapsed().as_secs_f32() < 0.3)) {
         return;
@@ -968,7 +729,7 @@ fn drop_marks(cv: &Canvas, t: &Theme, m: &mut Model, g: &SGrid, pre: &str, hole:
 }
 
 /// A tile that was just let go: its lifted plate fades while the tile glides from the pointer to its place.
-fn landing_plate(cv: &Canvas, t: &Theme, m: &Model, id: &str, r: R, s: f32) {
+pub(crate) fn landing_plate(cv: &Canvas, t: &Theme, m: &Model, id: &str, r: R, s: f32) {
     let Some((t0, _)) = m.sdrag_end.as_ref().filter(|e| e.1 == id) else { return };
     let k = 1.0 - (t0.elapsed().as_secs_f32() / (0.18 * crate::model::ANIM)).min(1.0);
     if k > 0.001 {
@@ -979,147 +740,6 @@ fn landing_plate(cv: &Canvas, t: &Theme, m: &Model, id: &str, r: R, s: f32) {
     }
 }
 
-/// The tile under the pointer while it is carried: lifted (a shadow, a little bigger). While a drop mark shows, it
-/// turns to glass (the plate thins out, the name goes), so the line between two tiles, or the tile it would make a
-/// folder with, is seen under it; on that tile it also shrinks a little. Over the bar it fades.
-fn carried_tile(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, d: &SDrag, s: f32) {
-    let hole = match &d.folder {
-        Some(f) => m.cfg.folder_apps(f).iter().position(|a| *a == d.id),
-        None => start_pins(m).iter().position(|p| p.0 == d.id),
-    };
-    let mk = m.fx.get("sd:m", if d.merge_on().is_some() { 1.0 } else { 0.0 }, 0.16);
-    let gk = m.fx.get("sd:g", if d.gap(hole).is_some() { 1.0 } else { 0.0 }, 0.16);
-    let see = mk.max(gk);
-    let grow = (7.0 * mk - 3.0) * s;
-    let r = R::new(d.x - d.grab.0, d.y - d.grab.1, d.size.0, d.size.1).inset(grow, grow);
-    let a = if d.bar_at.is_some() { 0.6 } else { 1.0 };
-    let pa = a * (1.0 - 0.78 * see);
-    cv.shadow(r, 14.0 * s, 6.0 * s, 16.0 * s, 0.28 * pa);
-    cv.fill_round(r, 14.0 * s, t.solid.mix(t.accent, 0.22).a(0.96 * pa));
-    cv.stroke_round(r, 14.0 * s, t.tile_border.a(t.tile_border.3 * (1.0 + see)), 1.0);
-    let isz = (34.0 * s).round();
-    if let Some(fname) = d.id.strip_prefix(FOLDER) {
-        let fr = R::new((r.cx() - 23.0 * s).round(), r.y + (7.0 * s).round(), (46.0 * s).round(), (46.0 * s).round());
-        folder_icon(cv, t, m, icons, fname, fr, s);
-    } else {
-        let ir = R::new((r.cx() - isz / 2.0).round(), r.y + ((15.0 - 4.0 * mk) * s).round(), isz, isz);
-        icon_or_letter(cv, t, m, icons, &format!("app:{}", d.id), &d.name, ir, s);
-    }
-    let ta = a * (1.0 - see);
-    if ta > 0.01 {
-        cv.text_wrap(&d.name, R::new(r.x + 3.0 * s, r.y + (55.0 - 9.0 * mk) * s, r.w - 6.0 * s, 32.0 * s), 12.0 * s, 500, t.text.a(ta), 2);
-    }
-}
-
-/// A folder tile: a rounded box with up to four of its apps' icons.
-fn folder_icon(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, name: &str, r: R, s: f32) {
-    cv.fill_round(r, 9.0 * s, t.tile);
-    cv.stroke_round(r, 9.0 * s, t.tile_border, 1.0);
-    let out = m.sdrag.as_ref().filter(|d| d.moved && d.from.as_deref() == Some(name)).map(|d| d.id.clone());
-    let apps: Vec<String> = m.cfg.folder_apps(name).into_iter().filter(|a| out.as_ref() != Some(a)).collect();
-    let isz = ((r.w - 10.0 * s) / 2.0).floor();
-    for (k, id) in apps.iter().take(4).enumerate() {
-        let x = r.x + 4.0 * s + (k % 2) as f32 * (isz + 2.0 * s);
-        let y = r.y + 4.0 * s + (k / 2) as f32 * (isz + 2.0 * s);
-        if let Some(b) = icons.get(cv, m, &format!("app:{id}"), isz as u32) {
-            cv.bitmap(&b, R::new(x, y, isz, isz), 1.0);
-        }
-    }
-}
-
-/// Home: pinned apps, then recent files.
-fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f32, top: f32, iw: f32, s: f32) -> (Vec<(R, Hit)>, Option<R>) {
-    let mut hits = vec![];
-    let mut sel_rect = None;
-    let hh = (28.0 * s).round();
-    heading(cv, t, R::new(ix + 4.0 * s, top, 200.0 * s, hh), "Pinned", s);
-    hits.push((R::new(ix, top, 200.0 * s, hh), Hit::PinnedHead));
-    let bw = (cv.measure("All apps", 12.5 * s, 500) + 40.0 * s).round();
-    let br = R::new(ix + iw - bw, top, bw, hh);
-    pill(cv, t, m, br, "All apps", Some((g::CHEVRON_RIGHT, true)), Hit::AllAppsBtn, s);
-    hits.push((br, Hit::AllAppsBtn));
-    let pins = start_pins(m);
-    let np = pins.len();
-    let gy = top + (34.0 * s).round();
-    let cell_w = (iw / COLS as f32).floor();
-    let gx = ix + ((iw - cell_w * COLS as f32) / 2.0).floor();
-    let ch = (CELL_H * s).round();
-    if pins.is_empty() {
-        cv.text("No pinned apps", R::new(ix + 4.0 * s, gy, iw, ch), 13.0 * s, 400, Align::Left, t.text3);
-    }
-    let grid = SGrid { x: gx, y: gy, cw: cell_w, ch, n: np, cols: COLS };
-    m.sgrid = Some(grid);
-    // a carried tile (its own place stays empty; an app carried out of a folder has none here)
-    let carried = m.sdrag.clone().filter(|d| d.moved && d.folder.is_none());
-    let hole = carried.as_ref().and_then(|d| pins.iter().position(|p| p.0 == d.id));
-    let merge_on = carried.as_ref().and_then(|d| d.merge_on());
-    let gap = carried.as_ref().and_then(|d| d.gap(hole));
-    let stay = carried.as_ref().is_some_and(|d| matches!(d.at, DropAt::Gap { at, .. } if SGrid::stays(at, hole)));
-    drop_marks(cv, t, m, &grid, "sp", hole, gap, stay, s);
-    for (i, (id, name)) in pins.iter().enumerate() {
-        let r0 = R::new(gx + (i % COLS) as f32 * cell_w, gy + (i / COLS) as f32 * ch, cell_w, ch).inset(2.0 * s, 1.0 * s).snap();
-        hits.push((r0, Hit::StartApp(i)));
-        // a tile slides to its new place (a drop reorders the pins); the tiles next to the drop mark move aside
-        // (eased relative to the grid: a view sliding sideways moves the grid at once)
-        let part = m.fx.get(&format!("sp:{id}:n"), grid.part(i, gap) * PART * s, 0.16);
-        let r = R::new((gx + m.fx.get(&format!("sp:{id}:x"), r0.x - gx, 0.18) + part).round(), (gy + m.fx.get(&format!("sp:{id}:y"), r0.y - gy, 0.18)).round(), r0.w, r0.h);
-        if hole == Some(i) {
-            continue;
-        }
-        landing_plate(cv, t, m, id, r, s);
-        // the tile the carried app rests on: a ring grows (dropped now, the two make a folder)
-        let mk = m.fx.get(&format!("sp:{id}:m"), if merge_on == Some(i) { 1.0 } else { 0.0 }, 0.16);
-        if mk > 0.001 {
-            let rr = r.inset(-3.0 * s * mk, -3.0 * s * mk);
-            cv.fill_round(rr, 14.0 * s, t.accent.a(0.18 * mk));
-            cv.stroke_round(rr, 14.0 * s, t.accent.a(0.85 * mk), 1.5 * s);
-        }
-        let sel = m.sel == i && carried.is_none();
-        plate(cv, t, m, r, Hit::StartApp(i), sel, 12.0 * s);
-        if sel {
-            sel_rect = Some(r);
-        }
-        let dip = if m.pressed == Some(Hit::StartApp(i)) { 1.0 * s } else { 0.0 };
-        let isz = (32.0 * s).round();
-        let ir = R::new((r.cx() - isz / 2.0).round(), r.y + (14.0 * s).round() + dip, isz, isz);
-        if id.starts_with(FOLDER) {
-            let fr = R::new((r.cx() - 22.0 * s).round(), r.y + (6.0 * s).round() + dip, (44.0 * s).round(), (44.0 * s).round());
-            folder_icon(cv, t, m, icons, name, fr, s);
-        } else {
-            icon_or_letter(cv, t, m, icons, &format!("app:{id}"), name, ir, s);
-        }
-        // long names wrap to a second line instead of being cut short
-        cv.text_wrap(name, R::new(r.x + 3.0 * s, r.y + 52.0 * s, r.w - 6.0 * s, 32.0 * s), 12.0 * s, 400, t.text, 2);
-    }
-    // recently installed apps (never files: Sajjad 2026-11-29)
-    let ry0 = gy + pin_rows(np) as f32 * ch + (14.0 * s).round();
-    heading(cv, t, R::new(ix + 4.0 * s, ry0, 200.0 * s, hh), "Recently added", s);
-    let rows_y = ry0 + (34.0 * s).round();
-    let col_w = (iw / 2.0).floor();
-    let rh = (REC_H * s).round();
-    if m.new_apps.is_empty() {
-        cv.text("No new apps", R::new(ix + 4.0 * s, rows_y, iw, rh), 13.0 * s, 400, Align::Left, t.text3);
-    }
-    let fresh: Vec<(String, String, u64)> = m.new_apps.iter().filter_map(|(id, age)| m.apps.iter().find(|a| &a.id == id).map(|a| (id.clone(), a.name.clone(), *age))).collect();
-    for (j, (id, name, age)) in fresh.iter().enumerate().take(RECENT_N) {
-        let i = np + j;
-        let r = R::new(ix + (j % 2) as f32 * col_w, rows_y + (j / 2) as f32 * rh, col_w - 4.0 * s, rh - 2.0 * s).snap();
-        let sel = m.sel == i;
-        plate(cv, t, m, r, Hit::StartRecent(j), sel, 10.0 * s);
-        if sel {
-            sel_rect = Some(r);
-        }
-        let isz = (28.0 * s).round();
-        let ir = R::new(r.x + (10.0 * s).round(), (r.cy() - isz / 2.0).round(), isz, isz);
-        icon_or_letter(cv, t, m, icons, &format!("app:{id}"), name, ir, s);
-        let tx = ir.r() + 12.0 * s;
-        cv.text(name, R::new(tx, r.y + 7.0 * s, r.r() - tx - 8.0 * s, 19.0 * s), 13.0 * s, 500, Align::Left, t.text);
-        cv.text(&installed_ago(*age), R::new(tx, r.y + 26.0 * s, r.r() - tx - 8.0 * s, 17.0 * s), 11.5 * s, 400, Align::Left, t.text3);
-        hits.push((r, Hit::StartRecent(j)));
-    }
-    (hits, sel_rect)
-}
-
 /// "Installed today", "Installed yesterday", "Installed 5 days ago" (Start's Recently added rows).
 pub fn installed_ago(secs: u64) -> String {
     match secs / 86400 {
@@ -1128,143 +748,6 @@ pub fn installed_ago(secs: u64) -> String {
         d if d < 14 => format!("Installed {d} days ago"),
         d => format!("Installed {} weeks ago", d / 7),
     }
-}
-
-/// All apps: back button, A-Z list in two columns with letter headings, or the letter grid.
-fn draw_all(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f32, top: f32, iw: f32, h: f32, s: f32) -> (Vec<(R, Hit)>, Option<R>) {
-    let mut hits = vec![];
-    let mut sel_rect = None;
-    let hh = (28.0 * s).round();
-    let bw = (cv.measure("Back", 12.5 * s, 500) + 42.0 * s).round();
-    let br = R::new(ix, top, bw, hh);
-    pill(cv, t, m, br, "Back", Some((GLYPH_BACK, false)), Hit::BackBtn, s);
-    hits.push((br, Hit::BackBtn));
-    cv.text(&format!("{} apps", m.apps.len()), R::new(ix + iw - 200.0 * s, top, 196.0 * s, hh), 12.5 * s, 500, Align::Right, t.text3);
-    let list = R::new(ix - 4.0 * s, top + (36.0 * s).round(), iw + 8.0 * s, h - (36.0 * s).round()).snap();
-    let groups = app_groups(&m.apps);
-    if m.letters {
-        // the letter grid: every heading as a button, 7 columns
-        let cols = 7;
-        let cw = (list.w / cols as f32).floor();
-        let chh = (44.0 * s).round();
-        for (gi, (l, _)) in groups.iter().enumerate() {
-            let r = R::new(list.x + (gi % cols) as f32 * cw, list.y + (gi / cols) as f32 * chh, cw, chh).inset(3.0 * s, 3.0 * s).snap();
-            cv.fill_round(r, 10.0 * s, t.tile);
-            if m.hover == Some(Hit::LetterPick(gi)) || m.pressed == Some(Hit::LetterPick(gi)) {
-                cv.fill_round(r, 10.0 * s, t.hover);
-            }
-            cv.text(l, r, 15.0 * s, 600, Align::Center, t.accent);
-            hits.push((r, Hit::LetterPick(gi)));
-        }
-        return (hits, None);
-    }
-    let (lines, total) = all_lines(&groups, s);
-    let max_scroll = (total - list.h).max(0.0);
-    m.all_scroll = m.all_scroll.clamp(0.0, max_scroll);
-    m.all_target = m.all_target.clamp(0.0, max_scroll);
-    let scroll = m.all_scroll.round();
-    let order = all_order(&lines);
-    let sel_app = if m.start_view == StartView::AllApps { order.get(m.sel).copied() } else { None };
-    cv.clip(list);
-    let col_w = (list.w / 2.0).floor();
-    let rh = (ROW_H * s).round();
-    for ln in &lines {
-        match ln {
-            Line::Head(gi, y) => {
-                let y = list.y + y - scroll;
-                if y + LET_H * s < list.y || y > list.b() {
-                    continue;
-                }
-                let r = R::new(list.x + 4.0 * s, y + 4.0 * s, 40.0 * s, LET_H * s - 6.0 * s).snap();
-                if m.hover == Some(Hit::Letter(*gi)) || m.pressed == Some(Hit::Letter(*gi)) {
-                    cv.fill_round(r, 8.0 * s, t.hover);
-                }
-                cv.text(&groups[*gi].0, r, 14.0 * s, 600, Align::Center, t.accent);
-                if y >= list.y - 1.0 && y + LET_H * s <= list.b() + 1.0 {
-                    hits.push((r, Hit::Letter(*gi)));
-                }
-            }
-            Line::Apps(pair, y) => {
-                let y = list.y + y - scroll;
-                if y + rh < list.y || y > list.b() {
-                    continue;
-                }
-                for (c, ai) in pair.iter().enumerate() {
-                    let Some(ai) = *ai else { continue };
-                    let Some(a) = m.apps.get(ai).cloned() else { continue };
-                    let r = R::new(list.x + c as f32 * col_w, y, col_w - 4.0 * s, rh).snap();
-                    let sel = sel_app == Some(ai);
-                    plate(cv, t, m, r, Hit::AllApp(ai), sel, 10.0 * s);
-                    if sel {
-                        sel_rect = Some(r);
-                    }
-                    let isz = (24.0 * s).round();
-                    let ir = R::new(r.x + (10.0 * s).round(), (r.cy() - isz / 2.0).round(), isz, isz);
-                    icon_or_letter(cv, t, m, icons, &format!("app:{}", a.id), &a.name, ir, s);
-                    cv.text(&a.name, R::new(ir.r() + 12.0 * s, r.y, r.r() - ir.r() - 18.0 * s, r.h), 13.0 * s, 400, Align::Left, t.text);
-                    // only fully visible rows take clicks
-                    let vis = R::new(r.x, r.y.max(list.y), r.w, r.b().min(list.b()) - r.y.max(list.y));
-                    if vis.h > rh * 0.5 {
-                        hits.push((vis, Hit::AllApp(ai)));
-                    }
-                }
-            }
-        }
-    }
-    cv.unclip();
-    // thin scroll mark
-    if total > list.h {
-        let track = R::new(list.r() - 3.0 * s, list.y + 2.0 * s, 3.0 * s, list.h - 4.0 * s);
-        let th = (track.h * list.h / total).max(24.0 * s);
-        let pos = if max_scroll > 0.0 { scroll / max_scroll } else { 0.0 };
-        cv.fill_round(R::new(track.x, track.y + (track.h - th) * pos, track.w, th), 1.5 * s, t.text3.a(0.5));
-    }
-    (hits, sel_rect)
-}
-
-/// Where the list must scroll so the selected app shows.
-pub fn all_scroll_to_sel(m: &Model, list_h: f32, s: f32) -> Option<f32> {
-    let groups = app_groups(&m.apps);
-    let (lines, _) = all_lines(&groups, s);
-    let order = all_order(&lines);
-    let ai = *order.get(m.sel)?;
-    let y = lines.iter().find_map(|l| if let Line::Apps(p, y) = l { p.contains(&Some(ai)).then_some(*y) } else { None })?;
-    let rh = ROW_H * s;
-    if y < m.all_target + LET_H * s {
-        Some((y - LET_H * s).max(0.0))
-    } else if y + rh > m.all_target + list_h {
-        Some(y + rh - list_h + 8.0 * s)
-    } else {
-        None
-    }
-}
-
-/// Height of the All apps list area (for scrolling from the keyboard).
-pub fn all_list_h(m: &Model, s: f32) -> f32 {
-    let np = start_pins(m).len();
-    ((34.0 + pin_rows(np) as f32 * CELL_H + 14.0 + 34.0 + 3.0 * REC_H) * s).round() - (36.0 * s).round()
-}
-
-/// Scroll offset of letter group `gi`.
-pub fn group_y(m: &Model, gi: usize, s: f32) -> f32 {
-    let groups = app_groups(&m.apps);
-    let (lines, _) = all_lines(&groups, s);
-    lines.iter().find_map(|l| if let Line::Head(g, y) = l { (*g == gi).then_some(*y) } else { None }).unwrap_or(0.0)
-}
-
-/// Index in the All apps order of the first app of group `gi`.
-pub fn group_first(m: &Model, gi: usize) -> usize {
-    let groups = app_groups(&m.apps);
-    let (lines, _) = all_lines(&groups, 1.0);
-    let order = all_order(&lines);
-    groups.get(gi).and_then(|g| g.1.first()).and_then(|a| order.iter().position(|x| x == a)).unwrap_or(0)
-}
-
-/// The app at All apps position `i`.
-pub fn all_app(m: &Model, i: usize) -> Option<usize> {
-    let groups = app_groups(&m.apps);
-    let (lines, _) = all_lines(&groups, 1.0);
-    all_order(&lines).get(i).copied()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1547,30 +1030,5 @@ mod tests {
         let g = app_groups(&apps);
         let heads: Vec<&str> = g.iter().map(|x| x.0.as_str()).collect();
         assert_eq!(heads, ["#", "A", "B", "Z", "آ", "پ"]);
-    }
-    #[test]
-    fn home_keys() {
-        // 8 pins (6 + 2), 4 recent files
-        assert_eq!(home_nav(8, 4, 0, Nav::Down), 6);
-        assert_eq!(home_nav(8, 4, 2, Nav::Down), 8); // no pin below, left half: first recent file
-        assert_eq!(home_nav(8, 4, 5, Nav::Down), 9); // right side -> right recent column
-        assert_eq!(home_nav(8, 4, 8, Nav::Down), 10);
-        assert_eq!(home_nav(8, 4, 10, Nav::Up), 8);
-        assert_eq!(home_nav(8, 4, 9, Nav::Up), 7); // right column -> the last pin (row 2 has 2)
-        assert_eq!(home_nav(8, 4, 11, Nav::Right), 11);
-        assert_eq!(home_nav(0, 0, 0, Nav::Down), 0);
-    }
-    #[test]
-    fn all_keys() {
-        let apps: Vec<App> = ["a1", "a2", "a3", "b1", "b2"].iter().map(|n| App { name: n.to_string(), id: n.to_string(), ..Default::default() }).collect();
-        let g = app_groups(&apps);
-        let (lines, total) = all_lines(&g, 1.0);
-        assert_eq!(total, 2.0 * LET_H + 3.0 * ROW_H);
-        // rows: [a1 a2] [a3 -] [b1 b2]
-        assert_eq!(all_order(&lines).len(), 5);
-        assert_eq!(all_nav(&lines, 1, Nav::Down), 2); // a2 -> a3 (no right cell)
-        assert_eq!(all_nav(&lines, 2, Nav::Down), 3);
-        assert_eq!(all_nav(&lines, 4, Nav::Up), 2);
-        assert_eq!(all_nav(&lines, 4, Nav::Right), 4);
     }
 }

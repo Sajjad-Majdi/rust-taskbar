@@ -54,6 +54,9 @@ pub struct Config {
     /// each island (LEFT, APPS, STATUS) shown all the time (false) or hidden at its screen edge until the
     /// pointer comes there (true) (Sajjad 2026-11-28: «هر سه جزیره ... hide و unhide ... جدا جدا»)
     pub autohide: [bool; 3],
+    /// the full-width bar is one bar: it auto-hides as a whole or not at all (Sajjad 2026-11-30); the islands' own
+    /// values above stay for when the islands come back
+    pub full_autohide: bool,
     /// a maximized app on a monitor hides all its islands (they come back at the screen edge, like auto-hide)
     pub hide_on_max: bool,
     /// app icons grow under the pointer (like the macOS Dock)
@@ -68,6 +71,14 @@ pub struct Config {
     pub start_pins: Option<Vec<String>>,
     /// folders on the Start page: (name, app ids); a folder sits in `start_pins` as "folder:<name>"
     pub start_folders: Vec<(String, Vec<String>)>,
+    /// the Start page's layout (Sajjad 2026-11-30: «بتونه layout رو تغییر بده»): the right column's sections in the
+    /// user's order (SEC_FREQ, SEC_RECENT, SEC_PINNED, "folder:<name>"; empty = the default order), the sections he
+    /// hid (these keys, and SEC_ALL for the All apps column), the All apps column at the right, and the groups he put
+    /// in an order of his own by dragging (every other group shows its most used apps first)
+    pub start_order: Vec<String>,
+    pub start_hidden: Vec<String>,
+    pub start_all_right: bool,
+    pub start_manual: Vec<String>,
     /// the way back to DWM's own acrylic (blur over the whole window rectangle, square corners): only set by
     /// hand in bar.json ("old_glass": true) should the backdrop visual ever fail on a PC
     pub old_glass: bool,
@@ -130,9 +141,22 @@ pub fn snap_to_edge(x: f32, y: f32, w: f32, h: f32) -> (Edge, f32) {
     (edge, k)
 }
 
+impl Config {
+    /// Does island `k` auto-hide? The full-width bar is one bar: all of it or none of it (its own setting).
+    pub fn hides(&self, k: usize) -> bool {
+        if self.full { self.full_autohide } else { self.autohide[k] }
+    }
+
+    /// Does the full-width bar keep its strip of the screen free (maximized windows end at its top)? Not while it
+    /// auto-hides (like Windows' own), never for the floating islands.
+    pub fn reserves(&self) -> bool {
+        self.full && !self.full_autohide
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], old_glass: false, quick_order: vec![], isl_pos: [None; 3] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, autohide: [false; 3], full_autohide: false, hide_on_max: true, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_pins: None, start_folders: vec![], start_order: vec![], start_hidden: vec![], start_all_right: false, start_manual: vec![], old_glass: false, quick_order: vec![], isl_pos: [None; 3] }
     }
 }
 
@@ -204,6 +228,7 @@ impl Config {
                 _ => 0,
             },
             autohide: [vis("left_vis", false), vis("apps_vis", false), vis("status_vis", v["status_fold"].as_bool().unwrap_or(false))],
+            full_autohide: v["full_vis"].as_str() == Some("auto"),
             hide_on_max: v["hide_on_max"].as_bool().unwrap_or(d.hide_on_max),
             magnify: v["magnify"].as_bool().unwrap_or(d.magnify),
             full: v["bar"].as_str() == Some("full"),
@@ -214,6 +239,12 @@ impl Config {
                 .as_array()
                 .map(|a| a.iter().filter_map(|f| Some((f["name"].as_str()?.to_string(), f["apps"].as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect()))).collect())
                 .unwrap_or_default(),
+            // 0.4.16: the two-column Start page; a file from before has none of this (the default layout, the user's
+            // pins and folders as they are)
+            start_order: strs(&v["start_layout"]["order"]),
+            start_hidden: strs(&v["start_layout"]["hidden"]),
+            start_all_right: v["start_layout"]["all"].as_str() == Some("right"),
+            start_manual: strs(&v["start_layout"]["manual"]),
             old_glass: v["old_glass"].as_bool().unwrap_or(false),
             quick_order: v["quick_tiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             isl_pos: [0, 1, 2].map(|k| {
@@ -268,10 +299,11 @@ impl Config {
             "transparency_pct": self.transp, "colour_strength_pct": self.strength,
             "left": (["workspaces", "desktops", "none"][self.left.min(2) as usize]),
             "left_last": (["workspaces", "desktops"][self.left_was.min(1) as usize]),
-            "left_vis": vis(self.autohide[LEFT]), "apps_vis": vis(self.autohide[APPS]), "status_vis": vis(self.autohide[STATUS]),
+            "left_vis": vis(self.autohide[LEFT]), "apps_vis": vis(self.autohide[APPS]), "status_vis": vis(self.autohide[STATUS]), "full_vis": vis(self.full_autohide),
             "hide_on_max": self.hide_on_max, "magnify": self.magnify, "bar": if self.full { "full" } else { "islands" }, "apps": if self.apps_left { "left" } else { "centre" },
             "start_pins": self.start_pins,
             "start_folders": self.start_folders.iter().map(|(n, a)| json!({"name": n, "apps": a})).collect::<Vec<_>>(),
+            "start_layout": {"order": self.start_order, "hidden": self.start_hidden, "all": if self.start_all_right { "right" } else { "left" }, "manual": self.start_manual},
         });
         let mut v = v;
         if self.old_glass {
@@ -285,6 +317,11 @@ impl Config {
         }
         v
     }
+}
+
+/// The strings of a JSON array (nothing for anything else).
+fn strs(v: &Value) -> Vec<String> {
+    v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
 }
 
 /// The label of a virtual desktop on the bar: its number, or the name the user gave it.
@@ -411,6 +448,10 @@ impl Config {
             None => pins.push(entry),
         }
         self.start_folders.push((name.clone(), vec![id.to_string()]));
+        // a name used before starts fresh: shown, most used first
+        let key = format!("{FOLDER}{name}");
+        self.start_hidden.retain(|k| *k != key);
+        self.start_manual.retain(|k| *k != key);
         name
     }
 
@@ -507,6 +548,14 @@ impl Config {
                 *x = n.clone();
             }
         }
+        // its place, its hidden state and its own order go with the new name
+        for v in [&mut self.start_order, &mut self.start_hidden, &mut self.start_manual] {
+            for x in v.iter_mut() {
+                if *x == o {
+                    *x = n.clone();
+                }
+            }
+        }
         true
     }
 
@@ -596,6 +645,160 @@ impl Config {
         }
         self.start_pins = Some(pins);
         true
+    }
+}
+
+/// The Start page's sections (0.4.16, Sajjad 2026-11-30): the All apps column, and in the right column Frequent,
+/// Recently added, the loose pinned apps ("Pinned") and one group per folder.
+pub const SEC_ALL: &str = "all";
+pub const SEC_FREQ: &str = "frequent";
+pub const SEC_RECENT: &str = "recent";
+pub const SEC_PINNED: &str = "pinned";
+
+/// A section's heading.
+pub fn sec_title(key: &str) -> String {
+    match key {
+        SEC_ALL => "All apps".into(),
+        SEC_FREQ => "Frequent".into(),
+        SEC_RECENT => "Recently added".into(),
+        SEC_PINNED => "Pinned".into(),
+        k => k.strip_prefix(FOLDER).unwrap_or(k).to_string(),
+    }
+}
+
+/// A group holds pinned apps (Pinned or a folder); Frequent and Recently added are made from use.
+pub fn is_group(key: &str) -> bool {
+    key == SEC_PINNED || key.starts_with(FOLDER)
+}
+
+impl Config {
+    /// Every section of the right column in the user's order: the saved order, and any section it does not know
+    /// yet (a new folder) right after the one before it in the default order. Folders that are gone drop out.
+    /// The default: Frequent, Recently added, Pinned, then the folders as the pinned list has them.
+    pub fn start_sections(&self) -> Vec<String> {
+        let pins = self.start_pins.clone().unwrap_or_default();
+        let mut all: Vec<String> = vec![SEC_FREQ.into(), SEC_RECENT.into(), SEC_PINNED.into()];
+        for p in pins.iter().filter(|p| p.strip_prefix(FOLDER).is_some_and(|n| self.start_folders.iter().any(|f| f.0 == n))) {
+            if !all.contains(p) {
+                all.push(p.clone());
+            }
+        }
+        for f in &self.start_folders {
+            let k = format!("{FOLDER}{}", f.0);
+            if !all.contains(&k) {
+                all.push(k);
+            }
+        }
+        let mut out: Vec<String> = vec![];
+        for k in &self.start_order {
+            if all.contains(k) && !out.contains(k) {
+                out.push(k.clone());
+            }
+        }
+        for (i, k) in all.iter().enumerate() {
+            if out.contains(k) {
+                continue;
+            }
+            let at = all[..i].iter().rev().find_map(|p| out.iter().position(|x| x == p)).map(|j| j + 1).unwrap_or(0);
+            out.insert(at, k.clone());
+        }
+        out
+    }
+
+    /// The sections shown (not hidden), in order.
+    pub fn start_shown(&self) -> Vec<String> {
+        self.start_sections().into_iter().filter(|k| !self.start_hidden.contains(k)).collect()
+    }
+
+    /// The apps of a group as stored: the loose pins (Pinned) or a folder's apps.
+    pub fn group_ids(&self, key: &str) -> Vec<String> {
+        match key.strip_prefix(FOLDER) {
+            Some(n) => self.folder_apps(n),
+            None if key == SEC_PINNED => self.start_pins.clone().unwrap_or_default().into_iter().filter(|p| !p.starts_with(FOLDER)).collect(),
+            None => vec![],
+        }
+    }
+
+    /// The apps of a group as shown: the user's own order once he arranged it by hand, else the most used first
+    /// (apps used alike keep their stored order).
+    pub fn group_shown(&self, key: &str, score: &HashMap<String, f64>) -> Vec<String> {
+        let mut v = self.group_ids(key);
+        // the Pinned row holds what the user put there, in his order (Sajjad 2026-11-30)
+        if key != SEC_PINNED && !self.start_manual.iter().any(|k| k == key) {
+            let sc = |id: &String| score.get(id).copied().unwrap_or(0.0);
+            v.sort_by(|a, b| sc(b).total_cmp(&sc(a)));
+        }
+        v
+    }
+
+    /// App `id` goes into group `key` with the group's apps in exactly the order `order` (which holds `id`): out of
+    /// every other folder and the loose pins first (a folder left empty goes away). The group keeps this order from
+    /// now on (the user placed it by hand).
+    pub fn set_group(&mut self, key: &str, id: &str, order: &[String]) {
+        let target = key.strip_prefix(FOLDER).map(String::from);
+        if target.as_ref().is_some_and(|n| !self.start_folders.iter().any(|f| &f.0 == n)) {
+            return;
+        }
+        for f in &mut self.start_folders {
+            if Some(&f.0) != target.as_ref() {
+                f.1.retain(|x| x != id);
+            }
+        }
+        let empty: Vec<String> = self.start_folders.iter().filter(|f| f.1.is_empty() && Some(&f.0) != target.as_ref()).map(|f| format!("{FOLDER}{}", f.0)).collect();
+        self.start_folders.retain(|f| !f.1.is_empty() || Some(&f.0) == target.as_ref());
+        self.pins_mut().retain(|x| !empty.contains(x));
+        let mut v: Vec<String> = order.iter().filter(|x| !x.starts_with(FOLDER)).cloned().collect();
+        if !v.iter().any(|x| x == id) {
+            v.push(id.to_string());
+        }
+        match &target {
+            Some(n) => {
+                self.pins_mut().retain(|x| x != id);
+                if let Some(f) = self.start_folders.iter_mut().find(|f| &f.0 == n) {
+                    f.1 = v;
+                }
+            }
+            None => {
+                // the loose pins in the new order first, the folder entries after them as they were
+                let pins = self.pins_mut();
+                let folders: Vec<String> = pins.iter().filter(|x| x.starts_with(FOLDER)).cloned().collect();
+                v.extend(folders);
+                *pins = v;
+            }
+        }
+        if !self.start_manual.iter().any(|k| k == key) {
+            self.start_manual.push(key.to_string());
+        }
+    }
+
+    /// Section `key` moves to place `to` among the shown sections (the hidden ones keep their places after them).
+    pub fn move_section(&mut self, key: &str, to: usize) {
+        let mut shown = self.start_shown();
+        let Some(i) = shown.iter().position(|k| k == key) else { return };
+        let k = shown.remove(i);
+        shown.insert(to.min(shown.len()), k);
+        let hidden: Vec<String> = self.start_sections().into_iter().filter(|k| !shown.contains(k)).collect();
+        shown.extend(hidden);
+        self.start_order = shown;
+    }
+
+    pub fn hide_section(&mut self, key: &str) {
+        if !self.start_hidden.iter().any(|k| k == key) {
+            self.start_hidden.push(key.to_string());
+        }
+    }
+
+    pub fn show_section(&mut self, key: &str) {
+        self.start_hidden.retain(|k| k != key);
+    }
+
+    /// Back to the first layout: every section shown in the default order, All apps at the left, every group most
+    /// used first. The pins and folders stay as they are.
+    pub fn reset_layout(&mut self) {
+        self.start_order.clear();
+        self.start_hidden.clear();
+        self.start_all_right = false;
+        self.start_manual.clear();
     }
 }
 
@@ -726,22 +929,18 @@ pub struct QData {
 /// Which part the Start page shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum StartView {
+    /// All apps and the sections (0.4.16: groups open in place, no folder view, no All apps view)
     #[default]
     Home,
-    AllApps,
-    /// typing on the Start page: the results take the middle part
+    /// typing on the Start page: the results take both columns' place
     Search,
-    /// an open folder: the pin index of the folder
-    Folder(usize),
 }
 
 impl StartView {
     pub fn code(self) -> usize {
         match self {
             StartView::Home => 0,
-            StartView::AllApps => 1,
             StartView::Search => 2,
-            StartView::Folder(i) => 10 + i,
         }
     }
 }
@@ -771,8 +970,12 @@ pub enum CtxAct {
     AddToFolder(String, String),
     RemoveFromFolder(String, String),
     Ungroup(String),
-    OpenFolder(usize),
-    RenameFolder(usize),
+    /// a folder's name turns into a text box on its group heading
+    RenameFolder(String),
+    /// a section away (shown again from edit mode), edit mode on, a group back to "most used first"
+    HideSection(String),
+    EditLayout,
+    UsageOrder(String),
     /// how the wallpaper fits (0 center .. 5 span)
     BgFit(u32),
     /// the loose pinned apps into their topic folders (catalog.rs)
@@ -1228,13 +1431,12 @@ pub fn move_between(list: &mut Vec<String>, id: &str, before: Option<&str>, afte
 /// A Start page tile carried by the pointer (page coordinates).
 #[derive(Clone, Debug)]
 pub struct SDrag {
-    /// the pin ("folder:<name>" for a folder) or, inside a folder, the app
+    /// the app carried
     pub id: String,
     pub name: String,
-    /// the open folder it is carried in (None on the main grid)
-    pub folder: Option<String>,
-    /// the folder it was carried out of: it stays in it until it is let go
-    pub from: Option<String>,
+    /// the group it is carried out of (SEC_PINNED or "folder:<name>"); None from Frequent, Recently added or All
+    /// apps (let go on a group, it is pinned there)
+    pub src: Option<String>,
     pub x0: f32,
     pub y0: f32,
     pub x: f32,
@@ -1243,13 +1445,37 @@ pub struct SDrag {
     pub grab: (f32, f32),
     pub size: (f32, f32),
     pub moved: bool,
-    /// where it goes when let go now, and since when
+    /// the group under the pointer, where it goes in it when let go now, and since when
+    pub over: Option<String>,
     pub at: DropAt,
     pub since: std::time::Instant,
-    /// outside the open folder's box since then: after a moment it comes out and the main grid shows
-    pub out: Option<std::time::Instant>,
     /// over the bar: the pinned place it takes there
     pub bar_at: Option<usize>,
+}
+
+/// A section of the Start page carried by its handle in edit mode (page coordinates): the section, the pointer,
+/// where the pointer holds it, and the place it would take now (among the shown sections; for the All apps column:
+/// 0 the left side, 1 the right).
+#[derive(Clone, Debug)]
+pub struct SecDrag {
+    pub key: String,
+    pub x0: f32,
+    pub y0: f32,
+    pub x: f32,
+    pub y: f32,
+    pub grab: (f32, f32),
+    pub moved: bool,
+    pub to: usize,
+}
+
+/// A section as the Start page drew it last: its key, its apps in the shown order, its rectangle (page
+/// coordinates, scrolled), and for a group its tile grid.
+#[derive(Clone, Debug, Default)]
+pub struct SecDrawn {
+    pub key: String,
+    pub ids: Vec<String>,
+    pub r: R,
+    pub grid: Option<SGrid>,
 }
 
 impl SDrag {
@@ -1286,9 +1512,21 @@ pub struct Model {
     pub qwheel: (f32, Option<std::time::Instant>, Option<std::time::Instant>),
     /// when the last one was let go, and which (its marks fade out, its lifted plate too)
     pub sdrag_end: Option<(std::time::Instant, String)>,
-    /// the tile grids as last drawn: the pinned apps, the open folder
-    pub sgrid: Option<SGrid>,
-    pub fgrid: Option<SGrid>,
+    /// the Start page as last drawn: its sections (with their apps and grids), the things the arrows walk through
+    /// (rect, hit, column: 0 All apps, 1 the right column), the two columns' rectangles (All apps, the right one)
+    pub start_secs: Vec<SecDrawn>,
+    pub start_nav: Vec<(R, crate::ui::Hit, u8)>,
+    pub start_cols: (R, R),
+    /// Start's edit mode (sections show handles and hide buttons), a section carried by its handle
+    pub start_edit: bool,
+    pub secdrag: Option<SecDrag>,
+    /// the groups shown whole ("Show all"); the others show their first row
+    pub sec_open: std::collections::HashSet<String>,
+    /// the right column's scroll offset, and where it glides to
+    pub sec_scroll: f32,
+    pub sec_target: f32,
+    /// the folder whose name is being typed (its group heading turns into a text box)
+    pub rename_key: Option<String>,
     /// a pinned app carried along the bar: its id, the pointer's x (bar coordinates), above the bar (unpins)
     pub ddrag: Option<(String, f32, bool)>,
     /// where a Start page app would land on the bar (x of the mark)
@@ -1407,6 +1645,8 @@ pub struct Model {
     /// the screen edge of the island the open page, menu or tooltip belongs to: it opens beside that island,
     /// toward the middle of the screen
     pub pop_edge: Edge,
+    /// the island the open page belongs to, when the page lines up with its end at a screen wall (ui::to_wall)
+    pub pop_isl: crate::gfx::R,
     /// the layout of the app in front (the language list checks it)
     pub kb_hkl: isize,
     /// the mark that was shown before a language change, and when it changed (the marks slide past each other)
@@ -1491,8 +1731,15 @@ impl Model {
             qland: None,
             qwheel: (0.0, None, None),
             sdrag_end: None,
-            sgrid: None,
-            fgrid: None,
+            start_secs: vec![],
+            start_nav: vec![],
+            start_cols: (R::default(), R::default()),
+            start_edit: false,
+            secdrag: None,
+            sec_open: Default::default(),
+            sec_scroll: 0.0,
+            sec_target: 0.0,
+            rename_key: None,
             ddrag: None,
             dock_drop: None,
             ctx_t0: None,
@@ -1531,6 +1778,7 @@ impl Model {
             scr_h: 0.0,
             scr_w: 0.0,
             pop_edge: Edge::Bottom,
+            pop_isl: R::default(),
             kb_hkl: 0,
             kb_anim: None,
             jump: vec![],
@@ -2041,5 +2289,80 @@ mod tests {
         // undone with the folder's own action
         c.ungroup("AI");
         assert_eq!(c.start_pins.clone().unwrap()[1..3], ["OpenAI.ChatGPT_2p2nqsd0c76g0!App", "Claude_pzs8sxrjxfjjc!Claude"]);
+    }
+    #[test]
+    fn start_layout_from_an_old_file() {
+        // a bar.json of 0.4.15: pins and folders, no layout. Every pin and folder stays; the sections come in the
+        // default order, the folders as the pinned list had them
+        let old = json!({"start_pins": ["folder:AI", "a", "folder:Work", "b"], "start_folders": [{"name": "Work", "apps": ["w1", "w2"]}, {"name": "AI", "apps": ["c1"]}]});
+        let c = Config::from_json(&old);
+        assert_eq!(c.start_sections(), [SEC_FREQ, SEC_RECENT, SEC_PINNED, "folder:AI", "folder:Work"]);
+        assert_eq!(c.group_ids(SEC_PINNED), ["a", "b"]);
+        assert_eq!(c.group_ids("folder:Work"), ["w1", "w2"]);
+        assert!(!c.start_all_right && c.start_hidden.is_empty());
+        // saved and read again: the same, now with its layout
+        let mut c = c;
+        c.move_section("folder:Work", 0);
+        c.hide_section(SEC_RECENT);
+        c.start_all_right = true;
+        let back = Config::from_json(&c.to_json());
+        assert_eq!(back.start_shown(), ["folder:Work", SEC_FREQ, SEC_PINNED, "folder:AI"]);
+        assert_eq!(back.start_hidden, [SEC_RECENT]);
+        assert!(back.start_all_right);
+        assert_eq!(back.start_pins, c.start_pins);
+        assert_eq!(back.start_folders, c.start_folders);
+    }
+    #[test]
+    fn start_sections_follow_the_folders() {
+        let mut c = Config { start_pins: Some(vec!["a".into(), "b".into(), "c".into()]), ..Default::default() };
+        c.move_section(SEC_PINNED, 0);
+        assert_eq!(c.start_shown(), [SEC_PINNED, SEC_FREQ, SEC_RECENT]);
+        // a new group comes right after the section before it in the default order (Pinned)
+        let f = c.new_folder("b");
+        assert_eq!(c.start_shown(), [SEC_PINNED, "folder:Folder", SEC_FREQ, SEC_RECENT]);
+        // renamed: its place and state go with it
+        c.hide_section("folder:Folder");
+        assert!(c.rename_folder(&f, "Work"));
+        assert_eq!(c.start_hidden, ["folder:Work"]);
+        c.show_section("folder:Work");
+        // gone (ungrouped): out of the list
+        c.ungroup("Work");
+        assert_eq!(c.start_shown(), [SEC_PINNED, SEC_FREQ, SEC_RECENT]);
+        c.hide_section(SEC_ALL);
+        c.reset_layout();
+        assert_eq!(c.start_shown(), [SEC_FREQ, SEC_RECENT, SEC_PINNED]);
+        assert!(c.start_hidden.is_empty());
+    }
+    #[test]
+    fn groups_most_used_first_until_arranged() {
+        let mut c = Config { start_pins: Some(vec!["p1".into(), "p2".into(), "folder:G".into()]), start_folders: vec![("G".into(), vec!["x".into(), "y".into(), "z".into()])], ..Default::default() };
+        let score: HashMap<String, f64> = [("z".to_string(), 5.0), ("y".to_string(), 1.0), ("p2".to_string(), 9.0)].into_iter().collect();
+        assert_eq!(c.group_shown("folder:G", &score), ["z", "y", "x"]);
+        // the Pinned row keeps the user's own order
+        assert_eq!(c.group_shown(SEC_PINNED, &score), ["p1", "p2"]);
+        // dragged by hand: that order stays
+        c.set_group("folder:G", "x", &["x".into(), "z".into(), "y".into()]);
+        assert_eq!(c.group_shown("folder:G", &score), ["x", "z", "y"]);
+        // a pinned app into the group, at the second place: out of the Pinned row
+        c.set_group("folder:G", "p1", &["x".into(), "p1".into(), "z".into(), "y".into()]);
+        assert_eq!(c.group_ids("folder:G"), ["x", "p1", "z", "y"]);
+        assert_eq!(c.group_ids(SEC_PINNED), ["p2"]);
+        // and back into the Pinned row, first
+        c.set_group(SEC_PINNED, "p1", &["p1".into(), "p2".into()]);
+        assert_eq!(c.group_ids(SEC_PINNED), ["p1", "p2"]);
+        assert_eq!(c.group_ids("folder:G"), ["x", "z", "y"]);
+        assert!(c.start_pins.clone().unwrap().contains(&"folder:G".to_string()));
+        // a group's last app moved out: the group goes
+        let mut d = Config { start_pins: Some(vec!["folder:One".into()]), start_folders: vec![("One".into(), vec!["q".into()])], ..Default::default() };
+        d.set_group(SEC_PINNED, "q", &["q".into()]);
+        assert!(d.start_folders.is_empty());
+        assert_eq!(d.start_pins.clone().unwrap(), ["q"]);
+        // reordered inside a group of one: it stays
+        let mut e = Config { start_folders: vec![("One".into(), vec!["q".into()])], start_pins: Some(vec!["folder:One".into()]), ..Default::default() };
+        e.set_group("folder:One", "q", &["q".into()]);
+        assert_eq!(e.group_ids("folder:One"), ["q"]);
+        // "Most used first" again
+        c.start_manual.retain(|k| k != "folder:G");
+        assert_eq!(c.group_shown("folder:G", &score), ["z", "y", "x"]);
     }
 }

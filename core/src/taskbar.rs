@@ -3,6 +3,9 @@
 //! Rules (Sajjad):
 //! - Maximized windows run under our floating bar: when the Windows taskbar is hidden, every monitor's work area is
 //!   the whole monitor (SPI_SETWORKAREA). No app bar space is reserved. A restore puts the saved work areas back.
+//!   The full-width bar (one bar like Windows' own, Sajjad 2026-11-30: «باید تا بالاش بیان») keeps its strip:
+//!   `set_reserve` makes those monitors' work areas end at the bar's top (not while it auto-hides). The saved
+//!   originals stay the originals, so every restore (quit, guard, restore-taskbar) gives the strip back.
 //! - While hidden, the taskbar auto-hides (Explorer frees its strip only then); the state before is saved and put
 //!   back by every restore.
 //! - No flash at sign-in (Sajjad 2026-11-29: Windows' taskbar showed for a few seconds before ours): when the
@@ -308,6 +311,36 @@ pub fn set_appbar_state(t: &Target, state: u32) {
     }
 }
 
+/// The strip kept free at the bottom of each monitor (its rectangle, pixels), while the full-width bar shows.
+static RESERVE: Mutex<Vec<(RECT, i32)>> = Mutex::new(vec![]);
+
+/// The work area of the monitor `mon` while the Windows taskbar is hidden: all of it, or all but the strip of the
+/// full-width bar at its bottom.
+pub fn work_for(mon: &RECT, reserve: &[(RECT, i32)]) -> RECT {
+    match reserve.iter().find(|(m, _)| rect_eq(m, mon)) {
+        Some((_, px)) if *px > 0 && *px < mon.bottom - mon.top => RECT { bottom: mon.bottom - px, ..*mon },
+        _ => *mon,
+    }
+}
+
+/// The bar's strips to keep free (empty: none, the floating islands). The work areas follow at once when they
+/// changed (on the taskbar holder's thread).
+pub fn set_reserve(v: Vec<(RECT, i32)>) {
+    let Ok(mut g) = RESERVE.lock() else { return };
+    let same = g.len() == v.len() && g.iter().zip(&v).all(|(a, b)| rect_eq(&a.0, &b.0) && a.1 == b.1);
+    if same {
+        return;
+    }
+    *g = v;
+    drop(g);
+    let h = OWNER_HWND.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_TIMER, WPARAM(T_WORKAREA), LPARAM(0));
+        }
+    }
+}
+
 fn set_work_area(r: &RECT) -> Res<()> {
     use windows::Win32::UI::WindowsAndMessaging::{SPI_SETWORKAREA, SPIF_SENDCHANGE, SystemParametersInfoW};
     let mut rr = *r;
@@ -317,18 +350,22 @@ fn set_work_area(r: &RECT) -> Res<()> {
 /// Make every monitor's work area the whole monitor (real target), or record it (fake target).
 /// Returns the monitors changed.
 pub fn apply_full_work_area(t: &Target, st: &mut State) -> Vec<RECT> {
+    let reserve = RESERVE.lock().map(|g| g.clone()).unwrap_or_default();
     let mut changed = vec![];
     for m in monitors::list() {
-        if rect_eq(&m.work, &m.rect) {
-            continue;
-        }
+        let want = work_for(&m.rect, &reserve);
         if t.is_real() {
-            if set_work_area(&m.rect).is_ok() {
-                changed.push(m.rect);
+            if rect_eq(&m.work, &want) {
+                continue;
             }
-        } else if !st.simulated.iter().any(|r| rect_eq(r, &m.rect)) {
-            st.simulated.push(m.rect);
-            changed.push(m.rect);
+            if set_work_area(&want).is_ok() {
+                changed.push(want);
+            }
+        } else if !st.simulated.iter().any(|r| rect_eq(r, &want)) {
+            // a fake taskbar only records it (the strip of another reserve replaces the old record)
+            st.simulated.retain(|r| !(r.left == want.left && r.top == want.top && r.right == want.right));
+            st.simulated.push(want);
+            changed.push(want);
         }
     }
     changed
@@ -882,6 +919,18 @@ mod tests {
         allow_real(false);
         assert!(hide(&Target::Real, 1).is_err());
     }
+    #[test]
+    fn full_bar_keeps_its_strip() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let other = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        assert!(rect_eq(&work_for(&mon, &[]), &mon));
+        assert!(rect_eq(&work_for(&mon, &[(mon, 48)]), &RECT { left: 0, top: 0, right: 1920, bottom: 1032 }));
+        // only its own monitor; nonsense sizes keep the whole monitor
+        assert!(rect_eq(&work_for(&other, &[(mon, 48)]), &other));
+        assert!(rect_eq(&work_for(&mon, &[(mon, 0)]), &mon));
+        assert!(rect_eq(&work_for(&mon, &[(mon, 2000)]), &mon));
+    }
+
     #[test]
     fn work_area_from_tray_edges() {
         let m = r(0, 0, 1920, 1080);

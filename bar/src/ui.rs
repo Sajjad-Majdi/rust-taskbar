@@ -135,7 +135,6 @@ pub enum Hit {
     Activity(usize),
     // launcher
     Result(usize),
-    StartApp(usize),
     Recent(usize),
     AllApp(usize),
     LayoutUndo,
@@ -143,14 +142,9 @@ pub enum Hit {
     StartField,
     /// the text part of a search box (a press there places the caret)
     QueryText,
-    AllAppsBtn,
-    /// the "Pinned" heading of the Start page (its right-click menu: Sort into folders)
-    PinnedHead,
-    BackBtn,
     /// a letter heading of All apps (opens the letter grid) / a letter in the grid
     Letter(usize),
     LetterPick(usize),
-    StartRecent(usize),
     User,
     /// footer buttons: Downloads, Settings, Power
     Foot(usize),
@@ -166,9 +160,23 @@ pub enum Hit {
     RecentAct(usize, usize),
     WebSearch,
     ClearQuery,
-    /// an app inside the open Start folder / the folder's name (click to rename)
-    FolderApp(usize),
+    /// the name of the folder being renamed (a text box on its group heading; in edit mode a click renames)
     FolderName,
+    /// Start (0.4.16): tile i of shown section k (Frequent, Pinned, Recently added, a group)
+    Tile(usize, usize),
+    /// section k's heading (a click shows all or fewer; right-click: its menu), its Show all button, and in edit
+    /// mode its handle and its hide button; startlay::ALL_SEC = the All apps column
+    SecHead(usize),
+    SecMore(usize),
+    SecGrip(usize),
+    SecHide(usize),
+    /// edit mode: hidden section k (in the hidden list) shown again
+    SecShow(usize),
+    /// edit mode: a group's name (a click renames it)
+    SecName(usize),
+    /// the pencil (edit mode on and off) and Reset layout
+    EditBtn,
+    EditReset,
     // quick panel
     QTile(usize),
     /// a Quick Settings tile page's dot
@@ -771,6 +779,28 @@ pub fn pop_place(anchor: R, pw: f32, ph: f32, w: f32, h: f32, gap: f32, edge: Ed
         // at the top: under it; at the bottom: above it, or under it when there is no room above
         Edge::Top => (fit_x(row_x), fit_y(anchor.b() + gap)),
         Edge::Bottom => (fit_x(row_x), if anchor.y - gap - ph < m { anchor.b() + gap } else { anchor.y - gap - ph }.round()),
+    }
+}
+
+/// A page of an island that touches a screen wall lines up with the island's outer end on that wall (Sajjad
+/// 2026-11-30: the calendar stopped short of the right wall): the same right end as the island at the right wall,
+/// the same left end at the left; for an upright island the same top or bottom. `isl`: the island (a zero rect: no
+/// rule), (x, y) the page's place from `pop_place`.
+#[allow(clippy::too_many_arguments)]
+pub fn to_wall(x: f32, y: f32, pw: f32, ph: f32, isl: R, w: f32, h: f32, edge: Edge, s: f32) -> (f32, f32) {
+    if isl.w <= 0.0 || isl.h <= 0.0 {
+        return (x, y);
+    }
+    let near = 24.0 * s;
+    // a bar flush with the wall (the full-width bar): its pages keep a small margin (round glass at the very edge)
+    let m = 8.0 * s;
+    let (l, t, r, b) = (if isl.x < 1.0 { m } else { isl.x }, if isl.y < 1.0 { m } else { isl.y }, if isl.r() > w - 1.0 { w - m } else { isl.r() }, if isl.b() > h - 1.0 { h - m } else { isl.b() });
+    if edge.vertical() {
+        let y = if isl.b() >= h - near { b - ph } else if isl.y <= near { t } else { y };
+        (x, y.max(0.0).round())
+    } else {
+        let x = if isl.r() >= w - near { r - pw } else if isl.x <= near { l } else { x };
+        (x.max(0.0).round(), y)
     }
 }
 
@@ -2177,6 +2207,7 @@ pub fn quick_rect(m: &Model, anchor: R, s: f32) -> R {
     let ph = quick_h(m, &g, s);
     let (w, h) = (if m.scr_w > 0.0 { m.scr_w } else { 1e5 }, if m.scr_h > 0.0 { m.scr_h } else { 1e5 });
     let (px, py) = pop_place(anchor, pw, ph, w, h, 10.0 * s, m.pop_edge, true, s);
+    let (px, py) = to_wall(px, py, pw, ph, m.pop_isl, w, h, m.pop_edge, s);
     R::new(px, py, pw, ph)
 }
 
@@ -2714,6 +2745,7 @@ pub fn draw_menu(cv: &Canvas, t: &Theme, m: &Model, rows: &[(String, u32, MenuAc
     let ph = pad * 2.0 + rows.iter().map(|r| row_h(&r.2)).sum::<f32>().max(rh);
     // beside its button, toward the middle of the screen (above it in the bottom row), never over it
     let (px, py) = pop_place(anchor, pw, ph, w, if m.scr_h > 0.0 { m.scr_h } else { 1e5 }, 12.0 * s, m.pop_edge, false, s);
+    let (px, py) = to_wall(px, py, pw, ph, m.pop_isl, w, if m.scr_h > 0.0 { m.scr_h } else { 1e5 }, m.pop_edge, s);
     let panel = R::new(px, py, pw, ph);
     glass(cv, t, panel, 16.0 * s, s, None, true, m.cfg.blur);
     let mut hits = vec![];
@@ -2764,6 +2796,7 @@ pub fn draw_preview(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache
     let pw = pad + n as f32 * (tw + pad);
     let ph = pad + title_h + th + pad;
     let (px, py) = pop_place(anchor, pw, ph, w, if m.scr_h > 0.0 { m.scr_h } else { 1e5 }, 12.0 * s, m.pop_edge, false, s);
+    let (px, py) = to_wall(px, py, pw, ph, m.pop_isl, w, if m.scr_h > 0.0 { m.scr_h } else { 1e5 }, m.pop_edge, s);
     let panel = R::new(px, py, pw, ph);
     glass(cv, t, panel, 16.0 * s, s, None, true, m.cfg.blur);
     let mut hits = vec![];
@@ -2986,6 +3019,17 @@ mod tests {
         assert_eq!(pop_place(a, 336.0, 300.0, w, h, 10.0, Edge::Bottom, true, s), (1564.0, 708.0));
         let a = R::new(1500.0, 8.0, 400.0, 54.0);
         assert_eq!(pop_place(a, 336.0, 300.0, w, h, 10.0, Edge::Top, true, s), (1564.0, 72.0));
+        // the status island at the right wall: its pages end where it ends (not at the clock 45 px before)
+        let isl = R::new(1500.0, 1018.0, 412.0, 54.0);
+        assert_eq!(to_wall(1530.0, 700.0, 340.0, 300.0, isl, w, h, Edge::Bottom, s), (1572.0, 700.0));
+        // at the left wall the left ends meet; away from the walls nothing changes
+        assert_eq!(to_wall(40.0, 700.0, 340.0, 300.0, R::new(8.0, 1018.0, 300.0, 54.0), w, h, Edge::Bottom, s), (8.0, 700.0));
+        assert_eq!(to_wall(900.0, 700.0, 340.0, 300.0, R::new(800.0, 1018.0, 300.0, 54.0), w, h, Edge::Bottom, s), (900.0, 700.0));
+        // upright at the right wall, at the bottom corner: the page's bottom meets the island's
+        assert_eq!(to_wall(1500.0, 500.0, 340.0, 300.0, R::new(1858.0, 760.0, 54.0, 312.0), w, h, Edge::Right, s), (1500.0, 772.0));
+        assert_eq!(to_wall(1500.0, 500.0, 340.0, 300.0, R::default(), w, h, Edge::Right, s), (1500.0, 500.0));
+        // the full-width bar is flush with the wall: its pages keep 8 px
+        assert_eq!(to_wall(1530.0, 700.0, 340.0, 300.0, R::new(1400.0, 1032.0, 520.0, 48.0), w, h, Edge::Bottom, s), (1572.0, 700.0));
         // a menu at the screen's corner never leaves it
         let a = R::new(0.0, 1018.0, 40.0, 40.0);
         assert_eq!(pop_place(a, 200.0, 100.0, w, h, 12.0, Edge::Bottom, false, s).0, 8.0);

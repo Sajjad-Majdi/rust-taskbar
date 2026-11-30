@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Screenshots of the bar, launcher and quick panel, drawn offscreen by RustTaskbar.exe --shot, each run on a new
 # hidden desktop through `rtb run-hidden` (no window is made; nothing shows on the screen). Real data, read-only.
-# Usage: tools/shots.sh OUT_DIR [debug|release] [r13|r14]   (r13: the round-13 Settings, Quick Settings and search shots;
+# Usage: tools/shots.sh OUT_DIR [debug|release] [r13|r14|r15]   (r13: the round-13 Settings, Quick Settings and search shots;
 # r14: upright islands at the screen's sides, the magnifier near a screen end, Start's default topic folders)
 # Side files (result text, step log) and the shot data folder go to %TEMP%\rtb-shot-data; nothing is deleted.
 set -u
@@ -20,6 +20,25 @@ shot() {
   echo "$name: $(cat "$OUT/$name.png.txt" 2>/dev/null)"
   mv -f "$OUT/$name.png.txt" "$OUT/$name.png.log" "$SIDE/" 2>/dev/null
 }
+if [ "${3:-}" = "r15" ]; then
+  # the two-column Start page (0.4.16), its edit mode, a group open, Start beside an upright island; the calendar
+  # lined up with the status island at the right wall; the full-width bar
+  shot r15-start-dark --dark --panel start --set "fresh=1,freq=5"
+  shot r15-start-light --light --panel start --set "fresh=1,freq=5"
+  shot r15-start-group-open-dark --dark --panel start-expand --set "fresh=1,freq=5"
+  shot r15-start-group-open-light --light --panel start-expand --set "fresh=1,freq=5"
+  shot r15-start-edit-dark --dark --panel start-edit --set "fresh=1,freq=5"
+  shot r15-start-edit-hidden-light --light --panel start-edit-hidden --set "fresh=1,freq=5"
+  shot r15-start-drag-dark --dark --panel start-drag --set "fresh=1,freq=5"
+  shot r15-start-new-profile-dark --dark --panel start --set "fresh=1"
+  shot r15-start-left-island-dark --dark --panel start --set "fresh=1,freq=5,isl1=left:0.5"
+  shot r15-start-left-island-light --light --panel start --set "fresh=1,freq=5,isl1=left:0.5"
+  shot r15-calendar-bottom-right-dark --dark --panel calendar
+  shot r15-quick-bottom-right-light --light --panel quick
+  shot r15-full-width-dark --dark --set "full=1"
+  shot r15-full-width-calendar-light --light --panel calendar --set "full=1"
+  exit 0
+fi
 if [ "${3:-}" = "r14" ]; then
   # islands dragged to the screen's sides stand upright; the magnifier near a screen end; Start's default folders
   shot r14-left-apps-right-status-dark --dark --set "isl1=left:0.5,isl2=right:0.5"

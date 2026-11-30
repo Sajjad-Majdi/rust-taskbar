@@ -59,6 +59,7 @@ pub fn draw_calendar(cv: &Canvas, t: &Theme, m: &Model, anchor: R, w: f32, h: f3
     let foot_h = 44.0 * s;
     let ph = (pad + head_h + 10.0 * s + month_h + wk_h + rows * cell_h + 8.0 * s + occ_h + foot_h).round();
     let (px, py) = crate::ui::pop_place(anchor, pw, ph, w, h, 12.0 * s, m.pop_edge, true, s);
+    let (px, py) = crate::ui::to_wall(px, py, pw, ph, m.pop_isl, w, h, m.pop_edge, s);
     let py = py.clamp(8.0 * s, (h - ph - 8.0 * s).max(8.0 * s)).round();
     let panel = R::new(px, py, pw, ph);
     glass(cv, t, panel, 20.0 * s, s, None, true, m.cfg.blur);
