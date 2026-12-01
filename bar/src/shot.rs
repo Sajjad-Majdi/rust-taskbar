@@ -116,6 +116,8 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     }
     let mut mo = crate::ui::Motion::default();
     let (mut maxed, mut foldk) = (false, None);
+    // the maximized test app: 0 a document editor, 1 a photo viewer (the wallpaper as its picture), 2 a dark editor
+    let mut maxapp = 0u8;
     let mut ai_fail = 0u8;
     for (k, v) in &o.sets {
         let n: f32 = v.parse().unwrap_or(0.0);
@@ -123,15 +125,16 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "transp" => m.cfg.transp = n as u8,
             // a new profile's Start page: the installed apps in their topic folders
             "fresh" => {
-                m.cfg.start_pins = None;
+                m.cfg.start_groups = None;
                 m.cfg.start_folders.clear();
+                m.cfg.folder_size.clear();
+                m.cfg.start_hidden = crate::model::default_hidden();
                 let apps = m.apps.clone();
                 m.cfg.start_defaults(&apps);
             }
-            // Start's Frequent row: launch counts for the first apps of the groups (in memory only)
+            // launch counts for the first apps of the folders (in memory only): Frequent, and most used first
             "freq" => {
-                let score = HashMap::new();
-                let ids: Vec<String> = m.cfg.start_sections().iter().filter(|k| is_group(k)).flat_map(|k| m.cfg.group_shown(k, &score)).take(n.max(1.0) as usize).collect();
+                let ids: Vec<String> = m.cfg.start_folders.iter().flat_map(|f| f.1.iter().take(2).cloned()).take(n.max(1.0) as usize).collect();
                 let v: Vec<(String, u32)> = ids.into_iter().enumerate().map(|(i, id)| (id, 20 - 2 * i as u32)).collect();
                 crate::usage::seed(&v);
             }
@@ -151,16 +154,15 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 let k = (k.as_bytes()[3] - b'0') as usize;
                 m.cfg.isl_pos[k] = v.split_once(':').and_then(|(e, at)| Some((Edge::from_name(e)?, at.parse::<f32>().ok()?.clamp(0.0, 1.0))));
             }
-            // islands hidden at their edge: fold (old name) / svis = status, lvis = left, avis = apps; max = a
-            // maximized app (all away); foldk = how far out every hidden one is (0 away .. 1 out)
-            "fold" | "svis" => m.cfg.autohide[STATUS] = n > 0.0,
-            "lvis" => m.cfg.autohide[LEFT] = n > 0.0,
-            "avis" => m.cfg.autohide[APPS] = n > 0.0,
+            // max = a maximized app (Full screen: the bar makes way; Reserve space: it ends above the bar's strip,
+            // the strip filled with a blur of its colours); maxmode = 0 Full screen / 1 Reserve space; foldk = how far
+            // out the islands that make way are (0 away .. 1 out)
             "max" => maxed = n > 0.0,
+            "maxapp" => maxapp = n as u8,
+            "maxmode" => m.cfg.max_mode = if n > 0.0 { MAX_RESERVE } else { MAX_FULL },
             "foldk" => foldk = Some(n),
             "magnify" => m.cfg.magnify = n > 0.0,
             "full" => m.cfg.full = n > 0.0,
-            "fullauto" => m.cfg.full_autohide = n > 0.0,
             "appsleft" => m.cfg.apps_left = n > 0.0,
             "langpop" => m.lang_pop = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(600)),
             "net" => m.cfg.meter = n > 0.0,
@@ -183,7 +185,6 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             // aifail=1: AI search did not answer (its one plain line under "Ask AI"); 2: nobody signed in
             "aifail" => ai_fail = n as u8,
             "moved" => m.cfg.isl_pos[APPS] = (n > 0.0).then_some((Edge::Top, 0.5)),
-            "keep" => m.cfg.hide_on_max = n <= 0.0,
             // VPN tiles as if these apps were here (nothing is read or switched): Windscribe on, OpenVPN
             // connecting, WireGuard (opens its app), NordVPN off; "vpn=2" puts the VPN tiles on the first page
             "vpn" => {
@@ -206,7 +207,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         mo.fold[LEFT] = 0.0;
     }
     for k in 0..3 {
-        if m.cfg.hides(k) || (maxed && m.cfg.hide_on_max && !m.cfg.full) {
+        if maxed && m.cfg.gives_way(k) {
             mo.fold[k] = foldk.unwrap_or(0.0);
         }
     }
@@ -243,6 +244,52 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         cv.dc.EndDraw(None, None).map_err(|e| e.message())?;
     }
     let back_bmp: ID2D1Bitmap = windows::core::Interface::cast(&back.target).map_err(|e: windows::core::Error| e.message())?;
+    // a maximized app in Reserve space ends above the bar's strip (its height as the live bar keeps it)
+    let strip = if !maxed || !m.cfg.reserves() {
+        0.0
+    } else if m.cfg.full {
+        (FULL_H * s).ceil()
+    } else {
+        ((ISL_H + EDGE * 2.0) * s).ceil()
+    };
+    // the strip under the islands as the live bar makes it (fill.rs): the app is drawn alone first, its lowest rows
+    // are read back, and the strip's picture is made from them
+    let mut strip_bmp: Option<ID2D1Bitmap> = None;
+    if maxed && strip > 0.0 && !m.cfg.full {
+        let app = Offscreen::new(&cv, w, h).map_err(|e| e.message())?;
+        unsafe {
+            cv.dc.BeginDraw();
+            cv.bitmap(&back_bmp, R::new(0.0, 0.0, w as f32, h as f32), 1.0);
+            fake_app(&cv, w as f32, h as f32 - strip, s, maxapp, pic.as_ref());
+            cv.dc.EndDraw(None, None).map_err(|e| e.message())?;
+        }
+        let px = app.read(&cv).map_err(|e| e.message())?;
+        let sp = strip as usize;
+        let k = crate::fill::SHRINK as usize;
+        let (bw, bh) = ((w as usize / k).max(8), (sp / k).max(4));
+        let y0 = h as usize - 2 * sp;
+        // each small pixel is the mean of its block (as HALFTONE reads the screen)
+        let mut band = crate::fill::Band { w: bw, h: bh, px: Vec::with_capacity(bw * bh) };
+        for by in 0..bh {
+            for bx in 0..bw {
+                let (x0, x1) = (bx * w as usize / bw, ((bx + 1) * w as usize / bw).max(bx * w as usize / bw + 1));
+                let (ya, yb) = (y0 + by * sp / bh, y0 + ((by + 1) * sp / bh).max(by * sp / bh + 1));
+                let (mut acc, mut n) = ([0u32; 3], 0u32);
+                for y in ya..yb.min(h as usize) {
+                    for x in x0..x1.min(w as usize) {
+                        let o = (y * w as usize + x) * 4;
+                        acc[0] += px[o + 2] as u32;
+                        acc[1] += px[o + 1] as u32;
+                        acc[2] += px[o] as u32;
+                        n += 1;
+                    }
+                }
+                band.px.push(acc.map(|a| (a / n.max(1)) as u8));
+            }
+        }
+        let pic = crate::fill::render(&band, w as usize, sp);
+        strip_bmp = cv.make_bitmap(w, sp as u32, &pic);
+    }
     // 2. the scene
     let out = Offscreen::new(&cv, w, h).map_err(|e| e.message())?;
     let blurred = cv.blurred(&back_bmp, 28.0 * s).ok_or("blur effect")?;
@@ -261,13 +308,20 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     } else {
         lay.edge[APPS]
     };
-    // the status island's pages line up with its end at a screen wall (as the live bar does)
-    if p.starts_with("quick") || p.starts_with("tray") || p.starts_with("calendar") {
+    // the calendar and Quick Settings line up with the status island's end at a screen wall (as the live bar does);
+    // the tray's hidden icons open above their own button
+    if p.starts_with("quick") || p.starts_with("calendar") {
         m.pop_isl = lay.status_isl;
     }
     unsafe {
         cv.dc.BeginDraw();
         cv.bitmap(&back_bmp, R::new(0.0, 0.0, w as f32, h as f32), 1.0);
+        if maxed {
+            fake_app(&cv, w as f32, h as f32 - strip, s, maxapp, pic.as_ref());
+            if let Some(b) = &strip_bmp {
+                cv.bitmap(b, R::new(0.0, h as f32 - strip, w as f32, strip), 1.0);
+            }
+        }
         // a dim veil behind open panels (the launcher dims the desktop)
         if o.panel == "launcher" || o.panel == "search" {
             cv.fill(R::new(0.0, 0.0, w as f32, h as f32), C(0.0, 0.0, 0.0, if t.dark { 0.28 } else { 0.12 }));
@@ -287,10 +341,11 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "launcher" | "search" => {
                 let _ = draw_launcher(&cv, &t, &mut m, &mut icons, w as f32, h as f32, s, if lay.edge[APPS] == Edge::Bottom { lay.apps_isl.y } else { h as f32 }, Some(&blurred));
             }
-            "start" | "start-letters" | "start-power" | "start-menu" | "start-search" | "start-search-centre" | "start-expand" | "start-edit" | "start-edit-hidden" | "start-drag" | "start-drag-merge" => {
-                // the two-column Start page: start-expand = its first group open ("Show all"); start-edit = edit mode
-                // (start-edit-hidden: Recently added and a group hidden); start-drag = a pinned app carried into a
-                // group, start-drag-merge = on another pinned app (a new group)
+            "start" | "start-letters" | "start-power" | "start-menu" | "start-folder" | "start-folder-rename" | "start-search" | "start-search-centre" | "start-edit" | "start-drag" | "start-drag-merge" | "start-drag-new" => {
+                // the Start page: groups of folders and apps beside All apps. start-folder = a small folder open over
+                // the page (start-folder-rename: its name being typed); start-menu = a folder's menu (its sizes);
+                // start-edit = edit mode; start-drag = an app carried into a group (the group makes room),
+                // start-drag-merge = resting on a folder (it joins it), start-drag-new = below the last group
                 if o.panel == "start-letters" {
                     m.letters = true;
                 }
@@ -304,69 +359,118 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 if o.panel.starts_with("start-edit") {
                     m.start_edit = true;
                 }
-                if o.panel == "start-edit-hidden" {
-                    m.cfg.hide_section(SEC_RECENT);
-                    if let Some(k) = m.cfg.start_sections().into_iter().filter(|k| k.starts_with(FOLDER)).last() {
-                        m.cfg.hide_section(&k);
+                if o.panel.starts_with("start-folder") {
+                    // a small folder with a few apps (else the first folder)
+                    let pick = m.cfg.start_folders.iter().filter(|f| m.cfg.fsize(&f.0) == 0 && f.1.len() >= 4 && f.1.len() <= 15).map(|f| f.0.clone()).next().or_else(|| m.cfg.start_folders.first().map(|f| f.0.clone()));
+                    m.open_folder = pick.clone();
+                    if o.panel == "start-folder-rename" {
+                        if let Some(n) = pick {
+                            let mut f = crate::field::Field::new(&n);
+                            f.select_all();
+                            m.rename_key = Some(format!("{FOLDER}{n}"));
+                            m.renaming = Some(f);
+                            m.caret = true;
+                        }
                     }
                 }
-                if o.panel == "start-expand" {
-                    let score = crate::usage::scores();
-                    let k = m.cfg.start_shown().into_iter().find(|k| is_group(k) && m.cfg.group_shown(k, &score).len() > 5);
-                    if let Some(k) = k {
-                        m.sec_open.insert(k);
-                    }
+                if o.panel == "start-drag-new" {
+                    m.sec_target = 1e6;
+                    m.sec_scroll = 1e6;
                 }
-                // a pinned app or two for the drag pictures (in memory only: shots never write bar.json)
-                if o.panel.starts_with("start-drag") && m.cfg.group_ids(SEC_PINNED).len() < 2 {
-                    let extra: Vec<String> = m.apps.iter().filter(|a| !m.cfg.on_start(&a.id)).take(3).map(|a| a.id.clone()).collect();
-                    m.cfg.start_pins.get_or_insert_with(Vec::new).extend(extra);
-                }
-                // first draw lays the page out; the menus anchor to what it drew
+                // first draw lays the page out; the menus and drags anchor to what it drew
                 let l = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));
                 let anchor = |h: Hit| l.hits.iter().find(|(_, x)| *x == h).map(|(r, _)| *r).unwrap_or_default();
-                let sec_of = |m: &Model, key: &str| m.start_secs.iter().position(|x| x.key == key);
                 if o.panel == "start-power" {
-                    let r = anchor(Hit::Foot(2));
+                    let r = anchor(Hit::Foot(crate::pages::FOOT_POWER));
                     m.ctx = Some(Ctx { rows: crate::live::power_rows(), anchor: r, armed: Some(4) });
                     m.hover = Some(Hit::Ctx(0));
                 } else if o.panel == "start-menu" {
-                    let si = m.start_secs.iter().position(|x| x.key.starts_with(FOLDER)).unwrap_or(0);
-                    let r = anchor(Hit::Tile(si, 1));
-                    let id = m.start_secs.get(si).and_then(|x| x.ids.get(1)).cloned().unwrap_or_default();
-                    let mut rows = vec![("Open".into(), g::OPEN_EXT, CtxAct::Launch(id.clone())), ("Run as administrator".into(), g::ADMIN, CtxAct::RunAdmin(id.clone())), ("Open file location".into(), g::FOLDER, CtxAct::Locate(id.clone())), (String::new(), 0, CtxAct::Separator), ("Unpin from Start".into(), g::UNPIN, CtxAct::UnpinStart(id.clone())), (String::new(), 0, CtxAct::Separator), ("New group".into(), 0xE8F4, CtxAct::NewFolder(id.clone()))];
-                    rows.push(("Move to Pinned".into(), g::PIN, CtxAct::RemoveFromFolder(id.clone(), String::new())));
-                    m.ctx = Some(Ctx { rows, anchor: R::new(r.x + 40.0 * s, r.y + 50.0 * s, 0.0, 0.0), armed: None });
+                    // the first folder of the first group: its menu (its size ticked)
+                    let at = m.start_grps.first().and_then(|g| g.items.iter().position(|x| x.starts_with(FOLDER)).map(|ii| (g.gi, ii, g.items[ii].clone())));
+                    if let Some((gi, ii, item)) = at {
+                        let name = item.trim_start_matches(FOLDER).to_string();
+                        let r = anchor(Hit::GItem(gi, ii));
+                        let now = m.cfg.fsize(&name) as usize;
+                        let mut rows: Vec<(String, u32, CtxAct)> = ["Small", "Medium", "Large"].iter().enumerate().map(|(k, l)| (l.to_string(), if now == k { g::CHECK } else { 0xECA5 }, CtxAct::FolderSize(name.clone(), k as u8))).collect();
+                        rows.push((String::new(), 0, CtxAct::Separator));
+                        rows.push(("Rename".into(), 0xE8AC, CtxAct::RenameFolder(name.clone())));
+                        rows.push(("Ungroup (apps stay on Start)".into(), 0xE8C6, CtxAct::Ungroup(name.clone())));
+                        rows.push((String::new(), 0, CtxAct::Separator));
+                        rows.push(("Sort into folders".into(), 0xE8CB, CtxAct::SortFolders));
+                        m.ctx = Some(Ctx { rows, anchor: R::new(r.x + 40.0 * s, r.y + 40.0 * s, 0.0, 0.0), armed: None });
+                        m.hover = Some(Hit::Ctx(2));
+                    }
                 }
-                if let (Some(kind), Some(pi)) = (o.panel.strip_prefix("start-drag"), sec_of(&m, SEC_PINNED)) {
-                    let pins = m.start_secs[pi].ids.clone();
-                    let app = |id: &str| (id.to_string(), m.apps.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_default());
-                    let it = app(pins.first().map(String::as_str).unwrap_or(""));
-                    // over a group's second tile (its right quarter), or on the Pinned row's second tile
-                    let gi = m.start_secs.iter().position(|x| x.key.starts_with(FOLDER) && x.ids.len() > 2);
-                    let (key_i, on, fx) = match (kind, gi) {
-                        ("-merge", _) | (_, None) => (pi, anchor(Hit::Tile(pi, 1)), 0.5),
-                        (_, Some(gi)) => (gi, anchor(Hit::Tile(gi, 1)), 0.9),
-                    };
-                    let (x, y) = (on.x + on.w * fx, on.y + on.h * 0.55);
-                    let sec = m.start_secs[key_i].clone();
-                    let g = sec.grid.unwrap_or_default();
-                    let hole = if key_i == pi { Some(0) } else { None };
-                    let at = g.drop_at(x, y, hole, key_i == pi, DropAt::None);
+                if let Some(kind) = o.panel.strip_prefix("start-drag") {
+                    // an app of All apps (not on Start) carried over the first group, or below the last one
+                    let app = m.apps.iter().find(|a| !m.cfg.on_start(&a.id)).or(m.apps.first()).map(|a| (a.id.clone(), a.name.clone())).unwrap_or_default();
+                    let g0 = if kind == "-new" { m.start_grps.last().cloned() } else { m.start_grps.first().cloned() };
                     let now = std::time::Instant::now();
                     let since = now.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(now);
-                    m.sdrag = Some(SDrag { id: it.0, name: it.1, src: Some(SEC_PINNED.to_string()), x0: x, y0: y, x, y, grab: (on.w * 0.5, on.h * 0.45), size: (on.w, on.h), moved: true, over: Some(sec.key.clone()), at, since, bar_at: None });
+                    let cell = m.start_grps.iter().flat_map(|g| g.rest.iter()).find(|(k, _)| !k.starts_with(FOLDER)).map(|(_, r)| (r.w, r.h)).unwrap_or((100.0 * s, 100.0 * s));
+                    let mut d = SDrag { id: app.0, name: app.1, src: None, span: 1, x0: 0.0, y0: 0.0, x: 0.0, y: 0.0, grab: (cell.0 * 0.5, cell.1 * 0.45), size: cell, moved: true, over: None, at: DropAt::None, since, bar_at: None };
+                    if let Some(g) = g0 {
+                        let rects: Vec<R> = g.rest.iter().map(|x| x.1).collect();
+                        match kind {
+                            "-merge" => {
+                                // on the middle of the group's first folder
+                                if let Some(k) = g.rest.iter().position(|x| x.0.starts_with(FOLDER)) {
+                                    let r = rects[k];
+                                    (d.x, d.y) = (r.cx(), r.y + r.h * 0.5);
+                                }
+                            }
+                            "-new" => {
+                                // a first draw with it carried shows the room below the last group (the column at
+                                // its end, the room included)
+                                m.sdrag = Some(d.clone());
+                                m.sec_target = 1e6;
+                                m.sec_scroll = 1e6;
+                                let _ = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));
+                                if let Some(r) = m.new_group_r {
+                                    (d.x, d.y) = (r.cx() + 40.0 * s, r.cy());
+                                }
+                            }
+                            _ => {
+                                // on the right part of its second item
+                                if let Some(r) = rects.get(1).or(rects.first()) {
+                                    (d.x, d.y) = (r.x + r.w * 0.85, r.y + r.h * 0.5);
+                                }
+                            }
+                        }
+                        let keys: Vec<String> = g.rest.iter().map(|x| x.0.clone()).collect();
+                        let merge = |k: usize| keys.get(k).is_some();
+                        if kind == "-new" {
+                            d.over = Some("new".into());
+                            d.at = DropAt::Gap { at: 0, tail: false };
+                        } else {
+                            d.over = Some(format!("grp:{}", g.gi));
+                            d.at = crate::model::group_drop(&rects, d.x, d.y, &merge, DropAt::None);
+                        }
+                    }
+                    (d.x0, d.y0) = (d.x - 60.0 * s, d.y + 30.0 * s);
+                    m.sdrag = Some(d);
                     // every mark at its full size (the first draw fixed the resting values)
                     m.fx = Fx::default();
-                    if m.start_edit {
-                        m.fx.snap("st:edit", 1.0);
-                    }
                 }
                 if m.ctx.is_some() || m.sdrag.is_some() {
                     cv.bitmap(&back_bmp, R::new(0.0, 0.0, w as f32, h as f32), 1.0);
                     draw_bar(&cv, &t, &mut m, &mut icons, &dock, &lay, s, Some(&blurred), Some(Hit::Start));
                     let _ = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));
                 }
+            }
+            "tray" => {
+                // the hidden icons: a few apps' program icons stand in (a shot reads no tray)
+                let fakes: Vec<rtbcore::tray::TrayIcon> = m
+                    .apps
+                    .iter()
+                    .filter(|a| !a.path.is_empty() && a.path.to_lowercase().ends_with(".exe"))
+                    .take(8)
+                    .enumerate()
+                    .map(|(i, a)| rtbcore::tray::TrayIcon { owner: 1, uid: i as u32, guid: None, callback: 0, icon: 0, rev: 0, tip: a.name.clone(), hidden: true, version: 4, pid: 0, exe: a.path.clone() })
+                    .collect();
+                m.tray = fakes;
+                let anchor = lay.hits.iter().find(|(_, x)| *x == Hit::Tray).map(|(r, _)| *r).unwrap_or(lay.status_isl);
+                let _ = crate::live::draw_tray(&cv, &t, &mut m, &mut icons, anchor, s);
             }
 
             "menu" | "preview" => {
@@ -494,4 +598,54 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     icons::save_png(&img, &o.out)?;
     let _ = (D2D1_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, D2D_SIZE_U::default());
     Ok(format!("{} ({}x{}, {} dock items, {} windows, theme {})", o.out, w, h, dock.len(), m.windows.len(), if t.dark { "dark" } else { "light" }))
+}
+
+/// A maximized test app up to `h` (the wallpaper shows nowhere above it): 0 a document editor with a dark side
+/// list, 1 a photo viewer (the wallpaper as its picture, down to its last row), 2 a dark code editor.
+fn fake_app(cv: &Canvas, w: f32, h: f32, s: f32, kind: u8, pic: Option<&ID2D1Bitmap>) {
+    let bar_h = (40.0 * s).round();
+    if kind == 1 {
+        cv.fill(R::new(0.0, 0.0, w, h), C::hex(0x14181D));
+        cv.clip(R::new(0.0, bar_h, w, h - bar_h));
+        match pic {
+            Some(b) => cv.bitmap_cover(b, R::new(0.0, bar_h - h * 0.35, w, h * 1.35)),
+            None => cv.fill_round_vgrad(R::new(0.0, bar_h, w, h - bar_h), 0.0, C::hex(0x3A6EA5), C::hex(0x7A3E2E), 1.0),
+        }
+        cv.unclip();
+        cv.fill(R::new(0.0, 0.0, w, bar_h), C::hex(0x1B2027));
+        cv.text("Meadow.jpg - Photos", R::new(16.0 * s, 0.0, 400.0 * s, bar_h), 13.0 * s, 500, Align::Left, C::hex(0xE6EAF0));
+        return;
+    }
+    if kind == 2 {
+        let side = (w * 0.16).round();
+        cv.fill(R::new(0.0, 0.0, w, h), C::hex(0x161B26));
+        cv.fill(R::new(0.0, 0.0, side, h), C::hex(0x10141D));
+        cv.fill(R::new(0.0, 0.0, w, bar_h), C::hex(0x1E2533));
+        cv.text("main.rs - Editor", R::new(16.0 * s, 0.0, 400.0 * s, bar_h), 13.0 * s, 500, Align::Left, C::hex(0xD8DEE9));
+        let cols = [0x7AA2F7u32, 0x9ECE6A, 0xE0AF68, 0xBB9AF7, 0x7DCFFF];
+        for i in 0..((h - bar_h) / (22.0 * s)) as usize {
+            let y = bar_h + 16.0 * s + i as f32 * 22.0 * s;
+            let ind = ((i * 3) % 4) as f32 * 28.0 * s;
+            let lw = (120.0 + ((i * 53) % 9) as f32 * 70.0) * s;
+            cv.fill_round(R::new(side + 40.0 * s + ind, y, lw, 9.0 * s), 4.0 * s, C::hex(cols[i % cols.len()]).a(0.75));
+        }
+        // a status line at the very bottom, as editors have
+        cv.fill(R::new(0.0, h - 24.0 * s, w, 24.0 * s), C::hex(0x3D59A1));
+        return;
+    }
+    let side = (w * 0.22).round();
+    cv.fill(R::new(0.0, 0.0, w, h), C::hex(0xEEF2F7));
+    cv.fill(R::new(0.0, 0.0, side, h), C::hex(0x25324A));
+    cv.fill(R::new(0.0, 0.0, w, bar_h), C::hex(0x1F5FAF));
+    cv.text("Report.docx - Editor", R::new(16.0 * s, 0.0, 400.0 * s, bar_h), 13.0 * s, 500, Align::Left, C::hex(0xFFFFFF));
+    for i in 0..9 {
+        let y = (70.0 + i as f32 * 34.0) * s;
+        cv.fill_round(R::new(20.0 * s, y, side - 40.0 * s, 20.0 * s), 6.0 * s, C::hex(0x33415C));
+    }
+    let page = R::new(side + 60.0 * s, 70.0 * s, w - side - 120.0 * s, h - 70.0 * s);
+    cv.fill(page, C::hex(0xFFFFFF));
+    for i in 0..((page.h / (28.0 * s)) as usize).saturating_sub(2) {
+        let lw = page.w - 120.0 * s - ((i * 37) % 5) as f32 * 60.0 * s;
+        cv.fill_round(R::new(page.x + 60.0 * s, page.y + 50.0 * s + i as f32 * 28.0 * s, lw, 10.0 * s), 5.0 * s, C::hex(0xD5DCE6));
+    }
 }

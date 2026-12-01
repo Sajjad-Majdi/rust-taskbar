@@ -19,8 +19,11 @@ use rtbcore::search::Hit as SHit;
 use windows::Win32::Graphics::Direct2D::ID2D1Image;
 
 pub const RECENT_N: usize = 6;
-/// footer buttons: Downloads, Settings, Power
-pub const FOOT: [(u32, &str); 3] = [(0xE896, "Downloads"), (g::SETTINGS, "Settings"), (g::POWER, "Power")];
+/// footer buttons: the taskbar's own Settings, Power (Sajjad 2026-12-01: no Downloads button; the gear opens the
+/// taskbar settings)
+pub const FOOT: [(u32, &str); 2] = [(g::SETTINGS, "Taskbar settings"), (g::POWER, "Power")];
+/// the footer's power button
+pub const FOOT_POWER: usize = 1;
 pub const SCOPES: [&str; 5] = ["All", "Apps", "Files", "Settings", "Windows"];
 const GLYPH_COPY: u32 = 0xE8C8;
 /// a search result row
@@ -30,15 +33,24 @@ pub const START_W: f32 = 860.0;
 pub const START_H: f32 = 720.0;
 const GLYPH_EDIT: u32 = 0xE70F;
 
-/// Apps pinned to the Start page, in order: (id, name). A folder comes as ("folder:<name>", name).
+/// Every app on the Start page, group by group (a folder's apps where the folder is), installed ones only:
+/// (id, name).
 pub fn start_pins(m: &Model) -> Vec<(String, String)> {
-    let ids = m.cfg.start_pins.clone().unwrap_or_default();
-    ids.iter()
-        .filter_map(|p| match p.strip_prefix(FOLDER) {
-            Some(name) => m.cfg.start_folders.iter().any(|f| f.0 == name).then(|| (p.clone(), name.to_string())),
-            None => m.apps.iter().find(|a| &a.id == p).map(|a| (a.id.clone(), a.name.clone())),
-        })
-        .collect()
+    let mut out: Vec<(String, String)> = vec![];
+    for (_, items) in m.cfg.groups() {
+        for p in items {
+            let ids = match p.strip_prefix(FOLDER) {
+                Some(name) => m.cfg.folder_apps(name),
+                None => vec![p.clone()],
+            };
+            for id in ids {
+                if let Some(a) = m.apps.iter().find(|a| a.id == id) {
+                    out.push((a.id.clone(), a.name.clone()));
+                }
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -107,7 +119,7 @@ pub enum Nav {
 // shared pieces
 
 pub(crate) fn heading(cv: &Canvas, t: &Theme, r: R, text: &str, s: f32) {
-    cv.text(text, R::new(r.x, r.y, r.w, r.h), 12.5 * s, 600, Align::Left, t.text2);
+    cv.text(text, R::new(r.x, r.y, r.w, r.h), 12.5 * s, 600, Align::Left, t.title);
 }
 
 /// The selection plate (it glides while `m.plate` is set) and the press effect.
@@ -289,6 +301,10 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     let foot_h = (62.0 * s).round();
     let content_h = (panel.b() - foot_h - (12.0 * s).round() - top).max(0.0);
     let area = R::new(px, top, pw, content_h);
+    // what the middle part can be clicked on: only where it shows. Its hits come after the footer's and the field's
+    // (Sajjad 2026-12-01: a folder scrolled under the gear took the gear's click): a tile that reaches under the
+    // footer or the field is cut to the part that is seen
+    let mut content: Vec<(R, Hit)> = vec![];
     cv.clip(area);
     {
         let (h, sr) = match m.start_view {
@@ -301,16 +317,17 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
                 (hits, sr)
             }
         };
-        hits.extend(h);
+        content.extend(h.into_iter().filter_map(|(r, hit)| seen_part(r, area).map(|r| (r, hit))));
         sel_rect = sr.or(sel_rect);
     }
     cv.unclip();
-    // 3. the footer: the user, then (in edit mode Reset layout and Done) the pencil, Downloads, Settings, Power
+    // 3. the footer: the user, then (in edit mode Reset layout and Done) the pencil, the taskbar's Settings, Power
     let fy = panel.b() - foot_h;
     cv.line(px + 1.0, fy + 0.5, panel.r() - 1.0, fy + 0.5, t.line, 1.0);
     let fr = R::new(px + 1.0, fy + 1.0, pw - 2.0, panel.b() - fy - 1.0);
     if cv.clip_round(R::new(px, py, pw, ph), 24.0 * s) {
-        cv.fill(fr, t.tile.a(t.tile.3 * 0.6));
+        // the footer's band: a shade deeper than the page (dark), a light wash (light)
+        cv.fill(fr, if t.dark { t.sink.a(0.20) } else { t.tile.a(t.tile.3 * 0.6) });
         cv.pop_layer();
     }
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "User".into());
@@ -328,7 +345,7 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     let mut left = ix + iw;
     for (i, (gl, _)) in FOOT.iter().enumerate() {
         let r = R::new(ix + iw - (FOOT.len() - i) as f32 * (bw + 6.0 * s) + 6.0 * s, by, bw, bw).snap();
-        let open = i == 2 && m.ctx.as_ref().is_some_and(|c| matches!(c.rows.first().map(|r| &r.2), Some(CtxAct::Power(_))));
+        let open = i == FOOT_POWER && m.ctx.as_ref().is_some_and(|c| matches!(c.rows.first().map(|r| &r.2), Some(CtxAct::Power(_))));
         if open {
             cv.fill_round(r, r.h / 2.0, t.hover);
         }
@@ -372,8 +389,16 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
         v.extend(hits);
         hits = v;
     }
+    hits.extend(content);
     hits.push((field, Hit::StartField));
     LauncherLayout { panel, field, hits, sel: sel_rect }
+}
+
+/// The part of `r` inside `view` (None: nothing of it shows).
+pub(crate) fn seen_part(r: R, view: R) -> Option<R> {
+    let (x0, y0) = (r.x.max(view.x), r.y.max(view.y));
+    let (x1, y1) = (r.r().min(view.r()), r.b().min(view.b()));
+    (x1 - x0 >= 1.0 && y1 - y0 >= 1.0).then(|| R::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 /// A search field: glyph, the typed text or a dim placeholder, the blinking caret, a clear button; the
@@ -734,9 +759,9 @@ pub(crate) fn landing_plate(cv: &Canvas, t: &Theme, m: &Model, id: &str, r: R, s
     let k = 1.0 - (t0.elapsed().as_secs_f32() / (0.18 * crate::model::ANIM)).min(1.0);
     if k > 0.001 {
         let rr = r.inset(-3.0 * s * k, -3.0 * s * k);
-        cv.shadow(rr, 14.0 * s, 6.0 * s * k, 16.0 * s, 0.28 * k);
-        cv.fill_round(rr, 14.0 * s, t.solid.mix(t.accent, 0.22).a(0.96 * k));
-        cv.stroke_round(rr, 14.0 * s, t.tile_border.a(t.tile_border.3 * k), 1.0);
+        cv.shadow(rr, 10.0 * s, 6.0 * s * k, 16.0 * s, 0.28 * k);
+        cv.fill_round(rr, 10.0 * s, t.solid.mix(t.accent, 0.22).a(0.96 * k));
+        cv.stroke_round(rr, 10.0 * s, t.tile_border.a(t.tile_border.3 * k), 1.0);
     }
 }
 

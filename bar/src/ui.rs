@@ -146,7 +146,7 @@ pub enum Hit {
     Letter(usize),
     LetterPick(usize),
     User,
-    /// footer buttons: Downloads, Settings, Power
+    /// footer buttons: the taskbar's Settings, Power
     Foot(usize),
     /// a row of the in-page menu
     Ctx(usize),
@@ -160,20 +160,30 @@ pub enum Hit {
     RecentAct(usize, usize),
     WebSearch,
     ClearQuery,
-    /// the name of the folder being renamed (a text box on its group heading; in edit mode a click renames)
+    /// the name being typed (a group's title or the open folder's title as a text box)
     FolderName,
-    /// Start (0.4.16): tile i of shown section k (Frequent, Pinned, Recently added, a group)
+    /// Start: tile i of shown section k (Frequent, Recently added)
     Tile(usize, usize),
-    /// section k's heading (a click shows all or fewer; right-click: its menu), its Show all button, and in edit
-    /// mode its handle and its hide button; startlay::ALL_SEC = the All apps column
+    /// section k's heading (right-click: its menu), and in edit mode its handle and its hide button;
+    /// startlay::ALL_SEC = the All apps column
     SecHead(usize),
-    SecMore(usize),
     SecGrip(usize),
     SecHide(usize),
     /// edit mode: hidden section k (in the hidden list) shown again
     SecShow(usize),
-    /// edit mode: a group's name (a click renames it)
-    SecName(usize),
+    /// Start (0.4.17) pinned area: item i of group g (an app, or a folder: a click opens it), app k shown inside a
+    /// medium or large folder (one click starts it), a folder's "more" cell (it opens the folder), group g's title
+    /// (a click renames it)
+    GItem(usize, usize),
+    GSub(usize, usize, usize),
+    GMore(usize, usize),
+    GTitle(usize),
+    /// the open folder: its app k, its title (a click renames it), the page around it (a click closes it)
+    FApp(usize),
+    FTitle,
+    FOut,
+    /// the open folder's own glass (a click there does nothing)
+    FCard,
     /// the pencil (edit mode on and off) and Reset layout
     EditBtn,
     EditReset,
@@ -458,11 +468,12 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let meter_w = meter_width(m, s);
     let tray_w = 34.0 * s;
     let lang_w = 40.0 * s;
-    // the bar's own settings, at the island's right end (Sajjad 2026-11-28: one click away, in the island)
-    let gear_w = 32.0 * s;
+    // no settings gear in the island any more (Sajjad 2026-12-01): the taskbar settings open from Start's footer
+    // gear and from the bar's right-click menu
+    let gear_w = 0.0;
     // the network and the sound (a VPN or proxy is a small shield on the network icon, no cell of its own)
     let cluster_w = (16.0 * 2.0 + 12.0 * 3.0) * s + if m.status.battery.present { 40.0 * s } else { 0.0 } + 16.0 * s;
-    let seps = 4.0 * 7.0 * s;
+    let seps = 3.0 * 7.0 * s;
     // whole pixels everywhere on the bar (sharp text and icons)
     let status_full = (pad * 2.0 + tray_w + meter_w + lang_w + cluster_w + clock_w + gear_w + seps).round();
     let open = if vert(STATUS) {
@@ -494,8 +505,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         lay.hits.push((cell(x, cluster_w), Hit::Quick));
         x += cluster_w;
         lay.hits.push((cell(x, clock_w), Hit::Clock));
-        x += clock_w + 7.0 * s;
-        lay.hits.push((cell(x, gear_w), Hit::QSettings));
+        let _ = (x, gear_w);
         open
     };
     let sy = open.y;
@@ -733,7 +743,6 @@ fn status_cells_v(m: &Model, s: f32) -> Vec<(Hit, f32)> {
     v.push((Hit::Quick, (26.0 * 2.0 + if m.status.battery.present { 32.0 } else { 0.0 } + 6.0) * s));
     // the time, and under it the month and day (the year is on the calendar page)
     v.push((Hit::Clock, 40.0 * s));
-    v.push((Hit::QSettings, 32.0 * s));
     v.into_iter().map(|(h, ch)| (h, ch.round())).collect()
 }
 
@@ -2954,14 +2963,16 @@ mod tests {
                 }
             }
         }
-        // the status island upright: the clock, the network and the gear all have their own rows
+        // the status island upright: the clock and the network have their own rows; no gear there any more (the
+        // bar's settings open from the Start page's gear and the bar's menu)
         let mut cfg = Config::default();
         cfg.isl_pos[STATUS] = Some((Edge::Right, 0.5));
         let Some((l, _)) = laid(cfg, 3, None) else { return };
-        for want in [Hit::Tray, Hit::Lang, Hit::Quick, Hit::Clock, Hit::QSettings] {
+        for want in [Hit::Tray, Hit::Lang, Hit::Quick, Hit::Clock] {
             let r = l.hits.iter().find(|(_, hh)| *hh == want).map(|(r, _)| *r).unwrap();
             assert!(r.w >= ISL_H - 10.0 && r.h >= 26.0, "{want:?} {r:?}");
         }
+        assert!(!l.hits.iter().any(|(_, hh)| *hh == Hit::QSettings));
         // the usual bottom row is as before: the apps island centred, the status island at the right end
         let Some((l, _)) = laid(Config::default(), 8, None) else { return };
         assert_eq!(l.edge, [Edge::Bottom; 3]);

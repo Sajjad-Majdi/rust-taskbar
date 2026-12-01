@@ -36,6 +36,22 @@ pub struct Theme {
     pub glass_shadow: f32,
     /// opaque fallback when the backdrop blur is off
     pub solid: C,
+    /// dark mode's raised surfaces (cards, plates, hover): a light colour of the page's own hue, laid over the page
+    /// at a low alpha. A white veil turned the tinted dark page a milky grey (Sajjad 2026-12-01: «چرا رنگ‌ها توی دارک
+    /// مود انقدر زشته»); this keeps the page's colour and only lifts it. Light mode: white.
+    pub lift: C,
+    /// the same hue, very dark: veils, bands and pressed surfaces that sink (never pure black)
+    pub sink: C,
+    /// group and section titles: a soft tinted light (dark), the second text colour (light)
+    pub title: C,
+}
+
+/// A colour of the accent's hue at lightness `l`; its chroma follows the Colour strength (`lo` at 0 %, `hi` at 100 %)
+/// and never passes the share `cap` of the accent's own (a grey accent stays grey).
+fn hue_tone(acc: C, l: f32, lo: f32, hi: f32, cap: f32, strength: u8) -> C {
+    let (_, ac, ah) = to_oklch(acc);
+    let k = strength.min(100) as f32 / 100.0;
+    oklch(l, (lo + (hi - lo) * k).min(ac * cap), ah)
 }
 
 fn to_lin(x: f32) -> f32 {
@@ -126,6 +142,9 @@ impl Theme {
         } else {
             acc
         };
+        // dark mode's raised surfaces: light of the page's own hue (see `lift`)
+        let lift = hue_tone(acc, 0.82, 0.012, 0.085, 0.75, strength);
+        let sink = hue_tone(acc, 0.11, 0.004, 0.022, 0.30, strength);
         let mut th = if dark {
             Theme {
                 dark,
@@ -140,14 +159,14 @@ impl Theme {
                 accent: accent_c,
                 on_accent: C::hex(0x04141F),
                 accent_soft: accent_c.a(0.20),
-                hover: C::hex(0xFFFFFF).a(0.08),
-                press: C::hex(0xFFFFFF).a(0.04),
+                hover: lift.a(0.12),
+                press: lift.a(0.05),
                 line: C::hex(0xFFFFFF).a(0.10),
                 track: C::hex(0xFFFFFF).a(0.16),
-                field: C::hex(0x090D12).a(0.40),
+                field: sink.a(0.44),
                 field_border: C::hex(0xFFFFFF).a(0.16),
-                tile: C::hex(0xFFFFFF).a(0.06),
-                tile_border: C::hex(0xFFFFFF).a(0.09),
+                tile: lift.a(0.075),
+                tile_border: lift.a(0.12),
                 ok: C::hex(0x4FD58A),
                 warn: C::hex(0xF2B84B),
                 danger: C::hex(0xFF6B6B),
@@ -156,6 +175,9 @@ impl Theme {
                 shadow: 1.0,
                 glass_shadow: 1.0,
                 solid: tint(C::hex(0x1A2029), acc, 0.07),
+                lift,
+                sink,
+                title: hue_tone(acc, 0.80, 0.008, 0.034, 0.40, strength),
             }
         } else {
             Theme {
@@ -187,6 +209,9 @@ impl Theme {
                 shadow: 0.35,
                 glass_shadow: 0.30,
                 solid: tint(C::hex(0xEEF2F6), acc, 0.06),
+                lift: C::hex(0xFFFFFF),
+                sink: C::hex(0x0E2238),
+                title: C::hex(0x4D5966),
             }
         };
         // High transparency is liquid glass: a thinner sheen, so the screen behind really shows

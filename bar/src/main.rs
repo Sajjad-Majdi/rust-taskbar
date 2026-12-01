@@ -10,6 +10,7 @@
 #![windows_subsystem = "windows"]
 mod calpage;
 mod field;
+mod fill;
 mod gfx;
 mod live;
 mod model;

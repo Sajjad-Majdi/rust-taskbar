@@ -10,9 +10,10 @@ use crate::ui::{ACCENTS, Hit, g, glass, switch_fx};
 use windows::Win32::Graphics::Direct2D::ID2D1Image;
 
 /// The sections, top to bottom: icon, name.
-pub const SECTIONS: [(u32, &str); 5] = [(0xE771, "Appearance"), (0xE8A1, "Layout"), (0xED1A, "Auto-hide"), (0xE9D9, "Status"), (g::SPARKLE, "AI")];
+/// (0.4.17: the Auto-hide section is gone; its one remaining choice, what a maximized app does, is in Layout)
+pub const SECTIONS: [(u32, &str); 4] = [(0xE771, "Appearance"), (0xE8A1, "Layout"), (0xE9D9, "Status"), (g::SPARKLE, "AI")];
 /// The AI section (an AI wallpaper error opens Settings there).
-pub const SEC_AI: u8 = 4;
+pub const SEC_AI: u8 = 3;
 
 /// The window at 100 %: width and height (the same for every section), the list's width, the padding.
 const WIN_W: f32 = 800.0;
@@ -103,7 +104,6 @@ fn account_rows(m: &Model) -> Vec<Row> {
 fn page(m: &Model, sec: u8) -> Vec<Group> {
     let c = &m.cfg;
     let two = |a: (u32, &'static str), b: (u32, &'static str), o: u8| vec![(a.0, a.1, Hit::SetOpt(o, 0)), (b.0, b.1, Hit::SetOpt(o, 1))];
-    let shown_auto = |o: u8| two((0xE890, "Shown"), (0xED1A, "Auto-hide"), o);
     match sec {
         0 => vec![Group {
             name: None,
@@ -124,40 +124,30 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
                 Row::Slider(1, 0xE81E, "Transparency", c.transp, "Solid"),
             ],
         }],
-        1 => vec![Group {
-            name: None,
-            rows: vec![
-                Row::Seg(0xE8A1, "Bar".into(), two((0xE8A1, "Islands"), (0xE7FB, "Full width"), 35), c.full as usize, "bar".into()),
-                Row::Seg(g::APPS, "Apps".into(), two((0xE8E3, "Centre"), (0xE8E4, "Left"), 36), c.apps_left as usize, "apps".into()),
-                // what the left island holds, or no left island (it comes back with what it held)
-                Row::Seg(0xE7C4, "Left island".into(), vec![(0xE8FD, "Workspaces", Hit::SetOpt(12, 0)), (0xE7C4, "Desktops", Hit::SetOpt(12, 1)), (0xE711, "Off", Hit::SetOpt(30, 2))], c.left.min(2) as usize, "left".into()),
-                Row::Seg(g::SEARCH, "Search opens".into(), two((0xE740, "Centre"), (0xE74B, "Bottom"), 4), if c.launcher_center { 0 } else { 1 }, "search".into()),
-                Row::Switch(0xE8A3, "Magnify icons", c.magnify, Hit::SetOpt(14, 0), "mag"),
-            ],
-        }],
-        // the full-width bar is one bar: one choice for all of it (the islands' own choices wait for the islands)
-        2 if c.full => {
-            let bar = vec![Row::Seg(0xE7FB, "Bar".into(), shown_auto(38), c.full_autohide as usize, "visfull".into())];
-            vec![Group { name: Some("Full-width bar"), rows: bar }]
-        }
-        2 => {
-            let mut each = vec![];
-            if c.left < 2 {
-                each.push(Row::Seg(0xE7C4, "Left island".into(), shown_auto(30), c.autohide[LEFT] as usize, "vis0".into()));
+        // the bar's shape and places, then the one choice for maximized apps (Sajjad 2026-12-01: it replaced the
+        // per-island auto-hide, the full-width bar's Shown / Auto-hide and "Islands: Hide / Keep shown"). A row that
+        // means nothing in the mode shown is not there (and the bar ignores its value)
+        1 => {
+            let mut bar = vec![Row::Seg(0xE8A1, "Bar".into(), two((0xE8A1, "Islands"), (0xE7FB, "Full width"), 35), c.full as usize, "bar".into())];
+            // apps at the centre or the left of the bottom row: not for an apps island dragged to another edge
+            if c.full || c.isl_pos[APPS].is_none() {
+                bar.push(Row::Seg(g::APPS, "Apps".into(), two((0xE8E3, "Centre"), (0xE8E4, "Left"), 36), c.apps_left as usize, "apps".into()));
             }
-            each.push(Row::Seg(g::APPS, "Apps island".into(), shown_auto(31), c.autohide[APPS] as usize, "vis1".into()));
-            each.push(Row::Seg(0xE823, "Status island".into(), shown_auto(32), c.autohide[STATUS] as usize, "vis2".into()));
-            // an island dragged somewhere stays out there (it never hides); Default puts every island back in its
-            // usual place. Shown only once one was moved (islands are dragged on the bar itself)
+            // what the left island holds, or no left island (it comes back with what it held)
+            bar.push(Row::Seg(0xE7C4, "Left island".into(), vec![(0xE8FD, "Workspaces", Hit::SetOpt(12, 0)), (0xE7C4, "Desktops", Hit::SetOpt(12, 1)), (0xE711, "Off", Hit::SetOpt(30, 2))], c.left.min(2) as usize, "left".into()));
+            bar.push(Row::Seg(g::SEARCH, "Search opens".into(), two((0xE740, "Centre"), (0xE74B, "Bottom"), 4), if c.launcher_center { 0 } else { 1 }, "search".into()));
+            bar.push(Row::Switch(0xE8A3, "Magnify icons", c.magnify, Hit::SetOpt(14, 0), "mag"));
+            // an island dragged somewhere stays there; Default puts every island back in its usual place. Shown
+            // only once one was moved (islands are dragged on the bar itself), never on the full-width bar
             if c.isl_pos.iter().any(Option::is_some) && !c.full {
-                each.push(Row::Seg(0xE7C2, "Island places".into(), two((0xE7C2, "Moved"), (0xE72C, "Default"), 37), 0, "places".into()));
+                bar.push(Row::Seg(0xE7C2, "Island places".into(), two((0xE7C2, "Moved"), (0xE72C, "Default"), 37), 0, "places".into()));
             }
-            let max = vec![Row::Seg(0xE740, "Islands".into(), two((0xED1A, "Hide"), (0xE890, "Keep shown"), 33), (!c.hide_on_max) as usize, "max".into())];
-            vec![Group { name: Some("Each island"), rows: each }, Group { name: Some("When an app is maximized"), rows: max }]
+            let max = vec![Row::Seg(0xE740, "Maximized apps".into(), two((0xE740, "Full screen"), (0xE7FB, "Reserve space"), 39), (c.max_mode == MAX_RESERVE) as usize, "max".into())];
+            vec![Group { name: Some("Bar"), rows: bar }, Group { name: Some("When an app is maximized"), rows: max }]
         }
         // the live meter; VPN tiles are not set here: each VPN app found shows its own tile in Quick Settings and
         // is moved between its pages by dragging there (Sajjad 2026-11-29)
-        3 => vec![Group {
+        2 => vec![Group {
             name: None,
             rows: vec![
                 Row::Switch(0xE8CE, "Internet speed", c.meter, Hit::SetOpt(2, 0), "2"),
@@ -535,29 +525,35 @@ mod tests {
                 assert!(p.iter().all(|gr| gr.name.is_some()), "section {sec}");
             }
         }
-        // the left island off: no auto-hide row for it
-        m.cfg.left = 2;
-        assert_eq!(page(&m, 2)[0].rows.len(), 2);
-        // Island places shows only once an island was dragged (not on the full-width bar)
-        assert_eq!(page(&m, 2)[1].rows.len(), 1);
+        // Layout: the bar's rows, then one choice for maximized apps (no auto-hide rows anywhere)
+        let p = page(&m, 1);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].rows.len(), 5);
+        assert!(matches!(&p[1].rows[0], Row::Seg(_, l, items, 0, _) if l == "Maximized apps" && items.len() == 2 && items[1].2 == Hit::SetOpt(39, 1)));
+        m.cfg.max_mode = MAX_RESERVE;
+        assert!(matches!(&page(&m, 1)[1].rows[0], Row::Seg(_, _, _, 1, _)));
+        // Island places shows only once an island was dragged; "Apps: Centre / Left" goes with the apps island
         m.cfg.isl_pos[APPS] = Some((crate::model::Edge::Top, 0.5));
-        assert_eq!(page(&m, 2)[0].rows.len(), 3);
-        // the full-width bar: one choice for the whole bar, no per-island rows, no "maximized" card; the islands'
-        // own choices are kept for when they come back
-        m.cfg.autohide = [false, true, false];
+        let rows: Vec<String> = page(&m, 1)[0].rows.iter().filter_map(|r| if let Row::Seg(_, l, ..) = r { Some(l.clone()) } else { None }).collect();
+        assert!(rows.contains(&"Island places".to_string()) && !rows.contains(&"Apps".to_string()));
+        // the full-width bar: Apps comes back, Island places does not (the islands are one bar)
         m.cfg.full = true;
-        let p = page(&m, 2);
-        assert!(p.len() == 1 && p[0].rows.len() == 1 && matches!(&p[0].rows[0], Row::Seg(_, l, _, 0, _) if l == "Bar"));
-        assert!(m.cfg.hides(APPS) == m.cfg.hides(STATUS) && !m.cfg.hides(APPS));
-        m.cfg.full_autohide = true;
-        assert!(m.cfg.hides(LEFT) && m.cfg.hides(APPS) && m.cfg.hides(STATUS) && !m.cfg.reserves());
-        m.cfg.full_autohide = false;
-        assert!(m.cfg.reserves());
+        let rows: Vec<String> = page(&m, 1)[0].rows.iter().filter_map(|r| if let Row::Seg(_, l, ..) = r { Some(l.clone()) } else { None }).collect();
+        assert!(!rows.contains(&"Island places".to_string()) && rows.contains(&"Apps".to_string()));
         m.cfg.full = false;
-        assert!(m.cfg.hides(APPS) && !m.cfg.hides(STATUS) && !m.cfg.reserves());
-        m.cfg.autohide = [false; 3];
+        m.cfg.isl_pos = [None; 3];
+        // no page says Auto-hide any more
+        for sec in 0..SECTIONS.len() as u8 {
+            for gr in page(&m, sec) {
+                for r in &gr.rows {
+                    if let Row::Seg(_, _, items, ..) = r {
+                        assert!(!items.iter().any(|it| it.1 == "Auto-hide"), "section {sec}");
+                    }
+                }
+            }
+        }
         // no VPN rows: the Status page is the live meter only
-        assert_eq!(page(&m, 3).len(), 1);
+        assert_eq!(page(&m, 2).len(), 1);
         // signed out: one Account row with both sign-in buttons
         let rows = &page(&m, SEC_AI)[0].rows;
         assert!(rows.len() == 1 && matches!(&rows[0], Row::Buttons(_, l, _, b) if b.len() == 2 && l == "Account" && b[0].1 == Hit::SetBtn(1) && b[1].1 == Hit::SetBtn(2)));

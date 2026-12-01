@@ -187,6 +187,10 @@ const T_TIP: usize = 11;
 /// an island that hides and is out checks every 400 ms whether the pointer, its page or a drag still keeps it
 /// out (else it slides away again)
 const T_FOLD: usize = 12;
+/// a rebuild of the bar windows once quick setting changes settle
+const T_REBUILD: usize = 13;
+/// the strip under the islands reads the app's lowest rows again ("Reserve space", only while a strip shows)
+const T_FILL: usize = 14;
 
 /// The island a page belongs to: while it is open, that island stays out. The Settings page belongs to none
 /// (an island set to hide there goes away at once, so the choice shows on the bar itself).
@@ -423,10 +427,15 @@ struct Bar {
     shade_key: Option<(R, Vec<R>, bool)>,
     /// each island's slide (LEFT, APPS, STATUS): 1 out .. 0 away at its screen edge; from, to, start
     fold: [(f32, f32, std::time::Instant); 3],
-    /// a maximized app is on this monitor (with the option on, its islands go away)
+    /// a maximized app is on this monitor (Full screen: its islands go away; Reserve space: the strip under them
+    /// shows the app's colours)
     maxed: bool,
     /// a motion of this bar is running (one more frame after it ends)
     moving: bool,
+    /// "Reserve space" with a maximized app: the window under the islands that fills the strip (fill.rs), and
+    /// whether it still has to go under the islands
+    fill: Option<isize>,
+    fill_new: bool,
 }
 
 struct Panel {
@@ -473,7 +482,6 @@ fn panel_from(kind: PanelKind) -> Option<Hit> {
         PanelKind::Quick => Hit::Quick,
         PanelKind::Tray => Hit::Tray,
         PanelKind::Calendar => Hit::Clock,
-        PanelKind::Settings => Hit::QSettings,
         PanelKind::Menu(i) => Hit::Dock(i),
         PanelKind::WsMenu(i) => Hit::Workspace(i),
         PanelKind::BarMenu(BarMenu::Lang) => Hit::Lang,
@@ -481,7 +489,8 @@ fn panel_from(kind: PanelKind) -> Option<Hit> {
         PanelKind::BarMenu(BarMenu::Start) => Hit::Start,
         PanelKind::BarMenu(BarMenu::Status) => Hit::Quick,
         // a window preview holds DWM's live pictures (they cannot grow): it only fades, like a tooltip
-        PanelKind::BarMenu(BarMenu::Bar) | PanelKind::Preview(_) | PanelKind::Tip(_) => return None,
+        // the Settings window opens from Start's footer or the bar's menu: it fades in the middle of the screen
+        PanelKind::BarMenu(BarMenu::Bar) | PanelKind::Preview(_) | PanelKind::Tip(_) | PanelKind::Settings => return None,
     })
 }
 
@@ -517,6 +526,8 @@ struct App {
     tray_on: bool,
     /// next self-test step (RTB_SELFTEST)
     selftest_i: usize,
+    /// ticks the self-test waited for the app list
+    selftest_wait: u32,
     /// where the empty-bar menu was asked for (bar coordinates)
     menu_at: R,
     /// the app window the language list switches (the foreground window when the list opened)
@@ -536,6 +547,11 @@ struct App {
     tip_wait: Option<(usize, Hit)>,
     /// the settings sliders moved: repaint everything on the next motion frame
     look_dirty: bool,
+    /// when the bar windows were last made, and a rebuild waiting for quick changes to settle
+    last_rebuild: Option<std::time::Instant>,
+    rebuild_due: bool,
+    /// the strip under the islands is read again on a timer (only while a strip shows)
+    fill_timer: bool,
     /// when time.ir last failed (no new try for 10 minutes)
     cal_fail: Option<std::time::Instant>,
     /// the self-test's own maximized window (test copies on a hidden desktop only)
@@ -609,6 +625,8 @@ fn surface(dev: &'static Dev, hwnd: HWND, w: i32, h: i32) -> Option<Surface> {
 /// Glass gets its blur from a backdrop visual shaped like it (Windows 11). Off when bar.json says
 /// "old_glass": true, and after the visual could not be made once: then DWM's acrylic is used.
 static HOST_GLASS: AtomicBool = AtomicBool::new(true);
+/// backdrop visuals that failed in a row
+static GLASS_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The surface of a window that shows glass, with the blur behind it: a backdrop visual shaped like the glass,
 /// or (`shaped` false, Windows 10, or the visual failed) DWM's acrylic over the whole window rectangle.
@@ -618,14 +636,22 @@ fn glass_surface(dev: &'static Dev, hwnd: HWND, blur: bool, shaped: bool) -> Opt
     if shaped && HOST_GLASS.load(Ordering::SeqCst) {
         match Backdrop::new(hwnd) {
             Ok(b) => {
+                GLASS_FAILS.store(0, Ordering::SeqCst);
                 surf.glass = Some(b);
                 if !SAID.swap(true, Ordering::SeqCst) {
                     taskbar::log("glass: backdrop visual (blur shaped like the glass)");
                 }
             }
             Err(e) => {
-                HOST_GLASS.store(false, Ordering::SeqCst);
-                taskbar::log(&format!("glass: no backdrop visual ({}); DWM acrylic from now on", e.message()));
+                // one failure (windows made and gone quickly) is not the end of the shaped glass: only three in a
+                // row turn to DWM's acrylic for good
+                let n = GLASS_FAILS.fetch_add(1, Ordering::SeqCst) + 1;
+                if n >= 3 {
+                    HOST_GLASS.store(false, Ordering::SeqCst);
+                    taskbar::log(&format!("glass: no backdrop visual ({}), {n} times; DWM acrylic from now on", e.message()));
+                } else {
+                    taskbar::log(&format!("glass: no backdrop visual this time ({}); acrylic for this window", e.message()));
+                }
             }
         }
     }
@@ -782,6 +808,12 @@ impl App {
                     let _ = DestroyWindow(w.surf.hwnd);
                 }
             }
+            if let Some(f) = b.fill {
+                crate::fill::forget(HWND(f as *mut _));
+                unsafe {
+                    let _ = DestroyWindow(HWND(f as *mut _));
+                }
+            }
             for i in b.isl {
                 dnd::revoke(i.surf.hwnd);
                 unsafe {
@@ -797,8 +829,8 @@ impl App {
         self.destroy_bars();
         for mon in monitors::list() {
             let now = std::time::Instant::now();
-            // a new monitor: what is set to hide starts away, with no motion
-            let first = |k: usize| if self.m.cfg.hides(k) || (k == LEFT && self.m.cfg.left >= 2) { 0.0 } else { 1.0 };
+            // a new monitor: the left island turned off starts away, with no motion
+            let first = |k: usize| if k == LEFT && self.m.cfg.left >= 2 { 0.0 } else { 1.0 };
             let (fold, maxed) = old.iter().find(|o| o.0 == mon.handle).map(|o| (o.1, o.2)).unwrap_or(([0, 1, 2].map(|k| (first(k), first(k), now)), false));
             let s = mon.scale();
             let strip = ((ISL_H + EDGE * 2.0) * s).ceil() as i32;
@@ -807,20 +839,124 @@ impl App {
             // (Sajjad 2026-11-29/30); the full bar keeps its bottom band
             let whole = !self.m.cfg.full;
             let (y, h) = if whole { (mon.rect.top, mon.rect.bottom - mon.rect.top) } else { (mon.rect.bottom - strip, strip) };
-            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold, maxed, moving: false });
+            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold, maxed, moving: false, fill: None, fill_new: false });
         }
+        self.last_rebuild = Some(std::time::Instant::now());
         self.reserve_strip();
+        self.fill_sync();
     }
 
-    /// The full-width bar keeps its strip of every screen free, like Windows' taskbar: maximized and snapped windows
-    /// end at its top. The floating islands (and a full bar that auto-hides) keep none. Applied by the taskbar holder
-    /// (only while it hides Windows' taskbar); every restore gives the strip back.
+    /// A setting that needs new bar windows: made now, or (another change came within 300 ms: a setting flipped
+    /// again and again) once the changes settle, 150 ms after the last. Every flip still shows at once on the
+    /// windows there are (Sajjad 2026-12-01: toggling lagged and froze, and the bar lost its glass)
+    fn request_rebuild(&mut self) {
+        let recent = self.last_rebuild.is_some_and(|t| t.elapsed().as_millis() < 300);
+        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        if recent || self.rebuild_due {
+            self.rebuild_due = true;
+            unsafe {
+                SetTimer(Some(main), T_REBUILD, 150, None);
+            }
+            return;
+        }
+        self.rebuild_now();
+    }
+
+    fn rebuild_now(&mut self) {
+        self.rebuild_due = false;
+        self.build_bars();
+        self.fold_check();
+        self.paint_all();
+        self.raise_panel();
+    }
+
+    /// The strip each monitor keeps free in "Reserve space" (pixels at its bottom): the full-width bar's height, or
+    /// the islands' band when one of them is in the bottom row. None: no strip.
+    fn strip_px(&self, b: &Bar) -> Option<i32> {
+        let c = &self.m.cfg;
+        if !c.reserves() || self.m.standalone {
+            return None;
+        }
+        let s = b.mon.scale();
+        if c.full {
+            return Some((crate::ui::FULL_H * s).ceil() as i32);
+        }
+        let bottom = [LEFT, APPS, STATUS].iter().any(|&k| !(k == LEFT && c.left >= 2) && c.isl_pos[k].is_none_or(|p| p.0 == Edge::Bottom));
+        bottom.then(|| ((ISL_H + EDGE * 2.0) * s).ceil() as i32)
+    }
+
+    /// "Reserve space" with a maximized app on a monitor: the strip under its islands shows a heavily blurred wash
+    /// of the app's own colours (read again every tick, never while one of our pages covers the app's lowest rows).
+    /// The full-width bar fills its strip itself. No maximized app or Full screen: no strip window.
+    fn fill_sync(&mut self) {
+        let panel_open = self.panel.is_some() || self.closing.is_some();
+        let px: Vec<Option<i32>> = self.bars.iter().map(|b| if self.m.cfg.full { None } else { self.strip_px(b) }).collect();
+        let mut pt = POINT { x: i32::MIN / 2, y: i32::MIN / 2 };
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        for (i, b) in self.bars.iter_mut().enumerate() {
+            let want = px[i].filter(|_| b.maxed && !b.hidden_for_fullscreen);
+            match want {
+                Some(px) => {
+                    if b.fill.is_none() {
+                        b.fill = crate::fill::create().map(|h| h.0 as isize);
+                        b.fill_new = true;
+                    }
+                    let Some(h) = b.fill.map(|f| HWND(f as *mut _)) else { continue };
+                    // the app's lowest rows are read from the screen: not while something of ours lies over them (a
+                    // page, a menu, a preview or the grown icons while the pointer is at the bar)
+                    let r = b.mon.rect;
+                    let near = pt.x >= r.left && pt.x < r.right && pt.y >= r.bottom - 3 * px && pt.y < r.bottom;
+                    if (!panel_open && !near) || !crate::fill::has_picture(h) {
+                        if let Some(band) = crate::fill::capture(r, px) {
+                            crate::fill::set_band(h, band, (r.right - r.left, px));
+                        }
+                    }
+                    if b.fill_new {
+                        b.fill_new = false;
+                        let r = b.mon.rect;
+                        unsafe {
+                            let _ = SetWindowPos(h, Some(HWND_TOPMOST), r.left, r.bottom - px, r.right - r.left, px, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                            // under the islands and their shadows
+                            for w in b.shade.iter().map(|x| x.surf.hwnd).chain(b.isl.iter().map(|x| x.surf.hwnd)) {
+                                let _ = SetWindowPos(w, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if let Some(f) = b.fill.take() {
+                        crate::fill::forget(HWND(f as *mut _));
+                        unsafe {
+                            let _ = DestroyWindow(HWND(f as *mut _));
+                        }
+                    }
+                }
+            }
+        }
+        // the strip follows the app: read again a few times a second while a strip shows (a small read; drawn
+        // again only when the app's lowest rows changed)
+        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        let any = self.bars.iter().any(|b| b.fill.is_some());
+        if any != self.fill_timer {
+            self.fill_timer = any;
+            unsafe {
+                if any {
+                    SetTimer(Some(main), T_FILL, 280, None);
+                } else {
+                    let _ = KillTimer(Some(main), T_FILL);
+                }
+            }
+        }
+    }
+
+    /// "Reserve space" keeps the bar's strip of every screen free, like Windows' taskbar: maximized and snapped
+    /// windows end above it (the full-width bar, or the islands' band at the bottom). "Full screen" keeps none.
+    /// Applied by the taskbar holder (only while it hides Windows' taskbar), once quick changes settle; every
+    /// restore gives the strip back.
     fn reserve_strip(&self) {
-        let v = if self.m.cfg.reserves() && !self.m.standalone {
-            self.bars.iter().map(|b| (b.mon.rect, (crate::ui::FULL_H * b.mon.scale()).ceil() as i32)).collect()
-        } else {
-            vec![]
-        };
+        let v = self.bars.iter().filter_map(|b| self.strip_px(b).map(|px| (b.mon.rect, px))).collect();
         rtbcore::taskbar::set_reserve(v);
     }
 
@@ -966,7 +1102,6 @@ impl App {
                 Some(PanelKind::Start) if self.m.start_view == StartView::Search => Some(Hit::Search),
                 Some(PanelKind::Start) => Some(Hit::Start),
                 Some(PanelKind::Launcher) => Some(Hit::Search),
-                Some(PanelKind::Settings) => Some(Hit::QSettings),
                 _ => None,
             };
             self.m.draw_only = Some(pill);
@@ -1372,6 +1507,8 @@ impl App {
             m.secdrag = None;
             m.rename_key = None;
             m.renaming = None;
+            m.open_folder = None;
+            m.fold_scroll = 0.0;
         }
         if kind == PanelKind::Launcher {
             m.fx.forget("launch_h");
@@ -1799,9 +1936,11 @@ impl App {
             k => page_island(k),
         };
         self.m.pop_edge = isl_k.map(|k| b.lay.edge[k]).unwrap_or(Edge::Bottom);
-        // the status island's pages line up with its end at a screen wall
+        // the calendar and Quick Settings line up with the status island's end at a screen wall
         self.m.pop_isl = match (p.kind, isl_k) {
-            (PanelKind::Calendar | PanelKind::Quick | PanelKind::Tray | PanelKind::BarMenu(BarMenu::Lang | BarMenu::Clock | BarMenu::Status), Some(STATUS)) => shift(b.lay.rest[STATUS]),
+            // only the pages that open from the island's wall end (Sajjad 2026-12-01): the tray's overflow stays
+            // right above its own button, the menus beside theirs
+            (PanelKind::Calendar | PanelKind::Quick, Some(STATUS)) => shift(b.lay.rest[STATUS]),
             _ => R::default(),
         };
         let (panel_r, hits, sliders) = match p.kind {
@@ -2060,13 +2199,13 @@ impl App {
         }
     }
 
-    /// Is island `k` of bar `i` set to go away now: auto-hide, or a maximized app on that monitor (option)? The
-    /// left island set to None goes away for good (no handle).
+    /// Is island `k` of bar `i` set to go away now: a maximized app on that monitor in "Full screen" (the whole
+    /// full-width bar together; an island dragged to another edge stays)? The left island turned off goes away for
+    /// good (no handle). With no maximized app, or in "Reserve space", the islands float as always.
     fn hiding(&self, i: usize, k: usize) -> bool {
         let c = &self.m.cfg;
         let Some(b) = self.bars.get(i) else { return false };
-        // the full-width bar keeps its strip free: a maximized app ends above it, so it never makes way for one
-        (k == LEFT && c.left >= 2) || if c.full { c.full_autohide } else { c.isl_pos[k].is_none() && (c.autohide[k] || (c.hide_on_max && b.maxed)) }
+        (k == LEFT && c.left >= 2) || (b.maxed && c.gives_way(k))
     }
 
     /// The pointer reached island `k` (its handle, or the island on its way out): it slides in.
@@ -2155,6 +2294,7 @@ impl App {
                 self.paint_bar(i);
             }
         }
+        self.fill_sync();
     }
 
     /// The bar an island window belongs to, and the island's offset (strip coordinates).
@@ -2425,32 +2565,15 @@ impl App {
                 true
             }
             CtxAct::PinStart(id) => {
-                // into the Pinned row (shown again if it was hidden)
-                let mut v = self.m.cfg.start_pins.clone().unwrap_or_default();
-                if !v.contains(&id) {
-                    v.push(id);
-                }
-                self.m.cfg.start_pins = Some(v);
-                self.m.cfg.show_section(SEC_PINNED);
+                // at the end of the last group
+                self.m.cfg.pin_start(&id);
                 self.m.cfg.save();
+                start_anim();
                 false
             }
             CtxAct::UnpinStart(id) => {
                 self.m.cfg.unpin_start(&id);
                 self.m.cfg.save();
-                self.m.sel = 0;
-                false
-            }
-            CtxAct::MoveFirst(id) => {
-                // first in its group (Pinned or a folder), in the order shown
-                let key = self.m.cfg.start_sections().into_iter().filter(|k| is_group(k)).find(|k| self.m.cfg.group_ids(k).contains(&id));
-                if let Some(key) = key {
-                    let mut v = self.m.cfg.group_shown(&key, &crate::usage::scores());
-                    v.retain(|x| *x != id);
-                    v.insert(0, id.clone());
-                    self.m.cfg.set_group(&key, &id, &v);
-                    self.m.cfg.save();
-                }
                 self.m.sel = 0;
                 false
             }
@@ -2516,16 +2639,6 @@ impl App {
                 }
                 true
             }
-            CtxAct::NewFolder(id) => {
-                let name = self.m.cfg.new_folder(&id);
-                self.m.cfg.save();
-                // its heading turns into a text box with the name ready to type; the column scrolls to it
-                self.m.rename_key = Some(name.clone());
-                self.m.renaming = Some(rename_field(&name));
-                self.m.letters = false;
-                self.scroll_to_section(&format!("{FOLDER}{name}"));
-                false
-            }
             CtxAct::AddToFolder(id, name) => {
                 self.m.cfg.add_to_folder(&id, &name);
                 self.m.cfg.save();
@@ -2533,25 +2646,41 @@ impl App {
                 false
             }
             CtxAct::RemoveFromFolder(id, name) => {
-                // out of the group, into the Pinned row
+                // out of the folder, loose in its group right after it
                 self.m.cfg.remove_from_folder(&id, &name);
-                self.m.cfg.show_section(SEC_PINNED);
                 self.m.cfg.save();
                 self.m.sel = 0;
+                if !self.m.cfg.start_folders.iter().any(|f| f.0 == name) {
+                    self.m.open_folder = None;
+                }
+                start_anim();
                 false
             }
             CtxAct::Ungroup(name) => {
                 self.m.cfg.ungroup(&name);
-                self.m.cfg.show_section(SEC_PINNED);
                 self.m.cfg.save();
                 self.m.sel = 0;
+                self.m.open_folder = None;
+                start_anim();
                 false
             }
             CtxAct::RenameFolder(name) => {
+                // the folder opens with its name as a text box
                 if self.m.cfg.start_folders.iter().any(|f| f.0 == name) {
-                    self.m.rename_key = Some(name.clone());
+                    self.show_folder(&name);
+                    self.m.rename_key = Some(format!("{FOLDER}{name}"));
                     self.m.renaming = Some(rename_field(&name));
                 }
+                false
+            }
+            CtxAct::FolderSize(name, k) => {
+                self.m.cfg.set_fsize(&name, k);
+                self.m.cfg.save();
+                start_anim();
+                false
+            }
+            CtxAct::RenameGroup(gi) => {
+                self.rename_group_start(gi);
                 false
             }
             CtxAct::HideSection(key) => {
@@ -2564,11 +2693,6 @@ impl App {
                 self.set_edit(true);
                 false
             }
-            CtxAct::UsageOrder(key) => {
-                self.m.cfg.start_manual.retain(|k| *k != key);
-                self.m.cfg.save();
-                false
-            }
             CtxAct::BgFit(p) => {
                 self.m.status.background.position = p;
                 on_worker(self.status_slot.clone(), move || {
@@ -2578,10 +2702,11 @@ impl App {
             }
             CtxAct::SortFolders => {
                 let apps = self.m.apps.clone();
-                let n = self.m.cfg.sort_into_folders(&apps);
+                let n = self.m.cfg.sort_into_folders(&apps, false, false);
                 if n > 0 {
                     self.m.cfg.save();
                 }
+                start_anim();
                 taskbar::log(&format!("start: {n} apps sorted into folders"));
                 self.m.sel = 0;
                 false
@@ -2593,7 +2718,7 @@ impl App {
     /// The in-page menu for a thing on the Start page or the search page (right-click, power), at `at`.
     fn ctx_for(&self, hit: Hit, at: R) -> Option<Ctx> {
         let m = &self.m;
-        let app_rows = |id: &str, on_start: bool, start_i: Option<usize>| {
+        let app_rows = |id: &str, on_start: bool| {
             let a = m.apps.iter().find(|a| a.id == id);
             let mut v = vec![("Open".to_string(), g::OPEN_EXT, CtxAct::Launch(id.to_string()))];
             // a Store app has no program file to show; a packaged desktop program (Terminal) still runs as administrator
@@ -2606,9 +2731,6 @@ impl App {
             v.push((String::new(), 0, CtxAct::Separator));
             if on_start {
                 v.push(("Unpin from Start".to_string(), g::UNPIN, CtxAct::UnpinStart(id.to_string())));
-                if start_i.is_some_and(|i| i > 0) {
-                    v.push(("Move to front".to_string(), 0xE74A, CtxAct::MoveFirst(id.to_string())));
-                }
             } else {
                 v.push(("Pin to Start".to_string(), g::PIN, CtxAct::PinStart(id.to_string())));
             }
@@ -2632,56 +2754,88 @@ impl App {
             }
             v
         };
-        // the groups an app can go to: a new one, the Pinned row, every folder it is not in
-        let group_rows = |id: &str, in_key: Option<&str>| {
-            let mut v = vec![(String::new(), 0, CtxAct::Separator), ("New group".to_string(), 0xE8F4, CtxAct::NewFolder(id.to_string()))];
-            if let Some(f) = in_key.and_then(|k| k.strip_prefix(FOLDER)) {
-                v.push(("Move to Pinned".to_string(), g::PIN, CtxAct::RemoveFromFolder(id.to_string(), f.to_string())));
+        // the folders an app can go to (every one it is not in), and out of its own
+        let folder_rows = |id: &str| {
+            let mine = m.cfg.folder_of(id);
+            let mut v = vec![(String::new(), 0, CtxAct::Separator)];
+            if let Some(f) = &mine {
+                v.push(("Take out of folder".to_string(), 0xE8C6, CtxAct::RemoveFromFolder(id.to_string(), f.clone())));
             }
-            for (f, _) in m.cfg.start_folders.iter().filter(|f| in_key.and_then(|k| k.strip_prefix(FOLDER)) != Some(f.0.as_str())).take(8) {
+            for (f, _) in m.cfg.start_folders.iter().filter(|f| mine.as_deref() != Some(f.0.as_str())).take(8) {
                 v.push((format!("Add to {f}"), g::FOLDER, CtxAct::AddToFolder(id.to_string(), f.clone())));
             }
             v
         };
+        // a folder's own menu: its size (the one it has ticked), its name, ungroup
+        let folder_menu = |name: &str| {
+            let now = m.cfg.fsize(name);
+            let mut v: Vec<(String, u32, CtxAct)> = ["Small", "Medium", "Large"].iter().enumerate().map(|(k, l)| (l.to_string(), if now as usize == k { g::CHECK } else { 0xECA5 }, CtxAct::FolderSize(name.to_string(), k as u8))).collect();
+            v.push((String::new(), 0, CtxAct::Separator));
+            v.push(("Rename".to_string(), 0xE8AC, CtxAct::RenameFolder(name.to_string())));
+            v.push(("Ungroup (apps stay on Start)".to_string(), 0xE8C6, CtxAct::Ungroup(name.to_string())));
+            v.push((String::new(), 0, CtxAct::Separator));
+            v.push(("Sort into folders".to_string(), SORT_GLYPH, CtxAct::SortFolders));
+            v
+        };
+        let grp_item = |gi: usize, ii: usize| m.start_grps.iter().find(|x| x.gi == gi).and_then(|x| x.items.get(ii)).cloned();
         let rows = match hit {
             Hit::Tile(si, i) => {
                 let sec = m.start_secs.get(si)?;
                 let id = sec.ids.get(i)?.clone();
-                let key = sec.key.clone();
-                let mut v = app_rows(&id, m.cfg.on_start(&id), Some(i));
-                if is_group(&key) {
-                    v.extend(group_rows(&id, Some(&key)));
-                    if key == SEC_PINNED {
-                        v.push(("Sort into folders".to_string(), SORT_GLYPH, CtxAct::SortFolders));
-                    }
-                } else {
-                    v.extend(group_rows(&id, None));
-                }
+                let mut v = app_rows(&id, m.cfg.on_start(&id));
+                v.extend(folder_rows(&id));
                 v
+            }
+            Hit::GItem(gi, ii) => {
+                let item = grp_item(gi, ii)?;
+                match item.strip_prefix(FOLDER) {
+                    Some(name) => folder_menu(name),
+                    None => {
+                        let mut v = app_rows(&item, true);
+                        v.extend(folder_rows(&item));
+                        v.push(("Sort into folders".to_string(), SORT_GLYPH, CtxAct::SortFolders));
+                        v
+                    }
+                }
+            }
+            Hit::GMore(gi, ii) => folder_menu(grp_item(gi, ii)?.strip_prefix(FOLDER)?),
+            Hit::GSub(gi, ii, k) => {
+                let name = grp_item(gi, ii)?.strip_prefix(FOLDER)?.to_string();
+                let id = self.folder_list(&name).get(k)?.clone();
+                let mut v = app_rows(&id, true);
+                v.extend(folder_rows(&id));
+                v
+            }
+            Hit::FApp(i) => {
+                let name = m.open_folder.clone()?;
+                let id = self.folder_list(&name).get(i)?.clone();
+                let mut v = app_rows(&id, true);
+                v.extend(folder_rows(&id));
+                v
+            }
+            Hit::FTitle => folder_menu(m.open_folder.as_deref()?),
+            Hit::GTitle(gi) => {
+                m.cfg.groups().get(gi)?;
+                vec![
+                    ("Rename group".to_string(), 0xE8AC, CtxAct::RenameGroup(gi)),
+                    ("Sort into folders".to_string(), SORT_GLYPH, CtxAct::SortFolders),
+                    (String::new(), 0, CtxAct::Separator),
+                    ("Edit layout".to_string(), 0xE70F, CtxAct::EditLayout),
+                ]
             }
             Hit::SecHead(si) => {
                 let key = if si == crate::startlay::ALL_SEC { SEC_ALL.to_string() } else { m.start_secs.get(si)?.key.clone() };
                 let mut v = vec![];
-                if let Some(f) = key.strip_prefix(FOLDER) {
-                    v.push(("Rename".to_string(), 0xE8AC, CtxAct::RenameFolder(f.to_string())));
-                    v.push(("Ungroup (apps stay pinned)".to_string(), 0xE8C6, CtxAct::Ungroup(f.to_string())));
-                    if m.cfg.start_manual.contains(&key) {
-                        v.push(("Most used first".to_string(), 0xE8CB, CtxAct::UsageOrder(key.clone())));
-                    }
-                    v.push((String::new(), 0, CtxAct::Separator));
+                if key != SEC_PINNED {
+                    v.push(("Hide".to_string(), 0xED1A, CtxAct::HideSection(key.clone())));
                 }
-                if key == SEC_PINNED || key.starts_with(FOLDER) {
-                    v.push(("Sort into folders".to_string(), SORT_GLYPH, CtxAct::SortFolders));
-                }
-                v.push(("Hide".to_string(), 0xED1A, CtxAct::HideSection(key.clone())));
                 v.push(("Edit layout".to_string(), 0xE70F, CtxAct::EditLayout));
                 v
             }
             Hit::AllApp(ai) => {
                 let id = m.apps.get(ai)?.id.clone();
-                let mut v = app_rows(&id, m.cfg.on_start(&id), None);
-                let key = m.cfg.start_sections().into_iter().filter(|k| is_group(k)).find(|k| m.cfg.group_ids(k).contains(&id));
-                v.extend(group_rows(&id, key.as_deref()));
+                let mut v = app_rows(&id, m.cfg.on_start(&id));
+                v.extend(folder_rows(&id));
                 v
             }
             Hit::Recent(j) => file_rows(m.recent.get(j)?),
@@ -2689,7 +2843,7 @@ impl App {
             Hit::Result(i) => {
                 let h = flat_hits(m).get(i).cloned()?;
                 match h.kind {
-                    "app" => app_rows(&h.target, m.cfg.on_start(&h.target), None),
+                    "app" => app_rows(&h.target, m.cfg.on_start(&h.target)),
                     "file" => vec![
                         ("Open".to_string(), g::OPEN_EXT, CtxAct::OpenPath(h.target.clone())),
                         ("Open file location".to_string(), g::FOLDER, CtxAct::Locate(h.target.clone())),
@@ -2700,7 +2854,7 @@ impl App {
                     _ => return None,
                 }
             }
-            Hit::Foot(2) => power_rows(),
+            Hit::Foot(k) if k == crate::pages::FOOT_POWER => power_rows(),
             _ => return None,
         };
         Some(Ctx { rows, anchor: at, armed: None })
@@ -2743,6 +2897,7 @@ impl App {
             return;
         }
         self.commit_rename();
+        self.m.open_folder = None;
         let old = self.m.start_view;
         self.m.prev_view = old;
         self.m.start_view = v;
@@ -2781,9 +2936,53 @@ impl App {
         Some((sec.key.clone(), sec.ids.get(i)?.clone()))
     }
 
+    /// Folder `name` of group `gi`'s item `ii` (as last drawn).
+    fn grp_folder(&self, gi: usize, ii: usize) -> Option<String> {
+        self.m.start_grps.iter().find(|x| x.gi == gi)?.items.get(ii)?.strip_prefix(FOLDER).map(String::from)
+    }
+
+    /// A folder's apps as the page shows them: the most used first, only installed ones.
+    fn folder_list(&self, name: &str) -> Vec<String> {
+        let score = crate::usage::scores();
+        self.m.cfg.folder_shown(name, &score).into_iter().filter(|id| self.m.apps.iter().any(|a| a.id == *id)).collect()
+    }
+
+    /// The folder opens over the page (its apps, its name to click and rename).
+    fn show_folder(&mut self, name: &str) {
+        self.commit_rename();
+        self.m.open_folder = Some(name.to_string());
+        self.m.fold_scroll = 0.0;
+        self.m.sel = 0;
+        self.m.ctx = None;
+        self.m.letters = false;
+        start_anim();
+        self.paint_panel();
+    }
+
+    /// The open folder closes (a name being typed is kept).
+    fn hide_folder(&mut self) {
+        self.commit_rename();
+        if self.m.open_folder.take().is_some() {
+            self.m.sel = 0;
+            start_anim();
+        }
+        self.paint_panel();
+    }
+
+    /// Group `gi`'s title turns into a text box holding its name (all of it selected).
+    fn rename_group_start(&mut self, gi: usize) {
+        let Some(name) = self.m.cfg.groups().get(gi).map(|g| g.0.clone()) else { return };
+        self.commit_rename();
+        self.m.rename_key = Some(format!("group:{gi}"));
+        self.m.renaming = Some(rename_field(&name));
+        self.m.caret = true;
+        start_anim();
+    }
+
     /// Edit mode on or off (sections show their handles; groups close while it is on).
     fn set_edit(&mut self, on: bool) {
         self.commit_rename();
+        self.m.open_folder = None;
         self.m.start_edit = on;
         self.m.secdrag = None;
         self.m.letters = false;
@@ -2792,20 +2991,6 @@ impl App {
             self.start_view(StartView::Home);
         }
         start_anim();
-        self.paint_panel();
-    }
-
-    /// The right column scrolls so section `key` shows (a new group is at its end).
-    fn scroll_to_section(&mut self, key: &str) {
-        self.paint_panel();
-        let (_, col) = self.m.start_cols;
-        if let Some(r) = self.m.start_secs.iter().find(|x| x.key == key).map(|x| x.r) {
-            let y = r.y + self.m.sec_scroll - self.m.sec_target;
-            if y < col.y || r.b() > col.b() {
-                self.m.sec_target = (self.m.sec_target + y - col.y - 8.0).max(0.0);
-                start_anim();
-            }
-        }
         self.paint_panel();
     }
 
@@ -2903,11 +3088,23 @@ impl App {
         self.paint_panel();
     }
 
-    /// Keep the folder name being typed (a taken or empty name keeps the old one).
+    /// Keep the group or folder name being typed (a taken or empty name keeps the old one).
     fn commit_rename(&mut self) {
         let Some(buf) = self.m.renaming.take() else { return };
-        if let Some(old) = self.m.rename_key.take() {
-            if self.m.cfg.rename_folder(&old, buf.text.trim()) {
+        let Some(key) = self.m.rename_key.take() else { return };
+        let new = buf.text.trim().to_string();
+        if let Some(gi) = key.strip_prefix("group:").and_then(|x| x.parse::<usize>().ok()) {
+            if self.m.cfg.rename_group(gi, &new) {
+                self.m.cfg.save();
+            }
+        } else if let Some(old) = key.strip_prefix(FOLDER).map(String::from) {
+            if self.m.cfg.rename_folder(&old, &new) {
+                if self.m.open_folder.as_deref() == Some(old.as_str()) {
+                    self.m.open_folder = Some(new.clone());
+                }
+                if self.m.fold_last == old {
+                    self.m.fold_last = new.clone();
+                }
                 self.m.cfg.save();
             }
         }
@@ -3031,23 +3228,58 @@ impl App {
                 self.close_panel();
                 return;
             }
-            Hit::FolderName => {}
-            Hit::SecName(si) => {
-                // edit mode: a click on a group's name renames it
-                if let Some(n) = self.m.start_secs.get(si).and_then(|x| x.key.strip_prefix(FOLDER).map(String::from)) {
-                    self.commit_rename();
-                    self.m.rename_key = Some(n.clone());
-                    self.m.renaming = Some(rename_field(&n));
+            Hit::FolderName | Hit::FCard => {}
+            // an app of a group starts; a folder opens over the page
+            Hit::GItem(gi, ii) => {
+                let item = self.m.start_grps.iter().find(|x| x.gi == gi).and_then(|x| x.items.get(ii)).cloned();
+                if let Some(item) = item {
+                    match item.strip_prefix(FOLDER) {
+                        Some(n) => {
+                            let n = n.to_string();
+                            self.show_folder(&n);
+                        }
+                        None => {
+                            launch_bg(&item);
+                            self.close_panel();
+                        }
+                    }
+                    return;
                 }
             }
-            Hit::SecHead(si) | Hit::SecMore(si) if si != crate::startlay::ALL_SEC => {
-                // a group of more than one row opens in place, or closes again
-                if let Some(key) = self.m.start_secs.get(si).map(|x| x.key.clone()).filter(|k| is_group(k)) {
-                    if !self.m.sec_open.remove(&key) {
-                        self.m.sec_open.insert(key);
-                    }
-                    start_anim();
+            Hit::GSub(gi, ii, k) => {
+                if let Some(id) = self.grp_folder(gi, ii).and_then(|n| self.folder_list(&n).get(k).cloned()) {
+                    launch_bg(&id);
+                    self.close_panel();
+                    return;
                 }
+            }
+            Hit::GMore(gi, ii) => {
+                if let Some(n) = self.grp_folder(gi, ii) {
+                    self.show_folder(&n);
+                    return;
+                }
+            }
+            // a click on a group's title: it turns into a text box
+            Hit::GTitle(gi) => self.rename_group_start(gi),
+            Hit::FApp(i) => {
+                if let Some(id) = self.m.open_folder.clone().and_then(|n| self.folder_list(&n).get(i).cloned()) {
+                    launch_bg(&id);
+                    self.close_panel();
+                    return;
+                }
+            }
+            Hit::FTitle => {
+                if let Some(n) = self.m.open_folder.clone() {
+                    self.commit_rename();
+                    self.m.rename_key = Some(format!("{FOLDER}{n}"));
+                    self.m.renaming = Some(rename_field(&n));
+                    self.m.caret = true;
+                }
+            }
+            // a click beside the open folder closes it
+            Hit::FOut => {
+                self.hide_folder();
+                return;
             }
             Hit::SecHide(si) => {
                 let key = if si == crate::startlay::ALL_SEC { Some(SEC_ALL.to_string()) } else { self.m.start_secs.get(si).map(|x| x.key.clone()) };
@@ -3073,7 +3305,6 @@ impl App {
             Hit::EditReset => {
                 self.m.cfg.reset_layout();
                 self.m.cfg.save();
-                self.m.sec_open.clear();
                 self.m.sel = 0;
                 start_anim();
             }
@@ -3170,24 +3401,15 @@ impl App {
                 self.m.ctx = Some(Ctx { rows, anchor: at, armed: None });
             }
             Hit::Foot(i) => {
-                match i {
-                    0 => {
-                        let dl = apps::resolve_known_folder("{374DE290-123F-4565-9164-39C4925E467B}").unwrap_or_else(|| format!("{}\\Downloads", std::env::var("USERPROFILE").unwrap_or_default()));
-                        shell_open(&dl);
-                        self.close_panel();
-                        return;
-                    }
-                    1 => {
-                        shell_open("ms-settings:");
-                        self.close_panel();
-                        return;
-                    }
-                    _ => {
-                        // the one power button: its small menu, or closed again
-                        let open = self.m.ctx.as_ref().is_some_and(|c| matches!(c.rows.first().map(|r| &r.2), Some(CtxAct::Power(_))));
-                        let at = self.panel.as_ref().and_then(|p| p.hits.iter().find(|(_, h)| *h == Hit::Foot(2)).map(|(r, _)| *r)).unwrap_or_default();
-                        self.m.ctx = if open { None } else { self.ctx_for(Hit::Foot(2), at) };
-                    }
+                if i == crate::pages::FOOT_POWER {
+                    // the one power button: its small menu, or closed again
+                    let open = self.m.ctx.as_ref().is_some_and(|c| matches!(c.rows.first().map(|r| &r.2), Some(CtxAct::Power(_))));
+                    let at = self.panel.as_ref().and_then(|p| p.hits.iter().find(|(_, h)| *h == Hit::Foot(i)).map(|(r, _)| *r)).unwrap_or_default();
+                    self.m.ctx = if open { None } else { self.ctx_for(Hit::Foot(i), at) };
+                } else {
+                    // the gear: the taskbar's own settings (Sajjad 2026-12-01)
+                    self.open_panel(PanelKind::Settings, bar);
+                    return;
                 }
             }
             Hit::Scope(i) => {
@@ -3346,8 +3568,9 @@ impl App {
             Hit::QPower => {
                 // the Start page with its power menu open
                 self.open_panel(PanelKind::Start, bar);
-                let at = self.panel.as_ref().and_then(|p| p.hits.iter().find(|(_, h)| *h == Hit::Foot(2)).map(|(r, _)| *r)).unwrap_or_default();
-                self.m.ctx = self.ctx_for(Hit::Foot(2), at);
+                let fp = Hit::Foot(crate::pages::FOOT_POWER);
+                let at = self.panel.as_ref().and_then(|p| p.hits.iter().find(|(_, h)| *h == fp).map(|(r, _)| *r)).unwrap_or_default();
+                self.m.ctx = self.ctx_for(fp, at);
                 self.paint_panel();
                 return;
             }
@@ -3874,7 +4097,7 @@ impl App {
             }
             MenuAct::PowerMenu => {
                 self.open_panel(PanelKind::Start, bar);
-                self.panel_click(Hit::Foot(2), 0.0);
+                self.panel_click(Hit::Foot(crate::pages::FOOT_POWER), 0.0);
                 return;
             }
             MenuAct::TaskManager => shell_open("taskmgr.exe"),
@@ -4073,6 +4296,8 @@ impl App {
         let mut leave_ws = false;
         // an island goes away or comes out (no new windows: the islands slide)
         let mut refold = false;
+        // the strip kept free (and the strip window) follows
+        let mut restrip = false;
         let mut left_changed = false;
         match o {
             0 => c.theme = [ThemeMode::Auto, ThemeMode::Dark, ThemeMode::Light][v.min(2) as usize].clone(),
@@ -4092,9 +4317,6 @@ impl App {
                     _ if c.left >= 2 => c.left_was.min(1),
                     _ => c.left,
                 };
-                if o == 30 && v < 2 {
-                    c.autohide[LEFT] = v == 1;
-                }
                 if c.left == 0 && to != 0 {
                     leave_ws = true;
                 }
@@ -4108,21 +4330,12 @@ impl App {
                 c.left = to;
                 refold = true;
             }
-            // the apps and status islands: shown (0) or auto-hide (1)
-            31 | 32 => {
-                c.autohide[(o - 30) as usize] = v == 1;
+            // maximized apps: Full screen (0, the bar makes way) or Reserve space (1, they end above the bar). No new
+            // windows: the strip and the islands follow at once
+            39 => {
+                c.max_mode = if v == 1 { MAX_RESERVE } else { MAX_FULL };
                 refold = true;
-            }
-            // the full-width bar: shown (0) or auto-hide (1), as one bar; it keeps its strip only while shown
-            38 => {
-                c.full_autohide = v == 1;
-                refold = true;
-                rebuild = true;
-            }
-            // a maximized app: the islands hide (0) or stay shown (1)
-            33 => {
-                c.hide_on_max = v == 0;
-                refold = true;
+                restrip = true;
             }
             14 => {
                 c.magnify = !c.magnify;
@@ -4146,6 +4359,9 @@ impl App {
                     refold = true;
                 }
             }
+            // older option numbers (per-island auto-hide 31 / 32, the full-width bar's auto-hide 38, "Islands: Hide /
+            // Keep shown" 33, the left island's own auto-hide 30 0 / 1): gone, they change nothing any more
+            30..=38 => return,
             7 => {
                 let on = !rtbcore::aiwall::enabled();
                 if let Err(e) = rtbcore::aiwall::set_enabled(on) {
@@ -4181,13 +4397,14 @@ impl App {
         if refold {
             self.fold_check();
         }
+        if restrip || left_changed {
+            self.reserve_strip();
+            self.fill_sync();
+        }
         // icons are drawn per theme only once: a new theme or glass keeps them; a rebuild makes new windows (the
-        // Settings window keeps its size whatever rows its page shows)
+        // Settings window keeps its size whatever rows its page shows); quick flips make one rebuild
         if rebuild {
-            self.build_bars();
-            self.fold_check();
-            self.paint_all();
-            self.raise_panel();
+            self.request_rebuild();
         } else {
             self.paint_all();
             // a new island window goes on top of the others: the page stays above the bar
@@ -4438,42 +4655,63 @@ impl App {
         self.m.qwheel = (acc, Some(now), turned);
     }
 
-    /// A press on an app of the Start page may become a drag (it starts once the pointer moves a few pixels): a
-    /// tile of a group (it moves), or an app of Frequent, Recently added or All apps (let go on a group, it is
-    /// pinned there).
+    /// A press on an app or a folder of the Start page may become a drag (it starts once the pointer moves a few
+    /// pixels): an item of a group or of a folder (it moves), or an app of Frequent, Recently added or All apps (let
+    /// go on a group, it is pinned there).
     fn start_carry(&mut self, hit: Hit, x: f32, y: f32) {
         if self.kind() != Some(PanelKind::Start) || self.m.renaming.is_some() || self.m.start_view != StartView::Home {
             return;
         }
         let Some(r) = self.panel.as_ref().and_then(|p| p.hits.iter().find(|(_, h)| *h == hit).map(|(r, _)| *r)) else { return };
         let s = self.panel.as_ref().and_then(|p| self.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
-        let (id, src, big) = match hit {
+        let (id, src) = match hit {
+            Hit::GItem(gi, ii) => match self.m.start_grps.iter().find(|g| g.gi == gi).and_then(|g| g.items.get(ii)) {
+                Some(x) => (x.clone(), Some("grp".to_string())),
+                None => return,
+            },
+            Hit::GSub(gi, ii, k) => {
+                let Some(n) = self.grp_folder(gi, ii) else { return };
+                match self.folder_list(&n).get(k) {
+                    Some(id) => (id.clone(), Some(format!("fold:{n}"))),
+                    None => return,
+                }
+            }
+            Hit::FApp(i) => {
+                let Some(n) = self.m.open_folder.clone() else { return };
+                match self.folder_list(&n).get(i) {
+                    Some(id) => (id.clone(), Some(format!("fold:{n}"))),
+                    None => return,
+                }
+            }
             Hit::Tile(si, i) => match self.tile_app(si, i) {
-                Some((key, id)) => (id, is_group(&key).then_some(key.clone()), key != SEC_RECENT),
+                Some((_, id)) => (id, None),
                 None => return,
             },
             Hit::AllApp(ai) => match self.m.apps.get(ai) {
-                Some(a) => (a.id.clone(), None, false),
+                Some(a) => (a.id.clone(), None),
                 None => return,
             },
             _ => return,
         };
-        let name = self.m.apps.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_else(|| lost_pin_name(&id));
+        let folder = id.strip_prefix(FOLDER).map(String::from);
+        let name = match &folder {
+            Some(n) => n.clone(),
+            None => self.m.apps.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_else(|| lost_pin_name(&id)),
+        };
+        let span = folder.as_ref().map(|n| self.m.cfg.fsize(n) as usize + 1).unwrap_or(1);
         // a row (All apps, Recently added) is carried as a tile, held at its middle
-        let tile = self.m.start_secs.iter().find_map(|x| x.grid).filter(|g| g.cw > 0.0).map(|g| (g.cw - 6.0 * s, g.ch - 4.0 * s)).unwrap_or((96.0 * s, 92.0 * s));
-        let (size, grab) = if big { ((r.w, r.h), (x - r.x, y - r.y)) } else { (tile, (tile.0 / 2.0, tile.1 * 0.45)) };
-        self.m.sdrag = Some(SDrag { id, name, src, x0: x, y0: y, x, y, grab, size, moved: false, over: None, at: DropAt::None, since: std::time::Instant::now(), bar_at: None });
+        let cell = self.m.start_grps.iter().flat_map(|g| g.rest.iter()).find(|(k, _)| !k.starts_with(FOLDER)).map(|(_, r)| (r.w - 6.0 * s, r.h - 4.0 * s)).unwrap_or((96.0 * s, 92.0 * s));
+        let big = !matches!(hit, Hit::AllApp(_)) && r.h >= 60.0 * s;
+        let (size, grab) = if big { ((r.w, r.h), (x - r.x, y - r.y)) } else { (cell, (cell.0 / 2.0, cell.1 * 0.45)) };
+        self.m.sdrag = Some(SDrag { id, name, src, span, x0: x, y0: y, x, y, grab, size, moved: false, over: None, at: DropAt::None, since: std::time::Instant::now(), bar_at: None });
     }
 
-    /// The carried tile is let go (or the drag is dropped): it glides from the pointer to its place while its lifted
+    /// The carried item is let go (or the drag is dropped): it glides from the pointer to its place while its lifted
     /// plate and the marks fade.
     fn end_carry(&mut self, d: &SDrag) {
-        let key = d.over.clone().or(d.src.clone());
-        if let Some(g) = key.as_ref().and_then(|k| self.m.start_secs.iter().find(|x| &x.key == k)).and_then(|x| x.grid) {
-            let k = key.unwrap_or_default();
-            self.m.fx.snap(&format!("t:{k}:{}:x", d.id), d.x - d.grab.0 - g.x);
-            self.m.fx.snap(&format!("t:{k}:{}:y", d.id), d.y - d.grab.1 - g.y);
-        }
+        let (ox, oy) = self.m.grp_origin;
+        self.m.fx.snap(&format!("gi:{}:x", d.id), d.x - d.grab.0 - ox);
+        self.m.fx.snap(&format!("gi:{}:y", d.id), d.y - d.grab.1 - oy);
         self.m.sdrag_end = Some((std::time::Instant::now(), d.id.clone()));
         self.m.fx.keep(0.3);
         start_anim();
@@ -4508,9 +4746,11 @@ impl App {
         }
     }
 
-    /// Where the carried app is now: over the bar (pin there), over a group of the right column (between two of
-    /// its tiles, or on a tile of the Pinned row: the two make a new group), or nowhere (it goes back). No tile
-    /// takes a new place before the drop, so nothing moves away from the pointer.
+    /// Where the carried item is now: over the bar (an app is pinned there), over a group (before or after one of
+    /// its items, or resting on an app or a folder: the two make a folder / it joins the folder), over the room
+    /// below the last group (a new group), or nowhere (it goes back). The items of the group under the pointer make
+    /// room for it as it moves; where it lands is worked out on the items without it, so a place never flips back.
+    /// Carried out of an open folder, the folder closes.
     fn sdrag_tick(&mut self) {
         let Some(mut d) = self.m.sdrag.clone() else { return };
         let Some(p) = self.panel.as_ref() else { return };
@@ -4519,9 +4759,9 @@ impl App {
         let Some(b) = self.bars.get(bar) else { return };
         let s = b.mon.scale();
         let (origin, lay_hits, dock) = (b.origin, b.lay.hits.clone(), b.dock.clone());
-        // 1. over the bar's apps: a mark shows the pinned place it takes (page and bar share the screen)
+        // 1. an app over the bar's apps: a mark shows the pinned place it takes (page and bar share the screen)
         let (sx, sy) = (d.x + (page_origin.0 - origin.0) as f32, d.y + (page_origin.1 - origin.1) as f32);
-        let on_bar = b.lay.apps_zone(4.0 * s, 14.0 * s).has(sx, sy);
+        let on_bar = !d.id.starts_with(FOLDER) && b.lay.apps_zone(4.0 * s, 14.0 * s).has(sx, sy);
         let mut bar_mark = None;
         if on_bar {
             let pinned: Vec<R> = lay_hits
@@ -4541,27 +4781,42 @@ impl App {
             self.m.dock_drop = bar_mark;
             self.paint_bar(bar);
         }
-        // 2. the group under the pointer (its heading too: let go there, it goes at the end)
+        // 2. out of an open folder: it closes and the groups show under the pointer
+        if self.m.open_folder.is_some() {
+            if self.m.fold_r.inset(-6.0 * s, -6.0 * s).has(d.x, d.y) {
+                d.over = None;
+                d.at = DropAt::None;
+                self.m.sdrag = Some(d);
+                return;
+            }
+            self.commit_rename();
+            self.m.open_folder = None;
+            start_anim();
+        }
+        // 3. the group under the pointer (its title too: let go there, it goes at the end)
         let (_, col) = self.m.start_cols;
         let in_col = col.inset(-4.0 * s, -4.0 * s).has(d.x, d.y);
         if in_col {
             self.edge_scroll(d.y);
         }
-        let under = if on_bar || !in_col { None } else { self.m.start_secs.iter().find(|x| x.grid.is_some() && x.r.has(d.x, d.y)).cloned() };
         let now = std::time::Instant::now();
-        let over = under.as_ref().map(|x| x.key.clone());
-        let at = match &under {
-            Some(sec) => {
-                let g = sec.grid.unwrap_or_default();
-                let hole = (d.src.as_deref() == Some(sec.key.as_str())).then(|| sec.ids.iter().position(|x| *x == d.id)).flatten();
-                let prev = if d.over == over { d.at } else { DropAt::None };
-                match g.drop_at(d.x, d.y, hole, sec.key == SEC_PINNED, prev) {
-                    DropAt::None => DropAt::Gap { at: g.n, tail: true },
-                    x => x,
-                }
+        let mut over: Option<String> = None;
+        let mut at = DropAt::None;
+        if !on_bar && in_col {
+            if let Some(g) = self.m.start_grps.iter().find(|g| g.r.inset(-6.0 * s, -12.0 * s).has(d.x, d.y)) {
+                let key = format!("grp:{}", g.gi);
+                let prev = if d.over.as_deref() == Some(key.as_str()) { d.at } else { DropAt::None };
+                let rects: Vec<R> = g.rest.iter().map(|x| x.1).collect();
+                let keys: Vec<String> = g.rest.iter().map(|x| x.0.clone()).collect();
+                let app = !d.id.starts_with(FOLDER);
+                let merge = |k: usize| app && keys.get(k).is_some_and(|x| *x != d.id);
+                at = crate::model::group_drop(&rects, d.x, d.y, &merge, prev);
+                over = Some(key);
+            } else if self.m.new_group_r.is_some_and(|r| r.has(d.x, d.y)) {
+                over = Some("new".to_string());
+                at = DropAt::Gap { at: 0, tail: false };
             }
-            None => DropAt::None,
-        };
+        }
         if at != d.at || over != d.over {
             d.at = at;
             d.over = over;
@@ -4570,9 +4825,10 @@ impl App {
         self.m.sdrag = Some(d);
     }
 
-    /// A carried app let go: pinned to the bar, a new group made with a Pinned tile it rests on, or its place between
-    /// two tiles of a group (out of the group it came from; from Frequent, Recently added or All apps it is pinned
-    /// there). Beside its own place nothing changes.
+    /// A carried item let go: an app pinned to the bar; a new group made below the last one (its title ready to
+    /// type); a folder made with the app it rests on (it opens, its name ready to type) or the folder it rests on
+    /// joined; or its place in a group (out of its old group or folder; from Frequent, Recently added or All apps
+    /// it is pinned there).
     fn drop_carried(&mut self, d: SDrag) {
         let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
         self.end_carry(&d);
@@ -4586,30 +4842,38 @@ impl App {
                 None => pins.push(d.id.clone()),
             }
             self.m.cfg.pins_set = true;
-        } else if let (Some(key), Some(sec)) = (d.over.clone(), d.over.as_ref().and_then(|k| self.m.start_secs.iter().find(|x| &x.key == k)).cloned()) {
-            let hole = (d.src.as_deref() == Some(key.as_str())).then(|| sec.ids.iter().position(|x| *x == d.id)).flatten();
-            match d.at {
-                // a new group only after the 0.15 s rest that shows the ring; a quick drop on a middle changes nothing
-                DropAt::Onto(k) if key == SEC_PINNED && d.merge_on() == Some(k) => {
-                    let target = sec.ids.get(k).cloned().unwrap_or_default();
-                    if !target.is_empty() && target != d.id {
-                        let name = self.m.cfg.new_folder(&target);
-                        self.m.cfg.add_to_folder(&d.id, &name);
-                        self.m.rename_key = Some(name.clone());
-                        self.m.renaming = Some(rename_field(&name));
-                    }
-                }
-                DropAt::Gap { at, .. } if !SGrid::stays(at, hole) => {
-                    let mut order: Vec<String> = sec.ids.iter().filter(|x| **x != d.id).cloned().collect();
-                    let pos = if hole.is_some_and(|h| h < at) { at - 1 } else { at };
-                    order.insert(pos.min(order.len()), d.id.clone());
-                    // pins of apps not installed now keep their place at the end
-                    for x in self.m.cfg.group_ids(&key) {
-                        if !order.contains(&x) {
-                            order.push(x);
+        } else if d.over.as_deref() == Some("new") {
+            let gi = self.m.cfg.move_item(&d.id, None, 0);
+            self.rename_group_start(gi);
+        } else if let Some(gi) = d.over.as_deref().and_then(|k| k.strip_prefix("grp:")).and_then(|x| x.parse::<usize>().ok()) {
+            let g = self.m.start_grps.iter().find(|g| g.gi == gi).cloned();
+            match (d.at, g) {
+                // a folder only after the 0.15 s rest that shows the ring; a quick drop on a middle changes nothing
+                (DropAt::Onto(k), Some(g)) if d.merge_on() == Some(k) => {
+                    if let Some(target) = g.rest.get(k).map(|x| x.0.clone()) {
+                        let apps = self.m.apps.clone();
+                        let joined = target.starts_with(FOLDER);
+                        if let Some(name) = self.m.cfg.merge_into(&d.id, &target, &apps) {
+                            if !joined {
+                                // a new folder: it opens with its name ready to type
+                                self.m.open_folder = Some(name.clone());
+                                self.m.fold_scroll = 0.0;
+                                self.m.sel = 0;
+                                self.m.rename_key = Some(format!("{FOLDER}{name}"));
+                                self.m.renaming = Some(rename_field(&name));
+                                self.m.caret = true;
+                            }
                         }
                     }
-                    self.m.cfg.set_group(&key, &d.id, &order);
+                }
+                (DropAt::Gap { at, .. }, Some(g)) => {
+                    // before the item that rests at that place (after the last one at the end), in the stored list
+                    let list: Vec<String> = self.m.cfg.groups().get(gi).map(|x| x.1.iter().filter(|y| **y != d.id).cloned().collect()).unwrap_or_default();
+                    let idx = match g.rest.get(at) {
+                        Some((k, _)) => list.iter().position(|x| x == k).unwrap_or(list.len()),
+                        None => g.rest.last().and_then(|(k, _)| list.iter().position(|x| x == k)).map(|i| i + 1).unwrap_or(list.len()),
+                    };
+                    self.m.cfg.move_item(&d.id, Some(gi), idx);
                 }
                 _ => {}
             }
@@ -4715,7 +4979,7 @@ impl App {
     }
 }
 
-fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, anchor: R, s: f32) -> (R, Vec<(R, Hit)>, Vec<R>) {
+pub(crate) fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, anchor: R, s: f32) -> (R, Vec<(R, Hit)>, Vec<R>) {
     // compact like Windows' own (Sajjad 2026-11-28: it was too big), icons at their own pixel size (sharp)
     // the tray's icons (the bar's own settings has its own button at the island's right end)
     let n = m.tray.len().max(1);
@@ -5072,6 +5336,12 @@ fn round_corners(h: HWND) {
 }
 
 /// Mouse point in a panel window -> monitor coordinates (the panel draws in monitor coordinates).
+/// Is the thing under the pointer a text box (the I-beam shows there)? A group's or folder's name is one only while
+/// it is being typed.
+fn is_text_hit(hit: Option<Hit>, renaming: bool) -> bool {
+    matches!(hit, Some(Hit::StartField | Hit::QueryText | Hit::QAiField | Hit::SetField(_) | Hit::QField(_))) || (renaming && hit == Some(Hit::FolderName))
+}
+
 fn panel_xy(a: &App, lp: LPARAM) -> (f32, f32) {
     let (x, y) = lparam_xy(lp);
     let (ox, oy) = a.panel.as_ref().map(|p| (p.rect.x, p.rect.y)).unwrap_or((0.0, 0.0));
@@ -5612,6 +5882,16 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_TIMER if wp.0 == T_TICK => with_app(|a| a.tick()).is_some(),
         WM_TIMER if wp.0 == T_LANG => with_app(|a| a.refresh_lang()).is_some(),
         WM_TIMER if wp.0 == T_FOLD => with_app(|a| a.fold_check()).is_some(),
+        WM_TIMER if wp.0 == T_FILL => with_app(|a| a.fill_sync()).is_some(),
+        WM_TIMER if wp.0 == T_REBUILD => with_app(|a| {
+            unsafe {
+                let _ = KillTimer(Some(h), T_REBUILD);
+            }
+            if a.rebuild_due {
+                a.rebuild_now();
+            }
+        })
+        .is_some(),
         WM_TIMER if wp.0 == T_TIP => with_app(|a| {
             unsafe {
                 let _ = KillTimer(Some(h), T_TIP);
@@ -5770,6 +6050,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_TIMER if wp.0 == T_SELFTEST => {
             let r = with_app(|a| {
                 let i = a.selftest_i;
+                // the Start page's steps need the app list (read on a worker at start): up to 10 s
+                if i == 0 && a.m.apps.is_empty() && a.selftest_wait < 40 {
+                    a.selftest_wait += 1;
+                    return;
+                }
                 a.selftest_i += 1;
                 if !a.selftest_step(i) {
                     unsafe {
@@ -5837,6 +6122,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 }
                 // the Start page's first layout: the apps in their topic folders (never over one the user made)
                 if a.m.cfg.start_defaults(&v) {
+                    a.m.cfg.save();
+                }
+                // an older profile: Sort into folders runs once by itself (the default groups, finer topics)
+                if a.m.cfg.migrate_start(&v) {
+                    taskbar::log("start: the pinned apps were put into their groups and folders once");
                     a.m.cfg.save();
                 }
                 a.m.apps = v;
@@ -6042,6 +6332,29 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 }
             }
         }
+        WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+            // the I-beam over a text box (and while a selection is dragged), the arrow everywhere else
+            let beam = with_app(|a| {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = ScreenToClient(h, &mut pt);
+                }
+                let (ox, oy) = a.panel.as_ref().map(|p| (p.rect.x, p.rect.y)).unwrap_or((0.0, 0.0));
+                let (x, y) = (pt.x as f32 + ox, pt.y as f32 + oy);
+                let hit = a.panel.as_ref().and_then(|p| p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h));
+                a.m.fdrag || is_text_hit(hit, a.m.renaming.is_some())
+            });
+            match beam {
+                Some(b) => {
+                    unsafe {
+                        let _ = SetCursor(LoadCursorW(None, if b { IDC_IBEAM } else { IDC_ARROW }).ok());
+                    }
+                    return LRESULT(1);
+                }
+                None => false,
+            }
+        }
         WM_MOUSEMOVE => with_app(|a| {
             let (x, y) = panel_xy(a, lp);
             let drag = a.panel.as_ref().and_then(|p| p.drag);
@@ -6123,7 +6436,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 match (kind, hit) {
                     (PanelKind::Launcher, Some(Hit::Result(i) | Hit::Recent(i))) => a.m.sel = i,
                     (PanelKind::Start, Some(Hit::Result(i))) => a.m.sel = i,
-                    (PanelKind::Start, Some(hh @ (Hit::Tile(..) | Hit::AllApp(_)))) => {
+                    (PanelKind::Start, Some(hh @ (Hit::Tile(..) | Hit::AllApp(_) | Hit::GItem(..) | Hit::GSub(..) | Hit::GMore(..) | Hit::FApp(_)))) => {
                         if let Some(k) = a.m.start_nav.iter().position(|(_, x, _)| *x == hh) {
                             a.m.sel = k;
                         }
@@ -6194,7 +6507,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 a.paint_panel();
                 return;
             }
-            if a.m.renaming.is_some() && hit != Some(Hit::FolderName) && !matches!(hit, Some(Hit::SecName(_))) {
+            if a.m.renaming.is_some() && hit != Some(Hit::FolderName) {
                 a.commit_rename();
             }
             if let Some((f, _)) = a.m.edit.as_ref() {
@@ -6351,6 +6664,12 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 let on_list = lp.0 != 0 && R::new(list.x, list.y - 40.0 * s, list.w, list.h + 40.0 * s).has(px, py);
                 a.m.ctx = None;
                 let step = delta / 120.0 * 3.0 * crate::startlay::LIST_ROW * s;
+                // an open folder scrolls its own apps
+                if a.m.open_folder.is_some() {
+                    a.m.fold_scroll = (a.m.fold_scroll - step).max(0.0);
+                    a.paint_panel();
+                    return;
+                }
                 if on_list && !a.m.letters {
                     a.m.all_target = (a.m.all_target - step).max(0.0);
                 } else if !on_list {
@@ -6467,7 +6786,10 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             if a.m.renaming.is_some() {
                 match k {
                     VK_RETURN => a.commit_rename(),
-                    VK_ESCAPE => a.m.renaming = None,
+                    VK_ESCAPE => {
+                        a.m.renaming = None;
+                        a.m.rename_key = None;
+                    }
                     VK_BACK => return,
                     _ => {
                         let Some(f) = a.m.renaming.as_mut() else { return };
@@ -6531,6 +6853,9 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 VK_ESCAPE => {
                     if a.m.ctx.is_some() {
                         a.m.ctx = None;
+                    } else if home && a.m.open_folder.is_some() {
+                        a.hide_folder();
+                        return;
                     } else if home && a.m.letters {
                         a.m.letters = false;
                     } else if home && a.m.start_edit {
@@ -6647,6 +6972,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     });
     unsafe {
         let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
+        crate::fill::register_class();
         for (name, proc_) in [(BAR_CLASS, bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (PANEL_CLASS, panel_proc), (MAIN_CLASS, bar_proc), (MAG_CLASS, mag_proc), (SHADE_CLASS, mag_proc)] {
             let cls = util::wide(name);
             let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: inst.into(), lpszClassName: PCWSTR(cls.as_ptr()), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
@@ -6695,7 +7021,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let slot = q_slot.clone();
         std::thread::spawn(move || q_worker(q_rx, slot));
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_isl: None, tip_wait: None, look_dirty: false, cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
@@ -6857,10 +7183,17 @@ enum Step {
     RClick(fn(&Hit) -> bool),
     Move(fn(&Hit) -> bool),
     Check(&'static str),
-    /// Start page folders: a new folder from pin k / pin k into the folder "Work" / ungroup "Work"
-    NewFolder(usize),
-    IntoFolder(usize),
-    Ungroup,
+    /// the Start page's footer buttons and field win every click on them over the scrolled content under them
+    Overlays,
+    /// the last group gets loose apps (pinned from All apps, or a small folder ungrouped) for the drags
+    Loose,
+    /// while an item is carried: the pointer to an item resting in a group (which group and item: the finder; x
+    /// offset in % of its width from its middle), remembered for Expect
+    DragRest(fn(&[GroupDrawn]) -> Option<(usize, usize)>, i8),
+    /// while an item is carried: the pointer to the room for a new group
+    DragNew,
+    /// 20 settings flipped as fast as a hand can (Bar, Maximized apps, Magnify), ending as they were
+    Flip,
     /// a drag: press on a thing, move to a thing (x offset in % of its width from its middle), let go
     Press(fn(&Hit) -> bool),
     DragTo(fn(&Hit) -> bool, i8),
@@ -6878,30 +7211,29 @@ enum Step {
     SeedUse,
 }
 
-/// The Start page's pins as shown, and its folders.
-/// The Start page's Pinned row (its apps), its groups, and the sections shown in order.
-type StSnap = (Vec<String>, Vec<(String, Vec<String>)>, Vec<String>);
+/// The Start page's groups (their items), its folders (their apps), the sections shown in order, the folders' sizes.
+type StSnap = (Vec<(String, Vec<String>)>, Vec<(String, Vec<String>)>, Vec<String>, Vec<(String, u8)>);
 static ST_SNAP: Mutex<Option<StSnap>> = Mutex::new(None);
-
-/// The list after item `from` was let go at place `at` (0..=len, counted with the item still in its place).
-fn st_moved(v: &[String], from: usize, at: usize) -> Vec<String> {
-    let mut o = v.to_vec();
-    if from < o.len() {
-        let x = o.remove(from);
-        o.insert(if at > from { at - 1 } else { at }.min(o.len()), x);
-    }
-    o
-}
 
 fn selftest_steps() -> Vec<Step> {
     use Step::*;
     vec![
-        // the two-column Start page (0.4.16): Frequent from use (counts set in memory), the Pinned row, All apps
+        // the Start page (0.4.17): named groups of folders (three sizes) and apps, All apps beside them
         Open(PanelKind::Start),
         Check("start open"),
+        // folders scrolled under the footer never take its buttons' clicks (Sajjad 2026-12-01)
+        Overlays,
+        WheelAt(|h| matches!(h, Hit::GItem(..)), -120),
+        Overlays,
+        WheelAt(|h| matches!(h, Hit::GItem(..)), -120),
+        Overlays,
+        WheelAt(|h| matches!(h, Hit::GItem(..)), 600),
+        WheelAt(|h| matches!(h, Hit::AllApp(_)), -360),
+        Overlays,
+        WheelAt(|h| matches!(h, Hit::AllApp(_)), 1200),
         SeedUse,
-        Move(|h| st_tile(h, SEC_PINNED, 2)),
-        Check("frequent and pinned"),
+        Loose,
+        Check("groups with loose apps"),
         Key(VK_DOWN),
         Key(VK_RIGHT),
         Key(VK_DOWN),
@@ -6914,28 +7246,44 @@ fn selftest_steps() -> Vec<Step> {
         Key(VK_NEXT),
         Key(VK_RIGHT),
         Check("keys moved"),
-        RClick(|h| st_tile(h, SEC_PINNED, 1)),
+        // the right column at its end: the last group (with the loose apps) shows
+        WheelAt(|h| matches!(h, Hit::GTitle(_)), -4800),
+        Check("column at its end"),
+        RClick(|h| st_app(h, 0)),
         Check("app menu"),
+        Key(VK_ESCAPE),
+        RClick(|h| st_fold(h, 0)),
+        Check("folder menu"),
         Key(VK_ESCAPE),
         RClick(|h| matches!(h, Hit::AllApp(_))),
         Check("all apps menu"),
         Key(VK_ESCAPE),
-        RClick(|h| st_head(h, SEC_PINNED)),
-        Check("pinned heading menu"),
+        RClick(|h| st_title(h)),
+        Check("group title menu"),
         Key(VK_ESCAPE),
-        Click(|h| matches!(h, Hit::Foot(2))),
+        Click(|h| matches!(h, Hit::Foot(k) if *k == crate::pages::FOOT_POWER)),
         Check("power menu"),
-        Click(|h| matches!(h, Hit::Foot(2))),
-        Click(|h| st_more(h, SEC_PINNED)),
-        Check("pinned opening"),
-        Check("pinned open"),
-        Click(|h| st_head(h, SEC_PINNED)),
-        Check("pinned closed"),
+        Click(|h| matches!(h, Hit::Foot(k) if *k == crate::pages::FOOT_POWER)),
+        // a small folder opens over the page; its name is a text box after a click; Esc drops the name, then
+        // closes the folder; a "More" cell opens its folder too, a click beside it closes it
+        Click(|h| st_small(h)),
+        Check("folder open"),
+        Click(|h| matches!(h, Hit::FTitle)),
+        Check("folder name box"),
+        Char('X'),
+        Key(VK_ESCAPE),
+        Check("folder rename dropped"),
+        Key(VK_ESCAPE),
+        Check("folder closed"),
+        Click(|h| matches!(h, Hit::GMore(..))),
+        Check("more opens the folder"),
+        Click(|h| matches!(h, Hit::FOut)),
+        Check("closed by a click beside it"),
         WheelAt(|h| matches!(h, Hit::AllApp(_)), -360),
         Check("all apps scrolled"),
-        WheelAt(|h| matches!(h, Hit::SecHead(_)), -240),
+        WheelAt(|h| matches!(h, Hit::GTitle(_)), -240),
         Check("right column scrolled"),
-        WheelAt(|h| matches!(h, Hit::SecHead(_)), 480),
+        WheelAt(|h| matches!(h, Hit::GTitle(_)), 480),
         Click(|h| matches!(h, Hit::Letter(_))),
         Check("letters"),
         Click(|h| matches!(h, Hit::LetterPick(3))),
@@ -7037,45 +7385,34 @@ fn selftest_steps() -> Vec<Step> {
         Check("wrong layout"),
         Key(VK_ESCAPE),
         Check("start home after esc"),
-        // groups (every folder action of before): a new one from a pinned app (its name typed on its heading),
-        // apps into it, its menu, a rename in edit mode, ungroup
-        NewFolder(2),
-        Check("new group"),
-        Char('W'),
-        Char('o'),
-        Char('r'),
-        Char('k'),
+        // a group renamed by a click on its title (a real text box: typed over the selected name, Enter keeps it)
+        WheelAt(|h| matches!(h, Hit::GTitle(_)), -4800),
+        Snap,
+        Click(|h| st_title(h)),
+        Check("group title box"),
+        Char('M'),
+        Char('a'),
+        Char('i'),
+        Char('n'),
         Key(VK_RETURN),
-        Check("renamed"),
-        IntoFolder(3),
-        IntoFolder(3),
-        Check("three in the group"),
-        RClick(|h| st_head(h, "folder:Work")),
-        Check("group menu"),
-        Key(VK_ESCAPE),
-        RClick(|h| st_tile(h, "folder:Work", 0)),
-        Check("group app menu"),
-        Key(VK_ESCAPE),
-        // edit mode: handles, hide and show, a section carried to a new place, All apps to the other side, reset
+        Expect("group renamed", |_, a| a.0.last().is_some_and(|g| g.0 == "Main")),
+        // a folder's size from its menu (Small, Medium, Large)
+        Snap,
+        RClick(|h| st_fold(h, 0)),
+        Click(|h| matches!(h, Hit::Ctx(2))),
+        Expect("folder made large", |b, a| st_size(b, a) == Some(2)),
+        RClick(|h| st_fold(h, 0)),
+        Click(|h| matches!(h, Hit::Ctx(0))),
+        Expect("folder small again", |b, a| st_size(b, a) == Some(0)),
+        // edit mode: Frequent and Recently added (hidden at first) shown and hidden, All apps to the other side,
+        // reset
         Click(|h| matches!(h, Hit::EditBtn)),
         Check("edit mode"),
-        Click(|h| st_name(h, "folder:Work")),
-        Check("renaming in edit mode"),
-        Char('\u{8}'),
-        Char('X'),
-        Key(VK_ESCAPE),
-        Check("rename dropped"),
         Snap,
-        Click(|h| st_hide(h, SEC_FREQ)),
-        Expect("frequent hidden", |b, a| !a.2.contains(&SEC_FREQ.to_string()) && a.2.len() + 1 == b.2.len()),
         Click(|h| matches!(h, Hit::SecShow(0))),
-        Expect("frequent shown again", |b, a| a.2 == b.2),
-        Snap,
-        Press(|h| st_grip(h, "folder:Work")),
-        DragTo(|h| st_head(h, SEC_FREQ), 0),
-        Check("section carried"),
-        Release,
-        Expect("group moved to the top", |_, a| a.2.first().map(String::as_str) == Some("folder:Work")),
+        Expect("frequent shown", |b, a| a.2.iter().any(|k| k == SEC_FREQ) && !b.2.iter().any(|k| k == SEC_FREQ)),
+        Click(|h| st_hide(h, SEC_FREQ)),
+        Expect("frequent hidden again", |_, a| !a.2.iter().any(|k| k == SEC_FREQ)),
         Press(|h| matches!(h, Hit::SecGrip(crate::startlay::ALL_SEC))),
         DragTo(|h| matches!(h, Hit::EditBtn), 0),
         DragTo(|h| matches!(h, Hit::EditBtn), 10),
@@ -7083,90 +7420,101 @@ fn selftest_steps() -> Vec<Step> {
         Release,
         Check("all apps at the right"),
         Click(|h| matches!(h, Hit::EditReset)),
-        Expect("layout reset", |_, a| a.2.first().map(String::as_str) == Some(SEC_FREQ)),
+        Expect("layout reset", |_, a| a.2.iter().all(|k| k == SEC_PINNED)),
         Click(|h| matches!(h, Hit::EditBtn)),
-        WheelAt(|h| matches!(h, Hit::SecHead(_)), 960),
         Check("edit mode off"),
-        // drag and drop: a tile's left and right quarters mean "between these two", a Pinned tile's middle "a new
-        // group"; a tile takes its new place only when it is let go
-        Click(|h| st_more(h, SEC_PINNED)),
-        Check("pinned open for the drags"),
-        // 1. forward: tile 0 let go on the right quarter of tile 2 lands between tiles 2 and 3
+        // drags (the right column at its end: the last group and the room below it show). The items make room as
+        // the pointer moves; where it lands is read on the items at rest
+        WheelAt(|h| matches!(h, Hit::GTitle(_)), -4800),
+        Check("column at its end"),
+        // 1. an app after another app of its group
         Snap,
-        Press(|h| st_tile(h, SEC_PINNED, 0)),
-        DragTo(|h| st_tile(h, SEC_PINNED, 2), 40),
-        Check("mark between 2 and 3"),
+        Press(|h| st_app(h, 0)),
+        DragTo(|h| st_app(h, 0), 30),
+        DragRest(|g| st_rest_app(g, 1), 40),
+        Check("place held after an app"),
         Release,
-        Expect("dropped forward between two", |b, a| a.0 == st_moved(&b.0, 0, 3) && a.1 == b.1),
-        // 2. back: tile 4 on the left quarter of tile 1
+        Expect("dropped after an app", |b, a| st_placed(b, a, true)),
+        // 2. an app before another
         Snap,
-        Press(|h| st_tile(h, SEC_PINNED, 4)),
-        DragTo(|h| st_tile(h, SEC_PINNED, 1), -40),
+        Press(|h| st_app(h, 2)),
+        DragTo(|h| st_app(h, 2), 30),
+        DragRest(|g| st_rest_app(g, 0), -40),
         Release,
-        Expect("dropped back between two", |b, a| a.0 == st_moved(&b.0, 4, 1)),
-        // 3. the start of the second row (five to a row): between tiles 4 and 5
+        Expect("dropped before an app", |b, a| st_placed(b, a, false)),
+        // 3. next to nowhere and Esc: nothing changes
         Snap,
-        Press(|h| st_tile(h, SEC_PINNED, 0)),
-        DragTo(|h| st_tile(h, SEC_PINNED, 5), -40),
-        Check("mark at a row start"),
-        Release,
-        Expect("dropped at a row start", |b, a| a.0 == st_moved(&b.0, 0, 5)),
-        // 4. after the last tile: the end
-        Snap,
-        Press(|h| st_tile(h, SEC_PINNED, 1)),
-        DragTo(|h| st_last(h, SEC_PINNED), 40),
-        Release,
-        Expect("dropped at the end", |b, a| a.0 == st_moved(&b.0, 1, b.0.len())),
-        // 5. next to itself, far from the groups, and Esc: nothing changes
-        Snap,
-        Press(|h| st_tile(h, SEC_PINNED, 3)),
-        DragTo(|h| st_tile(h, SEC_PINNED, 4), -40),
-        Check("mark at its own place"),
-        Release,
-        Press(|h| st_tile(h, SEC_PINNED, 3)),
+        Press(|h| st_app(h, 1)),
+        DragTo(|h| st_app(h, 1), 30),
         DragTo(|h| matches!(h, Hit::User), 0),
-        Check("no mark far from the groups"),
+        Check("no place far from the groups"),
         Release,
-        Press(|h| st_tile(h, SEC_PINNED, 2)),
-        DragTo(|h| st_tile(h, SEC_PINNED, 4), 40),
+        Press(|h| st_app(h, 1)),
+        DragTo(|h| st_app(h, 1), 30),
+        DragRest(|g| st_rest_app(g, 0), -40),
         Key(VK_ESCAPE),
         Release,
         Check("drag dropped by Esc"),
         Expect("nothing changed", |b, a| a.0 == b.0 && a.1 == b.1),
-        // 6. a new group: tile 0 rests on the middle of tile 1 (the name is typed after; Enter keeps it)
+        // 4. below the last group: a new group (its title typed after; Enter keeps it)
         Snap,
-        Press(|h| st_tile(h, SEC_PINNED, 0)),
-        DragTo(|h| st_tile(h, SEC_PINNED, 1), 0),
-        DragTo(|h| st_tile(h, SEC_PINNED, 1), 2),
-        Check("new group mark"),
+        Press(|h| st_app(h, 0)),
+        DragTo(|h| st_app(h, 0), 30),
+        DragNew,
+        Check("new group room"),
         Release,
+        Char('Z'),
         Key(VK_RETURN),
-        Expect("group made by dragging", |b, a| a.1.len() == b.1.len() + 1 && a.1.iter().any(|f| f.1 == [b.0[1].clone(), b.0[0].clone()]) && a.0[..] == b.0[2..]),
-        // 7. a pinned app into a group, between its first two apps (the Pinned row closed and the column scrolled a
-        // little: both show)
-        Click(|h| st_head(h, SEC_PINNED)),
-        WheelAt(|h| matches!(h, Hit::SecHead(_)), -120),
-        Check("pinned and Work both show"),
+        Expect("new group made by dragging", |b, a| st_new_group(b, a, "Z")),
+        // 5. into another group: the new group's app back before an app of the group above (the new group goes)
         Snap,
-        Press(|h| st_tile(h, SEC_PINNED, 0)),
-        DragTo(|h| st_tile(h, "folder:Work", 1), -40),
-        Check("mark in a group"),
+        Press(|h| st_app(h, 0)),
+        DragTo(|h| st_app(h, 0), 30),
+        DragRest(|g| st_prev_app(g, 0), -40),
         Release,
-        Expect("into the group at the mark", |b, a| a.0[..] == b.0[1..] && st_group(a, "Work").get(1) == b.0.first() && st_group(a, "Work").len() == st_group(b, "Work").len() + 1),
-        // 8. out of the group into the Pinned row, between its first two
+        Expect("into another group", |b, a| st_placed(b, a, false) && a.0.len() + 1 == b.0.len()),
+        // 6. an app resting on another: the two make a folder (it opens, its name typed after)
         Snap,
-        Press(|h| st_tile(h, "folder:Work", 0)),
-        DragTo(|h| st_tile(h, SEC_PINNED, 1), -40),
+        Press(|h| st_app(h, 0)),
+        DragTo(|h| st_app(h, 0), 30),
+        DragRest(|g| st_rest_app(g, 1), 0),
+        DragRest(|g| st_rest_app(g, 1), 3),
+        Check("folder ring"),
         Release,
-        Expect("out of the group to the marked place", |b, a| a.0.get(1) == st_group(b, "Work").first() && a.0.len() == b.0.len() + 1 && st_group(a, "Work").len() + 1 == st_group(b, "Work").len()),
-        // 9. from All apps onto the Pinned row: pinned there
+        Char('Q'),
+        Key(VK_RETURN),
+        Expect("folder made by dragging", |b, a| st_merged(b, a, "Q")),
+        // 7. an app carried out of the open folder (it closes) before an item of the last group
+        Snap,
+        Press(|h| matches!(h, Hit::FApp(0))),
+        DragTo(|h| matches!(h, Hit::FApp(0)), 30),
+        DragTo(|h| matches!(h, Hit::User), 0),
+        Check("folder closed by the drag"),
+        DragRest(|g| g.last().map(|x| (x.gi, 0)), -40),
+        Release,
+        Expect("out of the folder", |b, a| st_placed(b, a, false)),
+        // 8. from All apps onto a group: pinned there
         Snap,
         Press(|h| matches!(h, Hit::AllApp(_))),
-        DragTo(|h| st_tile(h, SEC_PINNED, 2), 40),
+        DragTo(|h| matches!(h, Hit::AllApp(_)), 30),
+        DragRest(|g| g.last().map(|x| (x.gi, 0)), 40),
         Release,
-        Expect("pinned from All apps", |b, a| a.0.len() >= b.0.len() && (a.0 != b.0 || a.1 != b.1)),
-        Ungroup,
-        Expect("ungrouped", |_, a| !a.1.iter().any(|f| f.0 == "Work")),
+        Expect("pinned from All apps", |b, a| st_placed(b, a, true)),
+        // 9. a folder's menu: renamed (it opens with its name as a text box), ungrouped; then Sort into folders
+        RClick(|h| st_fold(h, 0)),
+        Click(|h| matches!(h, Hit::Ctx(4))),
+        Check("folder rename from its menu"),
+        Char('R'),
+        Key(VK_RETURN),
+        Expect("folder renamed", |_, a| a.1.iter().any(|f| f.0 == "R")),
+        Key(VK_ESCAPE),
+        Snap,
+        RClick(|h| st_fold(h, 0)),
+        Click(|h| matches!(h, Hit::Ctx(5))),
+        Expect("ungrouped", |b, a| a.1.len() + 1 == b.1.len()),
+        RClick(|h| st_title(h)),
+        Click(|h| matches!(h, Hit::Ctx(1))),
+        Expect("sorted into folders", |_, a| a.0.iter().all(|g| g.1.iter().all(|x| x.starts_with(FOLDER)))),
         Check("after the drags"),
         Char('n'),
         Char('o'),
@@ -7180,7 +7528,7 @@ fn selftest_steps() -> Vec<Step> {
         // round 6: the new settings (test data only; never the on/off switch, never a desktop button)
         Open(PanelKind::Settings),
         Check("settings open"),
-        // round 13: the Settings window's sections (Appearance, Layout, Auto-hide, Status, AI)
+        // the Settings window's sections (Appearance, Layout, Status, AI)
         Click(|h| matches!(h, Hit::SetNav(0))),
         Click(|h| matches!(h, Hit::QSlider(1))),
         Check("transparency slider"),
@@ -7192,30 +7540,18 @@ fn selftest_steps() -> Vec<Step> {
         Click(|h| matches!(h, Hit::SetOpt(12, 1))),
         Check("left desktops"),
         Click(|h| matches!(h, Hit::SetOpt(30, 2))),
-        Click(|h| matches!(h, Hit::SetOpt(12, 0))),
-        // the islands (Sajjad 2026-11-28): each one shown or hidden at its edge, the left one's content, the
-        // status place, and all of them away over a maximized app
-        Click(|h| matches!(h, Hit::SetNav(2))),
-        Check("settings auto-hide"),
-        Click(|h| matches!(h, Hit::SetOpt(32, 1))),
-        Check("status auto-hide"),
-        Click(|h| matches!(h, Hit::SetOpt(31, 1))),
-        Click(|h| matches!(h, Hit::SetOpt(30, 1))),
-        Check("all auto-hide"),
-        Click(|h| matches!(h, Hit::SetNav(1))),
-        Click(|h| matches!(h, Hit::SetOpt(30, 2))),
         Check("left off"),
-        Click(|h| matches!(h, Hit::SetOpt(12, 1))),
-        Check("left desktops hidden"),
-        Click(|h| matches!(h, Hit::SetNav(2))),
-        Click(|h| matches!(h, Hit::SetOpt(30, 0))),
-        Click(|h| matches!(h, Hit::SetOpt(31, 0))),
-        Click(|h| matches!(h, Hit::SetOpt(32, 0))),
-        Click(|h| matches!(h, Hit::SetNav(1))),
         Click(|h| matches!(h, Hit::SetOpt(12, 0))),
-        Check("all shown"),
+        // maximized apps (Sajjad 2026-12-01): Reserve space keeps the islands with a strip under them, Full screen
+        // sends them away; one choice for the islands and the full-width bar
+        Click(|h| matches!(h, Hit::SetOpt(39, 1))),
         MaxWin(true),
-        Check("maximized app"),
+        Check("maximized, reserve space"),
+        // the test window took the focus: the settings page closed
+        Open(PanelKind::Settings),
+        Click(|h| matches!(h, Hit::SetNav(1))),
+        Click(|h| matches!(h, Hit::SetOpt(39, 0))),
+        Check("maximized, full screen"),
         MinWin,
         // a page of an island keeps it out over the maximized app (the test window took the focus: the
         // settings page closed)
@@ -7223,18 +7559,22 @@ fn selftest_steps() -> Vec<Step> {
         Check("start keeps the apps island out"),
         Key(VK_ESCAPE),
         Open(PanelKind::Settings),
-        Click(|h| matches!(h, Hit::SetNav(2))),
-        Click(|h| matches!(h, Hit::SetOpt(33, 1))),
-        Check("maximized, islands kept"),
-        Click(|h| matches!(h, Hit::SetOpt(33, 0))),
-        MaxWin(false),
-        Check("app gone"),
         Click(|h| matches!(h, Hit::SetNav(1))),
-        Click(|h| matches!(h, Hit::SetOpt(5, 1))),
-        Check("status top"),
-        Click(|h| matches!(h, Hit::SetOpt(5, 0))),
+        Click(|h| matches!(h, Hit::SetOpt(35, 1))),
+        Check("full width, maximized, full screen"),
+        Click(|h| matches!(h, Hit::SetOpt(39, 1))),
+        Check("full width, maximized, reserve space"),
+        MaxWin(false),
+        Check("full width, app gone"),
+        Click(|h| matches!(h, Hit::SetOpt(39, 0))),
+        Click(|h| matches!(h, Hit::SetOpt(35, 0))),
+        Check("islands again"),
+        // quick flips (shot 107: the bar lagged, lost its glass and its strip): every window still has its glass
+        // and the strip asked for is the one the settings mean once they settle
+        Flip,
+        Check("right after quick flips"),
+        Check("quick flips settled"),
         // the keys move through the sections; the Status page (meter, VPN tiles) and the AI page
-        Key(VK_DOWN),
         Key(VK_DOWN),
         Check("settings status"),
         Key(VK_DOWN),
@@ -7249,37 +7589,78 @@ fn selftest_steps() -> Vec<Step> {
 
 /// The Start sections as last drawn (the self-test's step finders read them).
 static ST_SECS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+/// The groups as last drawn: each one's index and its items (with a folder's size; 9 for an app).
+static ST_GRPS: Mutex<Vec<(usize, Vec<(String, u8)>)>> = Mutex::new(Vec::new());
+/// The last carried item and the item it was let go next to (or "" for a new group).
+static ST_MOVE: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 /// The shown index of section `key`.
 fn st_sec(key: &str) -> Option<usize> {
     ST_SECS.lock().ok()?.iter().position(|x| x.0 == key)
 }
-fn st_tile(h: &Hit, key: &str, i: usize) -> bool {
-    st_sec(key).is_some_and(|k| *h == Hit::Tile(k, i))
-}
-/// the last tile of a section
-fn st_last(h: &Hit, key: &str) -> bool {
-    let n = ST_SECS.lock().ok().and_then(|v| v.iter().find(|x| x.0 == key).map(|x| x.1)).unwrap_or(0);
-    n > 0 && st_tile(h, key, n - 1)
-}
-fn st_head(h: &Hit, key: &str) -> bool {
-    st_sec(key).is_some_and(|k| *h == Hit::SecHead(k))
-}
-fn st_more(h: &Hit, key: &str) -> bool {
-    st_sec(key).is_some_and(|k| *h == Hit::SecMore(k))
-}
-fn st_grip(h: &Hit, key: &str) -> bool {
-    st_sec(key).is_some_and(|k| *h == Hit::SecGrip(k))
-}
 fn st_hide(h: &Hit, key: &str) -> bool {
     st_sec(key).is_some_and(|k| *h == Hit::SecHide(k))
 }
-fn st_name(h: &Hit, key: &str) -> bool {
-    st_sec(key).is_some_and(|k| *h == Hit::SecName(k))
+/// Item n of the last group that is an app (folder false) or a folder (true).
+fn st_nth(folder: bool, n: usize) -> Option<Hit> {
+    let g = ST_GRPS.lock().ok()?;
+    let (gi, items) = g.last()?;
+    let ii = items.iter().enumerate().filter(|(_, x)| x.0.starts_with(FOLDER) == folder).nth(n)?.0;
+    Some(Hit::GItem(*gi, ii))
 }
-/// A group's apps in a snapshot.
-fn st_group(s: &StSnap, name: &str) -> Vec<String> {
-    s.1.iter().find(|f| f.0 == name).map(|f| f.1.clone()).unwrap_or_default()
+fn st_app(h: &Hit, n: usize) -> bool {
+    st_nth(false, n) == Some(*h)
+}
+fn st_fold(h: &Hit, n: usize) -> bool {
+    st_nth(true, n) == Some(*h)
+}
+/// A small folder of any group (the first one on show is pointed at).
+fn st_small(h: &Hit) -> bool {
+    let Hit::GItem(gi, ii) = *h else { return false };
+    let Ok(g) = ST_GRPS.lock() else { return false };
+    g.iter().any(|(k, items)| *k == gi && items.get(ii).is_some_and(|x| x.0.starts_with(FOLDER) && x.1 == 0))
+}
+/// The last group's title.
+fn st_title(h: &Hit) -> bool {
+    ST_GRPS.lock().ok().and_then(|g| g.last().map(|x| x.0)).is_some_and(|gi| *h == Hit::GTitle(gi))
+}
+/// The resting app n of the last group (the carried one left out).
+fn st_rest_app(g: &[GroupDrawn], n: usize) -> Option<(usize, usize)> {
+    let x = g.last()?;
+    let k = x.rest.iter().enumerate().filter(|(_, r)| !r.0.starts_with(FOLDER)).nth(n)?.0;
+    Some((x.gi, k))
+}
+/// The resting app n of the group before the last.
+fn st_prev_app(g: &[GroupDrawn], n: usize) -> Option<(usize, usize)> {
+    let x = g.get(g.len().checked_sub(2)?)?;
+    let k = x.rest.iter().enumerate().filter(|(_, r)| !r.0.starts_with(FOLDER)).nth(n)?.0;
+    Some((x.gi, k))
+}
+/// The size the first folder of the last group has now (the folder is named in the snapshot before).
+fn st_size(b: &StSnap, a: &StSnap) -> Option<u8> {
+    let name = b.0.last()?.1.iter().find_map(|x| x.strip_prefix(FOLDER))?.to_string();
+    a.3.iter().find(|x| x.0 == name).map(|x| x.1)
+}
+/// The carried item lies right after (or before) the item it was let go next to, and nothing else moved.
+fn st_placed(b: &StSnap, a: &StSnap, after: bool) -> bool {
+    let Some((c, t)) = ST_MOVE.lock().ok().and_then(|g| g.clone()) else { return false };
+    let Some(list) = a.0.iter().find(|g| g.1.contains(&t)).map(|g| &g.1) else { return false };
+    let (Some(ic), Some(it)) = (list.iter().position(|x| *x == c), list.iter().position(|x| *x == t)) else { return false };
+    let next = if after { ic == it + 1 } else { ic + 1 == it };
+    // a folder it emptied went with it
+    let gone = |x: &String| x.strip_prefix(FOLDER).is_some_and(|n| !a.1.iter().any(|f| f.0 == n));
+    let strip = |s: &StSnap| s.0.iter().map(|g| g.1.iter().filter(|x| **x != c && !gone(x)).cloned().collect::<Vec<_>>()).filter(|v| !v.is_empty()).collect::<Vec<_>>();
+    next && strip(a) == strip(b) && !a.1.iter().any(|f| f.1.contains(&c))
+}
+/// A new group at the end, named `name`, holding only the carried item.
+fn st_new_group(b: &StSnap, a: &StSnap, name: &str) -> bool {
+    let Some((c, _)) = ST_MOVE.lock().ok().and_then(|g| g.clone()) else { return false };
+    a.0.len() == b.0.len() + 1 && a.0.last().is_some_and(|g| g.0 == name && g.1 == [c])
+}
+/// A new folder `name` holding the carried app and the app it rested on.
+fn st_merged(b: &StSnap, a: &StSnap, name: &str) -> bool {
+    let Some((c, t)) = ST_MOVE.lock().ok().and_then(|g| g.clone()) else { return false };
+    a.1.len() == b.1.len() + 1 && a.1.iter().any(|f| f.0 == name && f.1.contains(&c) && f.1.contains(&t))
 }
 
 /// Bar frame times (ms), kept only in tests.
@@ -7304,8 +7685,28 @@ impl App {
     /// island's slide target (1 out, 0 away).
     fn islands_state(&self) -> String {
         let c = &self.m.cfg;
-        let bars: Vec<String> = self.bars.iter().map(|b| format!("max {} out {:?}", b.maxed, b.fold.map(|f| f.1))).collect();
-        format!("auto-hide {:?} left {} places {:?} hide-on-max {} | {}", c.autohide, c.left, c.isl_pos, c.hide_on_max, bars.join(" | "))
+        let shaped = HOST_GLASS.load(Ordering::SeqCst);
+        let bars: Vec<String> = self
+            .bars
+            .iter()
+            .map(|b| {
+                let glass = b.isl.iter().filter(|i| i.surf.glass.is_some()).count();
+                format!("max {} out {:?} windows {} glass {} strip {:?} fill {}", b.maxed, b.fold.map(|f| f.1), b.isl.len(), if shaped { format!("{glass}/{}", b.isl.len()) } else { "dwm".into() }, self.strip_px(b), b.fill.is_some())
+            })
+            .collect();
+        let asked: Vec<i32> = rtbcore::taskbar::reserve_now().iter().map(|x| x.1).collect();
+        let want: Vec<i32> = self.bars.iter().filter_map(|b| self.strip_px(b)).collect();
+        format!(
+            "full {} maximized {} left {} places {:?} rebuild due {} | {} | strip asked {:?} {}",
+            c.full,
+            if c.reserves() { "reserve" } else { "full screen" },
+            c.left,
+            c.isl_pos,
+            self.rebuild_due,
+            bars.join(" | "),
+            asked,
+            if asked == want { "ok" } else { "FAIL (not what the settings mean)" }
+        )
     }
 
     /// The self-test's own window, on its hidden desktop: made and maximized, or gone.
@@ -7358,6 +7759,10 @@ impl App {
         if let Ok(mut g) = ST_SECS.lock() {
             *g = self.m.start_secs.iter().map(|x| (x.key.clone(), x.ids.len())).collect();
         }
+        if let Ok(mut g) = ST_GRPS.lock() {
+            *g = self.m.start_grps.iter().map(|x| (x.gi, x.items.iter().map(|k| (k.clone(), k.strip_prefix(FOLDER).map(|n| self.m.cfg.fsize(n)).unwrap_or(9))).collect())).collect();
+        }
+        let snap = |m: &Model| -> StSnap { (m.cfg.groups().to_vec(), m.cfg.start_folders.clone(), m.cfg.start_shown(), m.cfg.start_folders.iter().map(|f| (f.0.clone(), m.cfg.fsize(&f.0))).collect()) };
         let panel = self.panel.as_ref().map(|p| (p.surf.hwnd, p.hits.clone(), p.rect));
         let post = |h: HWND, msg: u32, wp: usize, lp: isize| unsafe {
             let _ = PostMessageW(Some(h), msg, WPARAM(wp), LPARAM(lp));
@@ -7369,43 +7774,95 @@ impl App {
                 self.open_panel(k, 0);
                 format!("open {k:?}")
             }
-            Step::NewFolder(k) => match start_pins(&self.m).get(k).cloned() {
-                Some((id, _)) if !id.starts_with(FOLDER) => {
-                    self.do_act(CtxAct::NewFolder(id.clone()));
-                    self.paint_panel();
-                    format!("new folder from {id}")
+            Step::Loose => {
+                // apps not on Start yet are pinned (they land in the last group); short of four, the smallest folder
+                // of the last group is ungrouped
+                let free: Vec<String> = self.m.apps.iter().filter(|a| !self.m.cfg.on_start(&a.id) && !a.path.is_empty()).take(4).map(|a| a.id.clone()).collect();
+                for id in &free {
+                    self.m.cfg.pin_start(id);
                 }
-                _ => "new folder: no app there".into(),
-            },
-            Step::IntoFolder(k) => match start_pins(&self.m).get(k).cloned() {
-                Some((id, _)) if !id.starts_with(FOLDER) => {
-                    self.do_act(CtxAct::AddToFolder(id.clone(), "Work".into()));
-                    self.paint_panel();
-                    format!("{id} into Work")
+                let mut ungrouped = None;
+                if free.len() < 4 {
+                    let last = self.m.cfg.groups().last().map(|g| g.1.clone()).unwrap_or_default();
+                    let small = last.iter().filter_map(|x| x.strip_prefix(FOLDER)).min_by_key(|n| self.m.cfg.folder_apps(n).len()).map(String::from);
+                    if let Some(n) = small {
+                        self.m.cfg.ungroup(&n);
+                        ungrouped = Some(n);
+                    }
                 }
-                _ => "into folder: no app there".into(),
-            },
-            Step::Ungroup => {
-                self.do_act(CtxAct::Ungroup("Work".into()));
                 self.paint_panel();
-                "ungroup Work".into()
+                format!("loose apps: {} pinned, ungrouped {ungrouped:?}; last group {:?}", free.len(), self.m.cfg.groups().last())
+            }
+            Step::DragRest(f, dx) => {
+                let carried = self.m.sdrag.as_ref().map(|d| d.id.clone());
+                match (f(&self.m.start_grps), self.panel.as_ref().map(|p| (p.surf.hwnd, p.rect))) {
+                    (Some((gi, k)), Some((h, rect))) => match self.m.start_grps.iter().find(|g| g.gi == gi).and_then(|g| g.rest.get(k)).cloned() {
+                        Some((key, r)) => {
+                            if let Ok(mut g) = ST_MOVE.lock() {
+                                *g = carried.clone().map(|c| (c, key.clone()));
+                            }
+                            let (x, y) = ((r.cx() + r.w * dx as f32 / 100.0 - rect.x) as i32, (r.cy() - rect.y) as i32);
+                            post(h, WM_MOUSEMOVE, 1, lp(x - 3, y));
+                            post(h, WM_MOUSEMOVE, 1, lp(x, y));
+                            format!("carried {carried:?} to {key} of group {gi} at {x},{y}")
+                        }
+                        None => "drag: no such item".into(),
+                    },
+                    _ => "drag: nothing to point at".into(),
+                }
+            }
+            Step::DragNew => {
+                let carried = self.m.sdrag.as_ref().map(|d| d.id.clone());
+                // the column's glide to its end is not waited for
+                self.m.sec_scroll = self.m.sec_target;
+                self.paint_panel();
+                match (self.m.new_group_r, self.panel.as_ref().map(|p| (p.surf.hwnd, p.rect))) {
+                    (Some(r), Some((h, rect))) => {
+                        if let Ok(mut g) = ST_MOVE.lock() {
+                            *g = carried.clone().map(|c| (c, String::new()));
+                        }
+                        let (x, y) = ((r.cx() - rect.x) as i32, (r.cy() - rect.y) as i32);
+                        post(h, WM_MOUSEMOVE, 1, lp(x - 3, y));
+                        post(h, WM_MOUSEMOVE, 1, lp(x, y));
+                        format!("carried {carried:?} to the new group room at {x},{y}")
+                    }
+                    _ => "drag: no new group room".into(),
+                }
+            }
+            Step::Flip => {
+                let t0 = std::time::Instant::now();
+                let mut slow = 0.0f32;
+                for k in 0..20 {
+                    let (o, v) = match k % 5 {
+                        0 => (35, 1),
+                        1 => (39, 1),
+                        2 => (35, 0),
+                        3 => (39, 0),
+                        _ => (14, 0),
+                    };
+                    let t = std::time::Instant::now();
+                    self.set_option(o, v);
+                    slow = slow.max(t.elapsed().as_secs_f32() * 1000.0);
+                }
+                // Magnify was flipped four times: as it was
+                format!("20 flips in {:.0} ms (slowest {:.0} ms)", t0.elapsed().as_secs_f32() * 1000.0, slow)
             }
             Step::SeedUse => {
-                let ids = self.m.cfg.group_ids(SEC_PINNED);
+                let ids: Vec<String> = self.m.cfg.start_folders.first().map(|f| f.1.clone()).unwrap_or_default();
                 let v: Vec<(String, u32)> = ids.iter().take(3).enumerate().map(|(i, id)| (id.clone(), 5 - 2 * i as u32)).collect();
                 crate::usage::seed(&v);
                 self.paint_panel();
                 format!("launch counts {v:?}")
             }
             Step::Snap => {
-                let now: StSnap = (self.m.cfg.group_ids(SEC_PINNED), self.m.cfg.start_folders.clone(), self.m.cfg.start_shown());
+                let now: StSnap = snap(&self.m);
                 if let Ok(mut g) = ST_SNAP.lock() {
                     *g = Some(now);
                 }
                 "snap".into()
             }
             Step::Expect(name, f) => {
-                let now: StSnap = (self.m.cfg.group_ids(SEC_PINNED), self.m.cfg.start_folders.clone(), self.m.cfg.start_shown());
+                let now: StSnap = snap(&self.m);
                 let before = ST_SNAP.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
                 // a wrong shape (a missing folder) is a failure too, not a crash
                 match std::panic::catch_unwind(|| f(&before, &now)) {
@@ -7432,17 +7889,46 @@ impl App {
                 self.check_maximized();
                 format!("test window {}", if on { "maximized" } else { "gone" })
             }
+            Step::Overlays => match self.panel.as_ref() {
+                Some(p) => {
+                    let first = |x: f32, y: f32| p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
+                    let over: Vec<(R, Hit)> = p.hits.iter().filter(|(_, h)| matches!(h, Hit::Foot(_) | Hit::EditBtn | Hit::User | Hit::StartField)).cloned().collect();
+                    let mut bad: Vec<String> = vec![];
+                    for (r, h) in &over {
+                        // a grid of points all over the control: each one reaches the control itself
+                        for i in 0..6 {
+                            for j in 0..6 {
+                                let (x, y) = (r.x + r.w * (i as f32 + 0.5) / 6.0, r.y + r.h * (j as f32 + 0.5) / 6.0);
+                                if first(x, y) != Some(*h) {
+                                    bad.push(format!("{h:?} at {x:.0},{y:.0} gives {:?}", first(x, y)));
+                                }
+                            }
+                        }
+                    }
+                    let is_content = |h: &Hit| matches!(h, Hit::GItem(..) | Hit::GSub(..) | Hit::GMore(..) | Hit::GTitle(_) | Hit::AllApp(_) | Hit::Tile(..) | Hit::Letter(_));
+                    let foot_top = over.iter().filter(|(_, h)| matches!(h, Hit::Foot(_))).map(|(r, _)| r.y).fold(f32::MAX, f32::min);
+                    let field_b = over.iter().filter(|(_, h)| *h == Hit::StartField).map(|(r, _)| r.b()).fold(0.0, f32::max);
+                    let content: Vec<&(R, Hit)> = p.hits.iter().filter(|(_, h)| is_content(h)).collect();
+                    let low = content.iter().map(|(r, _)| r.b()).fold(0.0, f32::max);
+                    let high = content.iter().map(|(r, _)| r.y).fold(f32::MAX, f32::min);
+                    if low > foot_top || high < field_b {
+                        bad.push(format!("content reaches {high:.0}..{low:.0}, past the field's end {field_b:.0} or the footer's top {foot_top:.0}"));
+                    }
+                    format!("overlays {}: {} controls, {} content hits between {high:.0} and {low:.0} (field ends {field_b:.0}, footer buttons start {foot_top:.0}), scroll {:.0} / {:.0}{}", if bad.is_empty() && !over.is_empty() { "ok" } else { "FAIL" }, over.len(), content.len(), self.m.sec_scroll, self.m.all_scroll, if bad.is_empty() { String::new() } else { format!(" {:?}", &bad[..bad.len().min(4)]) })
+                }
+                None => "overlays FAIL: no page open".into(),
+            },
             Step::Check(name) => {
                 let p = self.panel.as_ref();
                 format!(
-                    "check {name}: page {:?}, view {:?}, sections {:?}, hidden {:?}, all at right {}, edit {}, open {:?}, scroll {:.0}/{:.0}, nav {}, section carried {:?}, drag {:?}, sel {}, scope {}, query {:?}, hits {}, menu {}, letters {}, scroll {:.0}/{:.0}, rect {:?}, renaming {:?}, folders {:?}, qpage {:?}, best acts {}, pins {:?}, tile page {} of {}, carried {:?}, tiles {:?}, islands {}",
+                    "check {name}: page {:?}, view {:?}, sections {:?}, hidden {:?}, all at right {}, edit {}, open folder {:?}, scroll {:.0}/{:.0}, nav {}, section carried {:?}, drag {:?}, sel {}, scope {}, query {:?}, hits {}, menu {}, letters {}, scroll {:.0}/{:.0}, rect {:?}, renaming {:?} {:?}, groups {:?}, qpage {:?}, best acts {}, folders {:?}, tile page {} of {}, carried {:?}, tiles {:?}, islands {}",
                     p.map(|p| p.kind),
                     self.m.start_view,
                     self.m.start_secs.iter().map(|x| format!("{} {}", x.key, x.ids.len())).collect::<Vec<_>>(),
                     self.m.cfg.start_hidden,
                     self.m.cfg.start_all_right,
                     self.m.start_edit,
-                    self.m.sec_open,
+                    self.m.open_folder,
                     self.m.sec_scroll,
                     self.m.sec_target,
                     self.m.start_nav.len(),
@@ -7457,11 +7943,12 @@ impl App {
                     self.m.all_scroll,
                     self.m.all_target,
                     p.map(|p| p.rect),
-                    self.m.renaming,
-                    self.m.cfg.start_folders,
+                    self.m.rename_key,
+                    self.m.renaming.as_ref().map(|f| f.text.clone()),
+                    self.m.cfg.groups().iter().map(|g| format!("{}: {}", g.0, g.1.join(", "))).collect::<Vec<_>>(),
                     self.m.qpage,
                     p.map(|p| p.hits.iter().filter(|(_, h)| matches!(h, Hit::BestAct(_))).count()).unwrap_or(0),
-                    start_pins(&self.m).iter().map(|x| x.0.clone()).collect::<Vec<_>>(),
+                    self.m.cfg.start_folders.iter().map(|f| format!("{} ({}) {}", f.0, crate::model::SIZE_NAMES[self.m.cfg.fsize(&f.0) as usize], f.1.len())).collect::<Vec<_>>(),
                     self.m.qtpage + 1,
                     self.m.qgrid.pages,
                     self.m.qdrag.as_ref().map(|d| (d.name.clone(), d.to)),

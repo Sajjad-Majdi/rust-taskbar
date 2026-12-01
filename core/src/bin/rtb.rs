@@ -341,8 +341,18 @@ fn main() {
             match apps::list() {
                 Ok(v) => {
                     let name = |id: &str| v.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_default();
-                    let g = rtbcore::catalog::group(&v);
-                    print(&json!({"folders": g.iter().map(|(f, ids)| json!({"folder": f, "apps": ids.iter().map(|i| name(i)).collect::<Vec<_>>()})).collect::<Vec<_>>()}))
+                    // the Start page of a new profile: the groups, their topic folders (size) and apps
+                    use rtbcore::catalog as cat;
+                    let g = cat::group(&v);
+                    let size = |s: u8| ["small", "medium", "large"][s.min(2) as usize];
+                    let groups: Vec<_> = cat::GROUPS
+                        .iter()
+                        .filter_map(|(gn, topics)| {
+                            let folders: Vec<_> = g.iter().filter(|(f, _)| topics.contains(f)).map(|(f, ids)| json!({"folder": f, "size": size(cat::default_size(f, ids.len())), "apps": ids.iter().map(|i| name(i)).collect::<Vec<_>>()})).collect();
+                            (!folders.is_empty()).then(|| json!({"group": gn, "folders": folders}))
+                        })
+                        .collect();
+                    print(&json!({"groups": groups}))
                 }
                 Err(e) => fail(e),
             }

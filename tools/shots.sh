@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Screenshots of the bar, launcher and quick panel, drawn offscreen by RustTaskbar.exe --shot, each run on a new
 # hidden desktop through `rtb run-hidden` (no window is made; nothing shows on the screen). Real data, read-only.
-# Usage: tools/shots.sh OUT_DIR [debug|release] [r13|r14|r15]   (r13: the round-13 Settings, Quick Settings and search shots;
+# Usage: tools/shots.sh OUT_DIR [debug|release] [r13|r14|r15|r16|r17]   (r13: the round-13 Settings, Quick Settings and search shots;
 # r14: upright islands at the screen's sides, the magnifier near a screen end, Start's default topic folders)
 # Side files (result text, step log) and the shot data folder go to %TEMP%\rtb-shot-data; nothing is deleted.
 set -u
@@ -20,6 +20,51 @@ shot() {
   echo "$name: $(cat "$OUT/$name.png.txt" 2>/dev/null)"
   mv -f "$OUT/$name.png.txt" "$OUT/$name.png.log" "$SIDE/" 2>/dev/null
 }
+if [ "${3:-}" = "r17" ]; then
+  # Start with small cells (eight to a row, cells that hug their tile and name), the new dark colours, a folder
+  # open, a folder's menu, a drag; Reserve space: the strip is the app's own last rows going on, blurred (a photo
+  # viewer, a dark editor, a light document); the dark pages that share the new surface colours
+  shot r17-start-dark --dark --panel start --set "fresh=1,freq=5"
+  shot r17-start-light --light --panel start --set "fresh=1,freq=5"
+  shot r17-start-dark-150 --dark --scale 1.5 --panel start --set "fresh=1,freq=5"
+  shot r17-start-folder-open-dark --dark --panel start-folder --set "fresh=1,freq=5"
+  shot r17-start-folder-open-light --light --panel start-folder --set "fresh=1,freq=5"
+  shot r17-start-folder-menu-dark --dark --panel start-menu --set "fresh=1,freq=5"
+  shot r17-start-drag-into-group-dark --dark --panel start-drag --set "fresh=1,freq=5"
+  shot r17-start-edit-light --light --panel start-edit --set "fresh=1,freq=5"
+  shot r17-start-search-dark --dark --panel start-search --query "code"
+  shot r17-max-reserve-photo-dark --dark --set "max=1,maxmode=1,maxapp=1"
+  shot r17-max-reserve-editor-dark --dark --set "max=1,maxmode=1,maxapp=2"
+  shot r17-max-reserve-document-light --light --set "max=1,maxmode=1,maxapp=0"
+  shot r17-quick-dark --dark --panel quick
+  shot r17-calendar-dark --dark --panel calendar
+  exit 0
+fi
+if [ "${3:-}" = "r16" ]; then
+  # Start's groups of folders (three sizes) and apps, a folder open, its menu, drags with the group making room;
+  # Settings' one choice for maximized apps; Reserve space (the strip filled with a blur of the app's colours) and
+  # Full screen; the full-width bar; the tray's hidden icons above their own button; the calendar at the wall
+  shot r16-start-dark --dark --panel start --set "fresh=1,freq=5"
+  shot r16-start-light --light --panel start --set "fresh=1,freq=5"
+  shot r16-start-folder-open-dark --dark --panel start-folder --set "fresh=1,freq=5"
+  shot r16-start-folder-rename-light --light --panel start-folder-rename --set "fresh=1,freq=5"
+  shot r16-start-folder-menu-dark --dark --panel start-menu --set "fresh=1,freq=5"
+  shot r16-start-drag-into-group-dark --dark --panel start-drag --set "fresh=1,freq=5"
+  shot r16-start-drag-onto-folder-light --light --panel start-drag-merge --set "fresh=1,freq=5"
+  shot r16-start-drag-new-group-dark --dark --panel start-drag-new --set "fresh=1,freq=5"
+  shot r16-start-edit-light --light --panel start-edit --set "fresh=1,freq=5"
+  shot r16-settings-layout-dark --dark --panel settings --set "sec=1"
+  shot r16-settings-layout-full-width-light --light --panel settings --set "sec=1,full=1"
+  shot r16-max-reserve-space-dark --dark --set "max=1,maxmode=1"
+  shot r16-max-reserve-space-full-width-light --light --set "full=1,max=1,maxmode=1"
+  shot r16-max-full-screen-dark --dark --set "max=1,maxmode=0"
+  shot r16-full-width-dark --dark --set "full=1"
+  shot r16-tray-overflow-dark --dark --panel tray
+  shot r16-tray-overflow-light --light --panel tray
+  shot r16-calendar-dark --dark --panel calendar
+  shot r16-quick-light --light --panel quick
+  exit 0
+fi
 if [ "${3:-}" = "r15" ]; then
   # the two-column Start page (0.4.16), its edit mode, a group open, Start beside an upright island; the calendar
   # lined up with the status island at the right wall; the full-width bar

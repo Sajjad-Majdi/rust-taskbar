@@ -192,13 +192,17 @@ fn is_bar_process(pid: u32) -> bool {
 /// An appbar call with a time limit. SHAppBarMessage goes to the topmost "Shell_TrayWnd" and waits for it; when
 /// that window hangs, the caller (the bar's quit, the guard, `rtb restore-taskbar`) must not hang with it.
 fn appbar_call(msg: u32, state: u32, tray: Option<HWND>) -> Option<u32> {
-    let tray = tray.map(|h| h.0 as isize);
+    appbar_msg(msg, tray.map(|h| h.0 as isize).unwrap_or(0), 0, 0, RECT::default(), state as isize).map(|x| x.0 as u32)
+}
+
+/// Any app bar message with the same time limit: the answer and the rectangle the shell gave back.
+fn appbar_msg(msg: u32, hwnd: isize, callback: u32, edge: u32, rc: RECT, lparam: isize) -> Option<(usize, RECT)> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         use windows::Win32::UI::Shell::*;
-        let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: tray.map(|h| HWND(h as *mut _)).unwrap_or_default(), lParam: LPARAM(state as isize), ..Default::default() };
-        let r = unsafe { SHAppBarMessage(msg, &mut d) } as u32;
-        let _ = tx.send(r);
+        let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: HWND(hwnd as *mut _), uCallbackMessage: callback, uEdge: edge, rc, lParam: LPARAM(lparam) };
+        let r = unsafe { SHAppBarMessage(msg, &mut d) };
+        let _ = tx.send((r, d.rc));
     });
     rx.recv_timeout(Duration::from_secs(2)).ok()
 }
@@ -311,7 +315,7 @@ pub fn set_appbar_state(t: &Target, state: u32) {
     }
 }
 
-/// The strip kept free at the bottom of each monitor (its rectangle, pixels), while the full-width bar shows.
+/// The strip kept free at the bottom of each monitor (its rectangle, pixels), in "Reserve space" mode.
 static RESERVE: Mutex<Vec<(RECT, i32)>> = Mutex::new(vec![]);
 
 /// The work area of the monitor `mon` while the Windows taskbar is hidden: all of it, or all but the strip of the
@@ -333,11 +337,63 @@ pub fn set_reserve(v: Vec<(RECT, i32)>) {
     }
     *g = v;
     drop(g);
+    // the holder applies it a moment later: many quick changes (a setting flipped again and again) make one work
+    // area change, and our own changes never count against the limit of Explorer fights (Sajjad 2026-12-01: after
+    // a few flips the full-width bar lost its strip: the 11th change in a minute was dropped)
     let h = OWNER_HWND.load(Ordering::SeqCst);
     if h != 0 {
         unsafe {
-            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_TIMER, WPARAM(T_WORKAREA), LPARAM(0));
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_RESERVE, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+/// The strips asked for now (monitor, pixels): the self-test checks them.
+pub fn reserve_now() -> Vec<(RECT, i32)> {
+    RESERVE.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Maximized windows on a monitor whose work area just changed take the new one at once (Windows itself leaves an
+/// open maximized window where it was until it is maximized again): the same frame overhang, the new bottom.
+fn refit_maximized(areas: &[RECT]) {
+    if areas.is_empty() {
+        return;
+    }
+    struct Ctx {
+        areas: Vec<RECT>,
+        fit: Vec<(HWND, RECT)>,
+    }
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+        unsafe {
+            let c = &mut *(lp.0 as *mut Ctx);
+            if !IsWindowVisible(h).as_bool() || !IsZoomed(h).as_bool() || IsIconic(h).as_bool() {
+                return true.into();
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r).is_err() {
+                return true.into();
+            }
+            let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            if let Some(w) = c.areas.iter().find(|w| cx >= w.left && cx < w.right && cy >= w.top - 64 && cy < w.bottom + 400) {
+                // the frame's overhang past the work area (0 for most modern apps, 7-8 px for classic frames)
+                let o = (w.left - r.left).clamp(0, 16);
+                let want = RECT { left: w.left - o, top: w.top - o, right: w.right + o, bottom: w.bottom + o };
+                if want != r {
+                    c.fit.push((h, want));
+                }
+            }
+            true.into()
+        }
+    }
+    let mut c = Ctx { areas: areas.to_vec(), fit: vec![] };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut c as *mut Ctx as isize));
+        for (h, r) in &c.fit {
+            let _ = SetWindowPos(*h, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+    }
+    if !c.fit.is_empty() {
+        log(&format!("work area: {} maximized window(s) fitted to it", c.fit.len()));
     }
 }
 
@@ -347,16 +403,198 @@ fn set_work_area(r: &RECT) -> Res<()> {
     unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut rr as *mut _ as *mut _), SPIF_SENDCHANGE) }.map_err(|e| format!("SPI_SETWORKAREA: {}", e.message()))
 }
 
-/// Make every monitor's work area the whole monitor (real target), or record it (fake target).
-/// Returns the monitors changed.
+// ---------------------------------------------------------------------------------------------------------------
+// the reserved strip as an app bar
+//
+// A work area written with SPI_SETWORKAREA does not hold when it leaves room the shell knows nothing of: Explorer
+// works the work area out again from its own list (the taskbar, the app bars) and writes that back. On Sajjad's
+// desktop (0.4.17, guard.log 2026-12-01) the strip of "Reserve space" was put back ten times in fourteen seconds,
+// each time undone within a second or two, until the limit of fights stopped it: the maximized app stayed under the
+// islands. So the strip is registered the way Windows means it: an app bar on the screen's bottom edge (ABM_NEW,
+// ABM_QUERYPOS, ABM_SETPOS). Explorer then counts it itself, keeps the work area, and moves maximized windows.
+// One hidden window per monitor stands for the strip; when the bar ends in any way its windows go, and the shell
+// drops their app bars.
+
+const STRIP_CLASS: &str = "RustTaskbarStrip";
+/// the shell's notices to a strip's window (wParam = ABN_*)
+const WM_STRIP: u32 = WM_APP + 3;
+const ABM_NEW: u32 = 0;
+const ABM_REMOVE: u32 = 1;
+const ABM_QUERYPOS: u32 = 2;
+const ABM_SETPOS: u32 = 3;
+const ABE_BOTTOM: u32 = 3;
+const ABN_POSCHANGED: usize = 1;
+
+struct Strip {
+    mon: RECT,
+    px: i32,
+    hwnd: isize,
+    /// the shell took it (ABM_NEW answered yes)
+    registered: bool,
+    /// the place last given to the shell
+    rc: RECT,
+}
+
+static STRIPS: Mutex<Vec<Strip>> = Mutex::new(vec![]);
+/// the thread that made the strips' windows (only it may destroy them)
+static STRIP_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// The place of a strip of `px` at the bottom of `mon`, inside what the shell offered (`offered`: its answer to
+/// ABM_QUERYPOS, moved up when something else already holds the edge; None: no answer).
+pub fn strip_rect(mon: &RECT, px: i32, offered: Option<RECT>) -> RECT {
+    let mut rc = RECT { left: mon.left, top: mon.bottom - px, right: mon.right, bottom: mon.bottom };
+    if let Some(o) = offered {
+        // only an answer that still lies on this monitor's bottom part counts
+        if o.bottom <= mon.bottom && o.bottom - px >= mon.top + (mon.bottom - mon.top) / 2 {
+            rc.bottom = o.bottom;
+            rc.top = o.bottom - px;
+        }
+    }
+    rc
+}
+
+unsafe extern "system" fn strip_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if m == WM_STRIP {
+            if wp.0 == ABN_POSCHANGED {
+                // the taskbar or another app bar moved: the strip asks for its place again once that settles
+                let o = OWNER_HWND.load(Ordering::SeqCst);
+                if o != 0 {
+                    let _ = PostMessageW(Some(HWND(o as *mut _)), WM_RESERVE, WPARAM(1), LPARAM(0));
+                }
+            }
+            return LRESULT(0);
+        }
+        DefWindowProcW(h, m, wp, lp)
+    }
+}
+
+fn strip_window() -> Option<isize> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    unsafe {
+        let inst = GetModuleHandleW(None).ok()?;
+        let cls = wide(STRIP_CLASS);
+        let wc = WNDCLASSW { lpfnWndProc: Some(strip_proc), hInstance: inst.into(), lpszClassName: PCWSTR(cls.as_ptr()), ..Default::default() };
+        RegisterClassW(&wc);
+        let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, PCWSTR(cls.as_ptr()), PCWSTR(cls.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).ok()?;
+        Some(h.0 as isize)
+    }
+}
+
+fn strip_drop(s: &Strip) {
+    if s.registered {
+        let _ = appbar_msg(ABM_REMOVE, s.hwnd, 0, 0, RECT::default(), 0);
+    }
+    if STRIP_THREAD.load(Ordering::SeqCst) == unsafe { windows::Win32::System::Threading::GetCurrentThreadId() } {
+        unsafe {
+            let _ = DestroyWindow(HWND(s.hwnd as *mut _));
+        }
+    }
+}
+
+/// The strips the shell holds as app bars follow `reserve` (real taskbar only): new ones are registered, changed
+/// ones moved, the others removed. Returns the monitors whose strip the shell holds now.
+fn strips_sync(reserve: &[(RECT, i32)]) -> Vec<RECT> {
+    let Ok(mut g) = STRIPS.lock() else { return vec![] };
+    let wanted = |m: &RECT| reserve.iter().find(|(r, px)| rect_eq(r, m) && *px > 0 && *px < r.bottom - r.top).map(|x| x.1);
+    let mut i = 0;
+    while i < g.len() {
+        if wanted(&g[i].mon).is_none() {
+            let s = g.remove(i);
+            strip_drop(&s);
+            log(&format!("work area: the strip on monitor {} given back to the shell", rect_json(&s.mon)));
+        } else {
+            i += 1;
+        }
+    }
+    let me = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    for (mon, _) in reserve {
+        let Some(px) = wanted(mon) else { continue };
+        if !g.iter().any(|s| rect_eq(&s.mon, mon)) {
+            // windows are made by one thread only (the taskbar holder's: it pumps their messages)
+            let owner = STRIP_THREAD.load(Ordering::SeqCst);
+            if owner != 0 && owner != me {
+                continue;
+            }
+            let Some(hwnd) = strip_window() else { continue };
+            STRIP_THREAD.store(me, Ordering::SeqCst);
+            g.push(Strip { mon: *mon, px: 0, hwnd, registered: false, rc: RECT::default() });
+        }
+        let Some(s) = g.iter_mut().find(|s| rect_eq(&s.mon, mon)) else { continue };
+        if !s.registered {
+            s.registered = appbar_msg(ABM_NEW, s.hwnd, WM_STRIP, 0, RECT::default(), 0).is_some_and(|r| r.0 != 0);
+            if !s.registered {
+                log("work area: the shell did not take the strip as an app bar (ABM_NEW)");
+                continue;
+            }
+        }
+        let ask = strip_rect(mon, px, None);
+        let offered = appbar_msg(ABM_QUERYPOS, s.hwnd, 0, ABE_BOTTOM, ask, 0).map(|r| r.1);
+        let rc = strip_rect(mon, px, offered);
+        if s.px != px || !rect_eq(&s.rc, &rc) {
+            let _ = appbar_msg(ABM_SETPOS, s.hwnd, 0, ABE_BOTTOM, rc, 0);
+            s.px = px;
+            s.rc = rc;
+            log(&format!("work area: strip of {px} px registered as an app bar at {}", rect_json(&rc)));
+        }
+    }
+    g.iter().filter(|s| s.registered).map(|s| s.mon).collect()
+}
+
+/// Every strip given back to the shell (before a restore; nothing to do in a process that holds none).
+fn strips_remove_all() {
+    let Ok(mut g) = STRIPS.lock() else { return };
+    for s in g.drain(..) {
+        strip_drop(&s);
+    }
+}
+
+/// Explorer started again: its new taskbar knows none of our app bars. The windows go; the next apply registers new.
+fn strips_forget() {
+    let Ok(mut g) = STRIPS.lock() else { return };
+    for s in g.drain(..) {
+        strip_drop(&Strip { registered: false, ..s });
+    }
+}
+
+/// Make every monitor's work area the whole monitor, or all but the bar's strip (real target), or record it (fake
+/// target). A strip is an app bar of ours, so the shell itself keeps that work area; written directly only where
+/// the shell's own value differs (no strip: the whole monitor; a strip the shell did not take: the old way).
+/// Returns the work areas that changed.
 pub fn apply_full_work_area(t: &Target, st: &mut State) -> Vec<RECT> {
     let reserve = RESERVE.lock().map(|g| g.clone()).unwrap_or_default();
     let mut changed = vec![];
+    let before: Vec<(RECT, RECT)> = if t.is_real() { monitors::list().iter().map(|m| (m.rect, m.work)).collect() } else { vec![] };
+    // 0.4.18 on Sajjad's PC: with the strip registered as an app bar, the Windows 11 shell kept the work area at the
+    // whole monitor and answered every direct write with ABN_POSCHANGED, a write-revert loop every 2 s. So no app
+    // bar: the work area is written directly (Explorer's rare reverts are fixed by fix_work_area, 10 a minute).
+    let held: Vec<RECT> = if t.is_real() { strips_remove_all(); vec![] } else { vec![] };
+    let _ = strips_sync;
+    if !held.is_empty() {
+        // the shell writes the new work area while it handles the call, or a moment after
+        let t0 = Instant::now();
+        loop {
+            let ok = monitors::list().iter().all(|m| !held.iter().any(|h| rect_eq(h, &m.rect)) || m.work.bottom < m.rect.bottom);
+            if ok || t0.elapsed() > Duration::from_millis(700) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
     for m in monitors::list() {
         let want = work_for(&m.rect, &reserve);
         if t.is_real() {
-            if rect_eq(&m.work, &want) {
+            let was = before.iter().find(|b| rect_eq(&b.0, &m.rect)).map(|b| b.1);
+            let by_shell = held.iter().any(|h| rect_eq(h, &m.rect)) && m.work.bottom < m.rect.bottom;
+            if by_shell || rect_eq(&m.work, &want) {
+                // the shell's own value (with our app bar in it): never written over
+                if was.is_some_and(|w| !rect_eq(&w, &m.work)) {
+                    changed.push(m.work);
+                }
                 continue;
+            }
+            if held.iter().any(|h| rect_eq(h, &m.rect)) {
+                log("work area: the shell holds the strip's app bar but did not change the work area; written directly");
             }
             if set_work_area(&want).is_ok() {
                 changed.push(want);
@@ -426,6 +664,8 @@ pub fn restore(t: &Target, dry: bool) -> Res<Value> {
         return Ok(report);
     }
     let shown_hidden = show_hidden_windows();
+    // our strips' app bars go first: the shell then counts only its own taskbar again
+    strips_remove_all();
     // the taskbar first (nothing can block it), then its auto-hide state
     show_all(&to_show, true, Duration::from_millis(500));
     let mut abstate_back = true;
@@ -631,9 +871,12 @@ pub fn guard_main(t: &Target, owner_pid: u32) {
 // owner: keeps the taskbar hidden while it runs
 
 const WM_GUARD_DIED: u32 = WM_APP + 1;
+/// the bar asked for another strip (set_reserve)
+const WM_RESERVE: u32 = WM_APP + 2;
 const T_POLL: usize = 1;
 const T_REHIDE: usize = 2;
 const T_WORKAREA: usize = 3;
+const T_RESERVE: usize = 4;
 
 static OWNER_TARGET: Mutex<Option<Target>> = Mutex::new(None);
 static MSG_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -681,6 +924,38 @@ fn rehide(t: &Target) {
     }
 }
 
+/// Windows 11 sometimes puts the whole monitor back as the work area without a message we receive (0.4.18 on
+/// Sajjad's PC). Every 2 s, a cheap compare; a difference goes through fix_work_area (at most 10 writes a minute).
+fn work_check(t: &Target) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let Ok(mut l) = LAST.lock() else { return };
+    if l.is_some_and(|t0| t0.elapsed() < Duration::from_secs(2)) || !t.is_real() {
+        return;
+    }
+    *l = Some(Instant::now());
+    drop(l);
+    let reserve = RESERVE.lock().map(|g| g.clone()).unwrap_or_default();
+    if monitors::list().iter().any(|m| !rect_eq(&m.work, &work_for(&m.rect, &reserve))) {
+        // Explorer (its taskbar hidden, auto-hide on) puts the whole monitor back every few seconds: put ours back
+        // each time; this check itself runs at most every 2 s, so it can never become a busy loop. Logged once a minute.
+        static SAID: Mutex<Option<Instant>> = Mutex::new(None);
+        if let Ok(mut s) = SAID.lock() {
+            if s.is_none_or(|t0| t0.elapsed() > Duration::from_secs(60)) {
+                *s = Some(Instant::now());
+                log("work area: changed from outside; put back (logged once a minute)");
+            }
+        }
+        let mut st = State::load(t);
+        if st.hidden {
+            let changed = apply_full_work_area(t, &mut st);
+            if !changed.is_empty() {
+                let _ = st.save(t);
+                refit_maximized(&changed);
+            }
+        }
+    }
+}
+
 /// Explorer may put its work area back (display change, Explorer restart). Put ours back, at most 10 times a
 /// minute, so a fight with Explorer can never become a busy loop.
 fn fix_work_area(t: &Target) {
@@ -693,9 +968,29 @@ fn fix_work_area(t: &Target) {
     if !st.hidden {
         return;
     }
-    if !apply_full_work_area(t, &mut st).is_empty() {
+    let changed = apply_full_work_area(t, &mut st);
+    if !changed.is_empty() {
         v.push(Instant::now());
         let _ = st.save(t);
+        if t.is_real() {
+            refit_maximized(&changed);
+        }
+    }
+}
+
+/// The bar's own strip changed: applied once its changes settle, never counted as a fight with Explorer.
+fn apply_reserve(t: &Target) {
+    let mut st = State::load(t);
+    if !st.hidden {
+        return;
+    }
+    let changed = apply_full_work_area(t, &mut st);
+    if !changed.is_empty() {
+        let _ = st.save(t);
+        if t.is_real() {
+            refit_maximized(&changed);
+        }
+        log(&format!("work area: the bar's strip applied on {} monitor(s)", changed.len()));
     }
 }
 
@@ -715,6 +1010,8 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             // Explorer (re)started and made a new taskbar: hide it now and once more a moment later
             if let Some(t) = owner_target() {
                 log("owner: TaskbarCreated");
+                // the new Explorer knows none of our app bars: they are registered again by the hide
+                strips_forget();
                 let _ = hide(&t, std::process::id());
                 SetTimer(Some(h), T_REHIDE, 400, None);
             }
@@ -724,7 +1021,10 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             WM_TIMER => {
                 if let Some(t) = owner_target() {
                     match wp.0 {
-                        T_POLL => rehide(&t),
+                        T_POLL => {
+                            rehide(&t);
+                            work_check(&t);
+                        }
                         T_REHIDE => {
                             let _ = KillTimer(Some(h), T_REHIDE);
                             rehide(&t);
@@ -737,9 +1037,18 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                             let _ = KillTimer(Some(h), T_WORKAREA);
                             fix_work_area(&t);
                         }
+                        T_RESERVE => {
+                            let _ = KillTimer(Some(h), T_RESERVE);
+                            apply_reserve(&t);
+                        }
                         _ => {}
                     }
                 }
+                LRESULT(0)
+            }
+            WM_RESERVE => {
+                // a burst of changes settles first (SetTimer on a running timer starts it again)
+                SetTimer(Some(h), T_RESERVE, 120, None);
                 LRESULT(0)
             }
             WM_SETTINGCHANGE if wp.0 == SPI_SETWORKAREA.0 as usize => {
@@ -929,6 +1238,20 @@ mod tests {
         assert!(rect_eq(&work_for(&other, &[(mon, 48)]), &other));
         assert!(rect_eq(&work_for(&mon, &[(mon, 0)]), &mon));
         assert!(rect_eq(&work_for(&mon, &[(mon, 2000)]), &mon));
+    }
+
+    #[test]
+    fn strip_takes_the_place_the_shell_offers() {
+        let mon = r(0, 0, 1920, 1080);
+        // no answer, or the same place: the monitor's own bottom
+        assert!(rect_eq(&strip_rect(&mon, 69, None), &r(0, 1011, 1920, 1080)));
+        assert!(rect_eq(&strip_rect(&mon, 69, Some(r(0, 1011, 1920, 1080))), &r(0, 1011, 1920, 1080)));
+        // something else holds the edge (a docked taskbar of 48 px): the strip sits above it, still 69 px
+        assert!(rect_eq(&strip_rect(&mon, 69, Some(r(0, 963, 1920, 1032))), &r(0, 963, 1920, 1032)));
+        assert!(rect_eq(&strip_rect(&mon, 69, Some(r(0, 1000, 1920, 1032))), &r(0, 963, 1920, 1032)));
+        // a nonsense answer (another monitor, the top half) is not followed
+        assert!(rect_eq(&strip_rect(&mon, 69, Some(r(0, 0, 1920, 69))), &r(0, 1011, 1920, 1080)));
+        assert!(rect_eq(&strip_rect(&mon, 69, Some(r(0, 2000, 1920, 2160))), &r(0, 1011, 1920, 1080)));
     }
 
     #[test]
