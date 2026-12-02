@@ -32,10 +32,10 @@ Copy-Item (Join-Path $src "installer\LICENSES.txt") $stage -Force
 $icon = Join-Path $src "installer\rtb.ico"
 $nsi = Join-Path $src "installer\rusttaskbar.nsi"
 
-# Everything (voidtools, MIT): installed by the setup when missing. The same signed file the Win Tools setup ships.
+# Everything (voidtools, MIT): installed by the setup when missing. The same signed file the Rust File Explorer setup ships.
 $ev = Join-Path $src "installer\third-party\$EverythingSetup"
 if (-not (Test-Path $ev)) {
-  $wt = Join-Path (Split-Path -Parent (Split-Path -Parent $src)) "Win Tools task manager and file manager - Opus 5.5\Source Code\installer\third-party\$EverythingSetup"
+  $wt = Join-Path (Split-Path -Parent (Split-Path -Parent $src)) "Rust File Explorer - Opus 5.5\Source Code\installer\third-party\$EverythingSetup"
   if (-not (Test-Path $wt)) { throw "missing $ev" }
   New-Item -ItemType Directory -Force (Split-Path -Parent $ev) | Out-Null
   Copy-Item $wt $ev
