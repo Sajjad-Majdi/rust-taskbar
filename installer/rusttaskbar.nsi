@@ -66,12 +66,29 @@ VIAddVersionKey "LegalCopyright" "Sajjad Majdi"
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
 !define MUI_ABORTWARNING
+; never offer "Reboot now": a file still in use (the old .exe of a running copy) is deleted at the next restart by
+; itself. With reboot support the finish page chose "Reboot now" and one click on Finish restarted the PC (a user
+; ran a setup a second time by mistake, 2026-12-04).
+!define MUI_FINISHPAGE_NOREBOOTSUPPORT
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+; The same version already installed and the setup opened by hand (a double-click by mistake, when the user meant
+; to open the app): start the bar instead of installing again. Silent runs always install.
+Function .onInit
+  IfSilent init_done
+  ReadRegStr $R0 HKCU "${UNINST}" "DisplayVersion"
+  StrCmp $R0 "${VERSION}" 0 init_done
+  ReadRegStr $R1 HKCU "Software\${APPID}" "InstallDir"
+  IfFileExists "$R1\RustTaskbar.exe" 0 init_done
+  Exec '"$R1\RustTaskbar.exe" ${ARGS}'
+  Abort
+  init_done:
+FunctionEnd
 
 ; the bar starts when the files are in place (/NORUN: not now, e.g. for a test that checks the files only)
 Function .onInstSuccess
