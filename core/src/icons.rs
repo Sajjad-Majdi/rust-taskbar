@@ -77,6 +77,44 @@ pub fn window_icon(h: HWND) -> Option<HICON> {
     None
 }
 
+/// Live dynamic window icon set via WM_SETICON (e.g. Windscribe connected checkmark, Telegram unread count,
+/// v2rayN state color). Returns Some(hicon) ONLY when the window explicitly overrides its static class icon
+/// (skipping ApplicationFrameWindow UWP hosts so UWP apps keep their crisp shell icons).
+pub fn dynamic_window_icon(h: HWND) -> Option<isize> {
+    unsafe {
+        if !IsWindow(Some(h)).as_bool() {
+            return None;
+        }
+        if class_name(h) == "ApplicationFrameWindow" {
+            return None;
+        }
+        let mut big = 0usize;
+        if SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, Some(&mut big)).0 != 0 && big != 0 {
+            let cls_big = GetClassLongPtrW(h, GCLP_HICON);
+            if big != cls_big {
+                return Some(big as isize);
+            }
+        }
+        let mut sm = 0usize;
+        if SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_SMALL as usize), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, Some(&mut sm)).0 != 0 && sm != 0 {
+            let cls_sm = GetClassLongPtrW(h, GCLP_HICONSM);
+            if sm != cls_sm {
+                return Some(sm as isize);
+            }
+        }
+    }
+    None
+}
+
+/// Convert a raw HICON handle into a trimmed straight-BGRA image at `size`.
+pub fn icon_from_hicon(hicon: isize, size: u32) -> Option<Image> {
+    if hicon == 0 {
+        return None;
+    }
+    let img = hicon_to_image(HICON(hicon as *mut _), size)?.trim_excess_padding();
+    img.px.chunks_exact(4).any(|p| p[3] > 8).then_some(img)
+}
+
 fn dib(dc: HDC, w: i32, h: i32) -> Option<(HBITMAP, *mut u8)> {
     let bi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },

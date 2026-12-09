@@ -87,6 +87,8 @@ pub struct Config {
     pub old_glass: bool,
     /// the Quick Settings tiles in the user's order (tile names; empty = the default order), six to a page
     pub quick_order: Vec<String>,
+    /// tray icons pinned outside the chevron on the status island (by TrayIcon::stable_key())
+    pub tray_pins: Vec<String>,
     /// each island (LEFT, APPS, STATUS) where the user dragged it: the screen edge it touches and its centre along
     /// that edge, as a part of the edge's length (None: its usual place in the bottom row). At the left or right
     /// edge it stands upright (Sajjad 2026-11-30). A moved island stays out, also over a maximized app
@@ -168,7 +170,7 @@ pub fn default_hidden() -> Vec<String> {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_groups: None, start_folders: vec![], folder_size: HashMap::new(), start_sorted: 0, start_order: vec![], start_hidden: default_hidden(), start_all_right: false, old_glass: false, quick_order: vec![], isl_pos: [None; 3] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_groups: None, start_folders: vec![], folder_size: HashMap::new(), start_sorted: 0, start_order: vec![], start_hidden: default_hidden(), start_all_right: false, old_glass: false, quick_order: vec![], tray_pins: vec![], isl_pos: [None; 3] }
     }
 }
 
@@ -274,6 +276,7 @@ impl Config {
             start_all_right: v["start_layout"]["all"].as_str() == Some("right"),
             old_glass: v["old_glass"].as_bool().unwrap_or(false),
             quick_order: v["quick_tiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            tray_pins: v["tray_pins"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             isl_pos: [0, 1, 2].map(|k| {
                 let p = &v["island_places"][k];
                 if let (Some(e), Some(at)) = (p["edge"].as_str().and_then(Edge::from_name), p["at"].as_f64()) {
@@ -297,21 +300,37 @@ impl Config {
     pub fn save(&self) {
         let data = serde_json::to_string_pretty(&self.to_json()).unwrap_or_default();
         let path = cfg_path();
-        // a failed save used to be dropped silently (the file held open by another program): tried again, logged
-        let mut last = Ok(());
-        for _ in 0..5 {
-            last = util::write_atomic(&path, data.as_bytes());
-            if last.is_ok() {
-                break;
+        if ASYNC_SAVE.load(std::sync::atomic::Ordering::SeqCst) {
+            let tx = SAVE_TX.get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::channel::<SaveMsg>();
+                std::thread::spawn(move || {
+                    while let Ok(msg) = rx.recv() {
+                        // coalesce rapid slider/setting saves; flush immediately on Sync
+                        let mut acks = vec![];
+                        let mut latest: Option<(std::path::PathBuf, String)> = None;
+                        let mut take = |m: SaveMsg| match m {
+                            SaveMsg::Write(p, d) => latest = Some((p, d)),
+                            SaveMsg::Flush(done) => acks.push(done),
+                        };
+                        take(msg);
+                        while let Ok(next) = rx.try_recv() {
+                            take(next);
+                        }
+                        if let Some((p, d)) = latest {
+                            write_cfg_now(&p, &d);
+                        }
+                        for a in acks {
+                            let _ = a.send(());
+                        }
+                    }
+                });
+                tx
+            });
+            if tx.send(SaveMsg::Write(path.clone(), data.clone())).is_ok() {
+                return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(60));
         }
-        match last {
-            Ok(()) => {
-                let _ = util::write_atomic(&path.with_extension("json.bak"), data.as_bytes());
-            }
-            Err(e) => rtbcore::taskbar::log(&format!("settings NOT saved: {e}")),
-        }
+        write_cfg_now(&path, &data);
     }
 
     /// The settings as bar.json holds them.
@@ -341,10 +360,50 @@ impl Config {
         if !self.quick_order.is_empty() {
             v["quick_tiles"] = json!(self.quick_order);
         }
+        if !self.tray_pins.is_empty() {
+            v["tray_pins"] = json!(self.tray_pins);
+        }
         if self.isl_pos.iter().any(Option::is_some) {
             v["island_places"] = json!(self.isl_pos.map(|p| p.map(|(e, at)| json!({"edge": e.name(), "at": at})).unwrap_or(Value::Null)));
         }
         v
+    }
+}
+
+enum SaveMsg {
+    Write(std::path::PathBuf, String),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+static ASYNC_SAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SAVE_TX: std::sync::OnceLock<std::sync::mpsc::Sender<SaveMsg>> = std::sync::OnceLock::new();
+
+pub fn enable_async_save() {
+    ASYNC_SAVE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn flush_config() {
+    if let Some(tx) = SAVE_TX.get() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        if tx.send(SaveMsg::Flush(done_tx)).is_ok() {
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+    }
+}
+
+fn write_cfg_now(path: &std::path::Path, data: &str) {
+    let mut last = Ok(());
+    for _ in 0..5 {
+        last = util::write_atomic(path, data.as_bytes());
+        if last.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+    match last {
+        Ok(()) => {
+            let _ = util::write_atomic(&path.with_extension("json.bak"), data.as_bytes());
+        }
+        Err(e) => rtbcore::taskbar::log(&format!("settings NOT saved: {e}")),
     }
 }
 
@@ -1927,6 +1986,16 @@ pub struct Model {
     pub draw_only: Option<crate::gfx::R>,
     /// the search whose file results are still wanted
     pub search_gen: u64,
+    /// active ITaskbarList3 progress bars and overlay icons by window handle
+    pub win_badges: HashMap<isize, rtbcore::tray::WinBadge>,
+    /// live dynamic window icons (WM_SETICON overriding class icon, e.g. Windscribe connected badge)
+    pub live_icons: HashMap<isize, isize>,
+    /// Tray overflow popup: pin-editing mode (clicking an icon pins/unpins it onto the status island)
+    pub tray_pin_mode: bool,
+    /// external file drag hovering over a running dock app: (bar, dock_idx)
+    pub dnd_hover_dock: Option<(usize, usize)>,
+    /// optional background icon loader (when Some, cache-miss icons load off the UI thread)
+    pub icon_req_tx: Option<std::sync::mpsc::Sender<(String, String, u32, bool)>>,
 }
 
 impl Model {
@@ -2013,6 +2082,11 @@ impl Model {
             bar_i: 0,
             draw_only: None,
             thumbs_sync: false,
+            win_badges: HashMap::new(),
+            live_icons: HashMap::new(),
+            tray_pin_mode: false,
+            dnd_hover_dock: None,
+            icon_req_tx: None,
             ai: AiState::Idle,
             ai_prompt: String::new(),
             ai_last: None,
@@ -2069,31 +2143,89 @@ impl Model {
         self.meter = s;
     }
 
-    /// An icon by cache key ("app:<id>", "exe:<path>", "hwnd:<h>"), read once.
+    /// Best icon key for a dock item: prefers a live dynamic window icon (e.g. Windscribe connected checkmark)
+    /// when one of its open windows overrides its static class icon, otherwise the static app/exe/hwnd icon.
+    pub fn dock_icon_key(&self, d: &DockItem) -> String {
+        for &hw in &d.windows {
+            if let Some(&hicon) = self.live_icons.get(&hw) {
+                if hicon != 0 {
+                    return format!("liveicon:{hicon}");
+                }
+            }
+        }
+        d.icon.clone()
+    }
+
+    /// Active ITaskbarList3 progress/overlay badge for a dock item (if any of its open windows reported one).
+    pub fn dock_badge(&self, d: &DockItem) -> Option<&rtbcore::tray::WinBadge> {
+        let mut best: Option<&rtbcore::tray::WinBadge> = None;
+        for &hw in &d.windows {
+            if let Some(wb) = self.win_badges.get(&hw) {
+                if best.is_none() || (wb.overlay_icon != 0 && best.is_some_and(|b| b.overlay_icon == 0)) || (wb.progress_state != 0 && best.is_some_and(|b| b.progress_state == 0)) {
+                    best = Some(wb);
+                }
+            }
+        }
+        best
+    }
+
+    /// Indices into `self.tray` of tray icons pinned onto the status island (capped at 6 so the bar stays tidy).
+    pub fn pinned_tray_indices(&self) -> Vec<usize> {
+        let mut out = vec![];
+        for key in &self.cfg.tray_pins {
+            if let Some(idx) = self.tray.iter().position(|ic| !ic.hidden && ic.stable_key() == *key) {
+                if !out.contains(&idx) {
+                    out.push(idx);
+                    if out.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Load one icon synchronously (used on the background icon worker and in screenshot mode).
+    pub fn load_icon_raw(key: &str, size: u32, dark: bool) -> Option<Image> {
+        let img = if let Some(id) = key.strip_prefix("app:") {
+            icons::shell_icon(&format!("shell:AppsFolder\\{id}"), size)
+        } else if let Some(p) = key.strip_prefix("exe:") {
+            icons::file_icon(p, size)
+        } else if let Some(h) = key.strip_prefix("liveicon:").and_then(|h| h.parse::<isize>().ok()) {
+            icons::icon_from_hicon(h, size)
+        } else if let Some(rest) = key.strip_prefix("overlay:") {
+            let h = rest.split(':').next().and_then(|s| s.parse::<isize>().ok()).unwrap_or(0);
+            icons::icon_from_hicon(h, size)
+        } else if let Some(h) = key.strip_prefix("hwnd:").and_then(|h| h.parse::<isize>().ok()) {
+            icons::window_icon(windows::Win32::Foundation::HWND(h as *mut _)).and_then(|i| icons::hicon_to_image(i, size))
+        } else if let Some(p) = key.strip_prefix("file:") {
+            icons::file_icon(p, size)
+        } else if let Some(p) = key.strip_prefix("thumb:") {
+            icons::picture_thumb(p, size, size * 5 / 8)
+        } else {
+            None
+        };
+        if !dark && (key.starts_with("app:") || key.starts_with("hwnd:") || key.starts_with("exe:")) {
+            img.map(|i| i.for_light_bar())
+        } else {
+            img
+        }
+    }
+
+    /// An icon by cache key ("app:<id>", "exe:<path>", "hwnd:<h>", "liveicon:<hicon>", "overlay:<hicon>:<rev>").
+    /// In the live bar (`icon_req_tx.is_some()`), cache misses are dispatched off the UI thread so painting never stalls.
     pub fn icon(&mut self, key: &str, size: u32) -> Option<&Image> {
         let k = format!("{size}|{key}");
         if !self.icons.contains_key(&k) {
-            let img = if let Some(id) = key.strip_prefix("app:") {
-                icons::shell_icon(&format!("shell:AppsFolder\\{id}"), size)
-            } else if let Some(p) = key.strip_prefix("exe:") {
-                icons::file_icon(p, size)
-            } else if let Some(h) = key.strip_prefix("hwnd:").and_then(|h| h.parse::<isize>().ok()) {
-                icons::window_icon(windows::Win32::Foundation::HWND(h as *mut _)).and_then(|i| icons::hicon_to_image(i, size))
-            } else if let Some(p) = key.strip_prefix("file:") {
-                icons::file_icon(p, size)
-            } else if let Some(p) = key.strip_prefix("thumb:") {
-                // wallpaper thumbnails (16:10): read on a worker in the live bar (a 4K picture takes ~50 ms);
-                // screenshots read them here
-                if !self.thumbs_sync {
-                    return None;
-                }
-                icons::picture_thumb(p, size, size * 5 / 8)
-            } else {
-                None
-            };
-            // a light bar: the white glyphs Windows hands out for a dark taskbar turn dark (Sajjad 2026-11-28:
-            // the ChatGPT icon was white on the light Start page)
-            let img = if !self.dark() && (key.starts_with("app:") || key.starts_with("hwnd:") || key.starts_with("exe:")) { img.map(|i| i.for_light_bar()) } else { img };
+            if key.starts_with("thumb:") && !self.thumbs_sync {
+                return None;
+            }
+            if let Some(tx) = &self.icon_req_tx {
+                self.icons.insert(k.clone(), None);
+                let _ = tx.send((k.clone(), key.to_string(), size, self.dark()));
+                return None;
+            }
+            let img = Self::load_icon_raw(key, size, self.dark());
             self.icons.insert(k.clone(), img);
         }
         self.icons.get(&k).and_then(|x| x.as_ref())

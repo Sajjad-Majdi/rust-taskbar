@@ -67,7 +67,7 @@ pub fn hit_island(h: &Hit) -> Option<usize> {
     match h {
         Hit::Workspace(_) | Hit::WsAdd | Hit::Desk(_) | Hit::DeskAdd => Some(LEFT),
         Hit::Start | Hit::Search | Hit::Dock(_) => Some(APPS),
-        Hit::Tray | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock | Hit::QSettings => Some(STATUS),
+        Hit::Tray | Hit::TrayPinned(_) | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock | Hit::QSettings => Some(STATUS),
         _ => None,
     }
 }
@@ -128,6 +128,10 @@ pub enum Hit {
     Search,
     Dock(usize),
     Tray,
+    /// pinned tray icon i (index into Model::tray) shown right next to the chevron on the status island
+    TrayPinned(usize),
+    /// toggle pin-editing mode inside the tray overflow popup
+    TrayPinToggle,
     Meter,
     Lang,
     Quick,
@@ -467,6 +471,9 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let clock_w = cv.measure(&l1, 12.5 * s, 600).max(cv.measure(&l2, 11.0 * s, 400)) + 22.0 * s;
     let meter_w = meter_width(m, s);
     let tray_w = 34.0 * s;
+    let pinned_tray = m.pinned_tray_indices();
+    let tray_pin_cell = (26.0 * s).round();
+    let tray_pins_w = pinned_tray.len() as f32 * tray_pin_cell;
     let lang_w = 40.0 * s;
     // no settings gear in the island any more (Sajjad 2026-12-01): the taskbar settings open from Start's footer
     // gear and from the bar's right-click menu
@@ -475,7 +482,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let cluster_w = (16.0 * 2.0 + 12.0 * 3.0) * s + if m.status.battery.present { 40.0 * s } else { 0.0 } + 16.0 * s;
     let seps = 3.0 * 7.0 * s;
     // whole pixels everywhere on the bar (sharp text and icons)
-    let status_full = (pad * 2.0 + tray_w + meter_w + lang_w + cluster_w + clock_w + gear_w + seps).round();
+    let status_full = (pad * 2.0 + tray_w + tray_pins_w + meter_w + lang_w + cluster_w + clock_w + gear_w + seps).round();
     let open = if vert(STATUS) {
         // upright: the same cells top to bottom, each as tall as it needs
         let cells = status_cells_v(m, s);
@@ -495,7 +502,12 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         let mut x = open.x + pad;
         let cell = |x: f32, cw: f32| R::new(x, sy + 4.0 * s, cw, ih - 8.0 * s);
         lay.hits.push((cell(x, tray_w), Hit::Tray));
-        x += tray_w + 7.0 * s;
+        x += tray_w;
+        for idx in &pinned_tray {
+            lay.hits.push((cell(x, tray_pin_cell), Hit::TrayPinned(*idx)));
+            x += tray_pin_cell;
+        }
+        x += 7.0 * s;
         if meter_w > 0.0 {
             lay.hits.push((cell(x, meter_w), Hit::Meter));
             x += meter_w + 7.0 * s;
@@ -735,6 +747,9 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
 /// The status island's cells standing upright, top to bottom: (item, height).
 fn status_cells_v(m: &Model, s: f32) -> Vec<(Hit, f32)> {
     let mut v = vec![(Hit::Tray, 28.0 * s)];
+    for idx in m.pinned_tray_indices() {
+        v.push((Hit::TrayPinned(idx), 26.0 * s));
+    }
     let stats = [m.cfg.meter_cpu, m.cfg.meter_ram, m.cfg.meter_gpu].iter().filter(|b| **b).count() as f32;
     if m.cfg.meter || stats > 0.0 {
         v.push((Hit::Meter, if m.cfg.meter { 32.0 * s } else { 0.0 } + stats * 34.0 * s));
@@ -874,7 +889,10 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         };
         // an icon out of the magnifier's reach keeps its own 1:1 picture: it looks exactly as it does at rest
         // (drawn smaller from the big picture it changed a little each time the magnifier came and went)
-        match icons.get(cv, m, &d.icon, if size == icon_px { icon_px as u32 } else { big }) {
+        let req_px = if size == icon_px { icon_px as u32 } else { big };
+        let live_key = m.dock_icon_key(d);
+        let bmp = icons.get(cv, m, &live_key, req_px).or_else(|| if live_key != d.icon { icons.get(cv, m, &d.icon, req_px) } else { None });
+        match bmp {
             Some(b) => {
                 cv.bitmap_shadow(&b, ir, 1.6 * s * (ir.w / (ICON * s)).max(1.0), 1.5 * s * (ir.w / (ICON * s)).max(1.0), if t.dark { 0.55 } else { 0.32 });
                 cv.bitmap(&b, ir, 1.0);
@@ -884,11 +902,75 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 cv.text(&d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), ir, 13.0 * s * sc, 600, Align::Center, t.text);
             }
         }
+        if let Some(wb) = m.dock_badge(d).cloned() {
+            draw_overlay_badge(cv, t, m, icons, &wb, ir, s * sc.min(1.3));
+        }
     }
 }
 
+/// Draw a 16 px notification-area tray icon crisp on whole pixels (shared between pinned status-island icons
+/// and the tray overflow popup).
+pub fn draw_tray_icon_bitmap(cv: &Canvas, m: &Model, icons: &mut IconCache, ic: &rtbcore::tray::TrayIcon, r: R, isz: f32, press_k: f32) {
+    let key = format!("trayicon:{}:{}:{}", ic.owner, ic.uid, ic.rev);
+    let k = format!("{}|{key}", isz as u32);
+    if !icons.0.contains_key(&k) {
+        let light = !m.dark();
+        let own = (ic.icon != 0)
+            .then(|| rtbcore::icons::hicon_to_image(windows::Win32::UI::WindowsAndMessaging::HICON(ic.icon as *mut _), isz as u32))
+            .flatten()
+            .filter(|img| img.px.chunks_exact(4).any(|p| p[3] > 8));
+        let img = own.map(|img| if light { img.for_light_bar() } else { img }).or_else(|| (!ic.exe.is_empty()).then(|| rtbcore::icons::file_icon(&ic.exe, isz as u32)).flatten());
+        let b = img.and_then(|img| cv.make_bitmap(img.w, img.h, &img.px));
+        icons.0.insert(k.clone(), b);
+    }
+    if let Some(Some(b)) = icons.0.get(&k) {
+        let w = if press_k > 0.001 { isz * (1.0 - 0.12 * press_k) } else { isz };
+        cv.bitmap(b, R::new((r.cx() - w / 2.0).round(), (r.cy() - w / 2.0).round(), w, w), 1.0);
+    }
+}
+
+/// Draw an ITaskbarList3 overlay icon badge in the lower-right corner of `ir`.
+fn draw_overlay_badge(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, wb: &rtbcore::tray::WinBadge, ir: R, s: f32) {
+    if wb.overlay_icon == 0 {
+        return;
+    }
+    let bsz = (14.0 * s).round().clamp(11.0, (ir.w * 0.52).max(11.0));
+    let br = R::new((ir.r() - bsz + 2.0 * s).round(), (ir.b() - bsz + 2.0 * s).round(), bsz, bsz);
+    let key = format!("overlay:{}:{}", wb.overlay_icon, wb.overlay_rev);
+    if let Some(b) = icons.get(cv, m, &key, bsz as u32) {
+        cv.circle(br.cx(), br.cy(), bsz / 2.0 + 1.0, t.solid.a(0.65), true, 0.0);
+        cv.bitmap(&b, br, 1.0);
+    }
+}
+
+/// Draw an ITaskbarList3 progress indicator inside dock tile `r`.
+fn draw_dock_progress(cv: &Canvas, t: &Theme, wb: &rtbcore::tray::WinBadge, r: R, s: f32) {
+    use rtbcore::tray::{TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_PAUSED};
+    if wb.progress_state == TBPF_NOPROGRESS {
+        return;
+    }
+    let col = if wb.progress_state & TBPF_ERROR != 0 {
+        t.danger
+    } else if wb.progress_state & TBPF_PAUSED != 0 {
+        t.warn
+    } else {
+        t.ok
+    };
+    let frac = if wb.progress_state & TBPF_INDETERMINATE != 0 { 0.55 } else { wb.progress_val.clamp(0.06, 1.0) };
+    // soft translucent progress wash across the tile + crisp bar near the bottom edge
+    if cv.clip_round(r, 13.0 * s) {
+        cv.fill(R::new(r.x, r.y, r.w * frac, r.h), col.a(0.16));
+        cv.pop_layer();
+    }
+    let bw = (r.w - 10.0 * s).max(8.0);
+    let bh = (3.0 * s).round().max(2.0);
+    let track = R::new((r.cx() - bw / 2.0).round(), (r.b() - bh - 1.5 * s).round(), bw, bh);
+    cv.fill_round(track, bh / 2.0, t.track);
+    cv.fill_round(R::new(track.x, track.y, (track.w * frac).max(bh), bh), bh / 2.0, col);
+}
+
 /// An island's glass; in the full bar a flat band: no corners, no shadow, no side edges (the islands meet
-/// there), only the light line along its top.
+/// there), only the sculpted top highlight and subtle depth shading.
 #[allow(clippy::too_many_arguments)]
 fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32, s: f32, backdrop: Option<&ID2D1Image>, blur: bool) {
     if !lay.flat {
@@ -901,13 +983,33 @@ fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32, s: f32, ba
         cv.unclip();
     }
     cv.fill(r, if blur { t.glass } else { t.solid });
-    cv.fill_round_vgrad(r, 0.0, t.sheen, t.sheen.a(0.0), 0.55);
-    cv.fill(R::new(r.x, r.y, r.w, 1.0_f32.max(s.floor())), t.edge_top);
+    let sw = 1.0_f32.max(s.floor());
+    if t.dark {
+        cv.fill_round_vgrad_stops(r, 0.0, &[
+            (0.0, t.sheen.a((t.sheen.3 * 1.15).min(0.22))),
+            (0.22, t.sheen.a(t.sheen.3 * 0.35)),
+            (0.55, C(1.0, 1.0, 1.0, 0.0)),
+            (1.0, t.sink.a(0.20)),
+        ]);
+        cv.fill(R::new(r.x, r.y, r.w, sw), C(0.01, 0.02, 0.05, 0.45));
+        cv.fill(R::new(r.x, r.y + sw, r.w, sw), t.edge_top);
+    } else {
+        cv.fill_round_vgrad_stops(r, 0.0, &[
+            (0.0, t.sheen),
+            (0.28, t.sheen.a(t.sheen.3 * 0.25)),
+            (0.60, C(1.0, 1.0, 1.0, 0.0)),
+            (1.0, C(0.06, 0.12, 0.22, 0.06)),
+        ]);
+        cv.fill(R::new(r.x, r.y, r.w, sw), C(0.06, 0.12, 0.22, 0.16));
+        cv.fill(R::new(r.x, r.y + sw, r.w, sw), C(1.0, 1.0, 1.0, 0.85));
+    }
 }
 
-/// Liquid glass: soft shadow, the (blurred) backdrop, a tint, a sheen on the upper half, a light top edge.
+/// Sculpted elevated liquid glass: layered physical shadow (tight contact umbra + soft ambient), blurred backdrop,
+/// tinted surface with directional convex lighting (overhead sheen + subtle bottom grounding), dark outer defining
+/// contour, and crisp inner top-lit specular bevel.
 pub fn glass(cv: &Canvas, t: &Theme, r: R, rad: f32, s: f32, backdrop: Option<&ID2D1Image>, strong: bool, blur: bool) {
-    cv.shadow_outside(r, rad, 3.0 * s, 20.0 * s, t.glass_shadow);
+    cv.shadow_outside(r, rad, 4.0 * s, 22.0 * s, t.glass_shadow);
     // Transparency Off: a solid surface, nothing of the screen behind
     if let Some(img) = backdrop.filter(|_| blur) {
         if cv.clip_round(r, rad) {
@@ -917,8 +1019,55 @@ pub fn glass(cv: &Canvas, t: &Theme, r: R, rad: f32, s: f32, backdrop: Option<&I
     }
     let tint = if !blur { t.solid } else if strong { t.glass_strong } else { t.glass };
     cv.fill_round(r, rad, tint);
-    cv.fill_round_vgrad(r, rad, t.sheen, t.sheen.a(0.0), 0.55);
-    cv.stroke_round_vgrad(r, rad, t.edge_top, t.edge_bottom, 1.0_f32.max(s.floor()));
+    let sw = 1.0_f32.max(s.floor());
+    let inner = r.inset(sw, sw);
+    let irad = (rad - sw).max(0.0);
+    if t.dark {
+        // overhead light wash fading smoothly into subtle grounded lower depth (convex tactile volume)
+        let top_sheen = (t.sheen.3 * 1.25).clamp(0.06, 0.22);
+        cv.fill_round_vgrad_stops(r, rad, &[
+            (0.0, C(1.0, 1.0, 1.0, top_sheen)),
+            (0.18, C(1.0, 1.0, 1.0, top_sheen * 0.34)),
+            (0.52, C(1.0, 1.0, 1.0, 0.0)),
+            (0.78, t.sink.a(0.08)),
+            (1.0, t.sink.a(0.26)),
+        ]);
+        // inner 1px specular bevel: bright overhead catch-light fading into a subtle dark lower undercut
+        cv.stroke_round_vgrad_stops(inner, irad, &[
+            (0.0, C(1.0, 1.0, 1.0, 0.34)),
+            (0.14, C(1.0, 1.0, 1.0, 0.15)),
+            (0.46, C(1.0, 1.0, 1.0, 0.045)),
+            (0.84, C(0.0, 0.0, 0.0, 0.14)),
+            (1.0, C(0.0, 0.0, 0.0, 0.30)),
+        ], sw);
+        // outer 1px defining contour: separates the elevated pill cleanly from any wallpaper and feeds into the contact shadow
+        cv.stroke_round_vgrad_stops(r, rad, &[
+            (0.0, C(0.01, 0.02, 0.05, 0.28)),
+            (0.50, C(0.01, 0.02, 0.05, 0.44)),
+            (1.0, C(0.01, 0.02, 0.05, 0.68)),
+        ], sw);
+    } else {
+        let top_sheen = (t.sheen.3 * 1.12).clamp(0.22, 0.56);
+        cv.fill_round_vgrad_stops(r, rad, &[
+            (0.0, C(1.0, 1.0, 1.0, top_sheen)),
+            (0.24, C(1.0, 1.0, 1.0, top_sheen * 0.28)),
+            (0.60, C(1.0, 1.0, 1.0, 0.0)),
+            (1.0, C(0.06, 0.12, 0.22, 0.075)),
+        ]);
+        // luminous inner white top rim
+        cv.stroke_round_vgrad_stops(inner, irad, &[
+            (0.0, C(1.0, 1.0, 1.0, 0.96)),
+            (0.20, C(1.0, 1.0, 1.0, 0.52)),
+            (0.58, C(1.0, 1.0, 1.0, 0.12)),
+            (1.0, C(0.06, 0.12, 0.22, 0.08)),
+        ], sw);
+        // crisp outer slate defining edge
+        cv.stroke_round_vgrad_stops(r, rad, &[
+            (0.0, C(0.06, 0.12, 0.22, 0.12)),
+            (0.50, C(0.06, 0.12, 0.22, 0.18)),
+            (1.0, C(0.06, 0.12, 0.22, 0.30)),
+        ], sw);
+    }
 }
 
 /// Bitmaps for icons, per canvas.
@@ -931,7 +1080,8 @@ impl IconCache {
             return b.clone();
         }
         let b = m.icon(key, size).and_then(|img| cv.make_bitmap(img.w, img.h, &img.px));
-        if b.is_some() || !key.starts_with("thumb:") {
+        // When async icon loading is active, don't permanently cache None before the worker replies
+        if b.is_some() || (!key.starts_with("thumb:") && m.icon_req_tx.is_none()) {
             self.0.insert(k, b.clone());
         }
         b
@@ -1104,6 +1254,14 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         if d.attention {
             cv.fill_round(*r, 13.0 * s, t.warn.a(0.20));
         }
+        if m.dnd_hover_dock == Some((m.bar_i, i)) {
+            cv.fill_round(*r, 13.0 * s, t.accent.a(0.18));
+            cv.stroke_round(*r, 13.0 * s, t.accent.a(0.85), 1.5 * s);
+        }
+        let badge = m.dock_badge(d).cloned();
+        if let Some(wb) = &badge {
+            draw_dock_progress(cv, t, wb, *r, s);
+        }
         let ir = icon_rect(*r, lay.edge[APPS], icon_px as f32, s);
         // a pinned folder: a smaller icon with its name under it
         let ir = if d.folder { folder_icon(ir, s) } else { ir };
@@ -1111,7 +1269,9 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             folder_label(cv, t, &d.name, *r, ir, s);
         }
         if !lay.mag_on {
-            match icons.get(cv, m, &d.icon, icon_px) {
+            let live_key = m.dock_icon_key(d);
+            let bmp = icons.get(cv, m, &live_key, icon_px).or_else(|| if live_key != d.icon { icons.get(cv, m, &d.icon, icon_px) } else { None });
+            match bmp {
                 Some(b) => {
                     // a soft shadow of the icon's own shape lifts it off the glass
                     cv.bitmap_shadow(&b, ir, 1.6 * s, 1.5 * s, if t.dark { 0.55 } else { 0.32 });
@@ -1121,6 +1281,9 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                     cv.fill_round(ir, 7.0 * s, t.tile);
                     cv.text(&d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), ir, 13.0 * s, 600, Align::Center, t.text);
                 }
+            }
+            if let Some(wb) = &badge {
+                draw_overlay_badge(cv, t, m, icons, wb, ir, s);
             }
         }
         // marks at the wall side: dim dot = open, accent pill = in front, warm = asks for attention
@@ -1216,7 +1379,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     }
     bar_glass(cv, t, lay, si, rad.min(si.w / 2.0), s, backdrop, blur);
     if lay.edge[STATUS].vertical() {
-        draw_status_upright(cv, t, m, lay, s, hover);
+        draw_status_upright(cv, t, m, icons, lay, s, hover);
         return;
     }
     // the language pop grows out of the handle: what is outside it is not drawn yet
@@ -1228,7 +1391,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     };
     for (r, h) in &lay.hits {
         let r = *r;
-        if matches!(h, Hit::Tray | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock) && hov(*h) {
+        if matches!(h, Hit::Tray | Hit::TrayPinned(_) | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock) && hov(*h) {
             cv.fill_round(r, 12.0 * s, t.hover);
         }
         if *h == Hit::QSettings {
@@ -1247,7 +1410,17 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         match h {
             Hit::Tray => {
                 cv.glyph(g::CHEVRON_UP, r, 11.0 * s, t.text2);
-                sep(r.r() + 3.5 * s);
+                if m.pinned_tray_indices().is_empty() {
+                    sep(r.r() + 3.5 * s);
+                }
+            }
+            Hit::TrayPinned(idx) => {
+                if let Some(ic) = m.tray.get(*idx).cloned() {
+                    draw_tray_icon_bitmap(cv, m, icons, &ic, r, (16.0 * s).round(), 0.0);
+                }
+                if m.pinned_tray_indices().last() == Some(idx) {
+                    sep(r.r() + 3.5 * s);
+                }
             }
             Hit::Meter => {
                 let mut x = r.x + 8.0 * s;
@@ -1352,7 +1525,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
 
 /// The status island standing upright at the left or right screen edge: the same items top to bottom, each
 /// short enough for the island's width (the clock in two short lines: the time, then month/day).
-fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, lay: &BarLayout, s: f32, hover: Option<Hit>) {
+fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, lay: &BarLayout, s: f32, hover: Option<Hit>) {
     let si = lay.status_isl;
     let hov = |h: Hit| hover == Some(h);
     // a line across the island between two cells
@@ -1383,7 +1556,18 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, lay: &BarLayout, s
             Hit::Tray => {
                 plate(hov(*h));
                 cv.glyph(g::CHEVRON_UP, r, 11.0 * s, t.text2);
-                sep(gap_after);
+                if m.pinned_tray_indices().is_empty() {
+                    sep(gap_after);
+                }
+            }
+            Hit::TrayPinned(idx) => {
+                plate(hov(*h));
+                if let Some(ic) = m.tray.get(*idx).cloned() {
+                    draw_tray_icon_bitmap(cv, m, icons, &ic, r, (16.0 * s).round(), 0.0);
+                }
+                if m.pinned_tray_indices().last() == Some(idx) {
+                    sep(gap_after);
+                }
             }
             Hit::Meter => {
                 plate(hov(*h));
@@ -2719,6 +2903,10 @@ pub fn tip_text(m: &Model, hit: Hit, dock: &[DockItem]) -> Option<String> {
         Hit::Clock => format!("{}\n{}", m.clock.gregorian_long, m.clock.jalali_long),
         Hit::Meter => "Network, CPU and memory\nClick for Task Manager".into(),
         Hit::Tray => "Show hidden icons".into(),
+        Hit::TrayPinned(idx) => {
+            let tip = m.tray.get(idx).map(|ic| ic.tip.trim()).unwrap_or("");
+            if tip.is_empty() { "Tray icon".into() } else { tip.into() }
+        }
         Hit::QSettings => "Taskbar settings".into(),
         _ => return None,
     })

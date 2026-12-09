@@ -454,7 +454,9 @@ fn draw_field(cv: &Canvas, t: &Theme, m: &mut Model, field: R, rad: f32, size: f
         cv.text_mixed(&label, chip, 12.0 * s, 500, Align::Center, t.text2);
         hits.push((chip, Hit::LayoutUndo));
     }
-    hits.push((tx, Hit::QueryText));
+    if typed {
+        hits.push((tx, Hit::QueryText));
+    }
 }
 
 /// The scope chips (All, Apps, Files, Settings, Windows) with counts while typing. Returns their bottom.

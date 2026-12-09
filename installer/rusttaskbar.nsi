@@ -133,8 +133,13 @@ Section "${APPNAME}"
   CreateDirectory "$INSTDIR\data"
 !endif
 
-  ; starts with Windows
+  ; starts with Windows (immediately at sign-in without Windows 11's 15-30 s HKCU\Run delay)
   WriteRegStr HKCU "${RUNKEY}" "${RUNNAME}" '"$INSTDIR\RustTaskbar.exe" ${ARGS}'
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${RUNNAME}"
+!ifndef TEST
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize" "StartupDelayInMSec" 0
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize" "WaitForIdleState" 0
+!endif
 
   ; Start menu: Settings with the on/off switch (0.4.0 had "Rust Taskbar" and "Quit Rust Taskbar": gone)
   Delete "$SMPROGRAMS\${LNK}.lnk"

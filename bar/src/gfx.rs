@@ -299,9 +299,17 @@ impl<'a> Canvas<'a> {
 
     /// Vertical gradient brush fill of a rounded rect (top colour -> bottom colour, ending at `stop` of the height).
     pub fn fill_round_vgrad(&self, r: R, rad: f32, top: C, bottom: C, stop: f32) {
+        self.fill_round_vgrad_stops(r, rad, &[(0.0, top), (stop.clamp(0.01, 1.0), bottom)]);
+    }
+
+    /// Multi-stop vertical gradient fill of a rounded rect (gives physical convex top sheen + grounded bottom depth).
+    pub fn fill_round_vgrad_stops(&self, r: R, rad: f32, stops: &[(f32, C)]) {
+        if r.w <= 0.0 || r.h <= 0.0 || stops.len() < 2 {
+            return;
+        }
         unsafe {
-            let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: top.d2() }, D2D1_GRADIENT_STOP { position: stop.clamp(0.01, 1.0), color: bottom.d2() }];
-            let Ok(coll) = self.dc.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT) else { return };
+            let st: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: c.d2() }).collect();
+            let Ok(coll) = self.dc.CreateGradientStopCollection(&st, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT) else { return };
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.x, Y: r.y }, endPoint: Vector2 { X: r.x, Y: r.b() } };
             let Ok(br) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else { return };
             let rad = rad.min(r.h / 2.0).min(r.w / 2.0);
@@ -340,9 +348,17 @@ impl<'a> Canvas<'a> {
 
     /// A rounded outline whose colour runs from `top` to `bottom` (the light edge of liquid glass).
     pub fn stroke_round_vgrad(&self, r: R, rad: f32, top: C, bottom: C, w: f32) {
+        self.stroke_round_vgrad_stops(r, rad, &[(0.0, top), (1.0, bottom)], w);
+    }
+
+    /// Multi-stop vertical gradient rounded outline (for physical top-lit specular bevels and dark undercuts).
+    pub fn stroke_round_vgrad_stops(&self, r: R, rad: f32, stops: &[(f32, C)], w: f32) {
+        if r.w <= 0.0 || r.h <= 0.0 || stops.len() < 2 {
+            return;
+        }
         unsafe {
-            let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: top.d2() }, D2D1_GRADIENT_STOP { position: 1.0, color: bottom.d2() }];
-            let Ok(coll) = self.dc.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT) else { return };
+            let st: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: c.d2() }).collect();
+            let Ok(coll) = self.dc.CreateGradientStopCollection(&st, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT) else { return };
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.x, Y: r.y }, endPoint: Vector2 { X: r.x, Y: r.b() } };
             let Ok(br) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else { return };
             let r = r.inset(w / 2.0, w / 2.0);
@@ -351,15 +367,32 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Soft shadow under a rounded shape (widening translucent layers; no blur effect needed).
+    /// Two-stage physically-grounded drop shadow under a rounded shape:
+    /// 1) Wide soft ambient penumbra for floating lift off the wallpaper/desktop.
+    /// 2) Tight crisp contact umbra hugging the lower edge for unmistakable physical elevation.
     pub fn shadow(&self, r: R, rad: f32, dy: f32, spread: f32, alpha: f32) {
-        // many thin layers, each faint: together a soft falloff (about alpha * 0.3 at the edge, nothing at `spread`)
-        let n = 20;
+        if alpha <= 0.0 {
+            return;
+        }
+        // Stage 1: wide soft ambient shadow
+        let n = 16;
         for i in (0..n).rev() {
             let t = (i + 1) as f32 / n as f32;
             let e = spread * t;
-            let rr = R::new(r.x - e, r.y - e * 0.45 + dy, r.w + e * 2.0, r.h + e * 1.3);
-            self.fill_round(rr, rad + e, C(0.02, 0.04, 0.08, alpha * 0.30 * 3.0 / n as f32 * (1.0 - t) * (1.0 - t)));
+            let rr = R::new(r.x - e * 0.92, r.y - e * 0.32 + dy, r.w + e * 1.84, r.h + e * 1.15);
+            let falloff = (1.0 - t) * (1.0 - t);
+            self.fill_round(rr, rad + e * 0.85, C(0.01, 0.02, 0.05, alpha * 0.36 * 2.8 / n as f32 * falloff));
+        }
+        // Stage 2: tight crisp contact shadow hugging the bottom edge
+        let cn = 8;
+        let cspread = (spread * 0.28).clamp(3.0, 8.0);
+        let cdy = (dy * 0.45).max(1.5);
+        for i in (0..cn).rev() {
+            let t = (i + 1) as f32 / cn as f32;
+            let e = cspread * t;
+            let rr = R::new(r.x - e * 0.55, r.y + cdy, r.w + e * 1.10, r.h + e * 0.65);
+            let falloff = (1.0 - t) * (1.0 - t);
+            self.fill_round(rr, rad + e * 0.5, C(0.0, 0.01, 0.03, alpha * 0.46 * 2.4 / cn as f32 * falloff));
         }
     }
 

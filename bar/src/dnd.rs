@@ -136,6 +136,29 @@ impl App {
         Some((bar, pinned.get(at).map(|(_, id)| id.clone()), mark))
     }
 
+    /// Check if an external file drag is hovering over the middle of a running dock app icon (to bring its window
+    /// to the front after 550 ms, just like Windows' taskbar).
+    fn dnd_running_dock(&self, h: HWND, sx: i32, sy: i32) -> Option<(usize, usize)> {
+        let (bar, ox, oy) = self.bar_of(h)?;
+        let mut p = POINT { x: sx, y: sy };
+        unsafe {
+            let _ = ScreenToClient(h, &mut p);
+        }
+        let (x, y) = (p.x as f32 + ox, p.y as f32 + oy);
+        let b = &self.bars[bar];
+        let av = b.lay.edge[APPS].vertical();
+        for (r, hit) in &b.lay.hits {
+            if let Hit::Dock(i) = *hit {
+                // middle 72% of the tile activates the window; outer edges stay available for pin insertion
+                let core = if av { r.inset(0.0, r.h * 0.14) } else { r.inset(r.w * 0.14, 0.0) };
+                if core.has(x, y) && b.dock.get(i).is_some_and(|d| !d.windows.is_empty()) {
+                    return Some((bar, i));
+                }
+            }
+        }
+        None
+    }
+
     /// Show (or take away) the drop mark. Returns whether the point takes a drop.
     fn dnd_over(&mut self, h: HWND, sx: i32, sy: i32, carried: Option<&str>) -> bool {
         // a drag at the apps island's handle brings the island out; the drag (or the pointer in it) keeps it out
@@ -150,24 +173,66 @@ impl App {
                 self.reveal(bar, APPS);
             }
         }
+        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        // External file dragged over a running app: highlight that app and bring it forward after 550 ms
+        if carried.is_none() {
+            if let Some(target) = self.dnd_running_dock(h, sx, sy) {
+                let changed = self.m.dnd_hover_dock != Some(target) || self.m.dock_drop.is_some();
+                self.m.dock_drop = None;
+                if self.m.dnd_hover_dock != Some(target) {
+                    self.m.dnd_hover_dock = Some(target);
+                    unsafe {
+                        SetTimer(Some(main), T_DND_HOVER, 550, None);
+                    }
+                }
+                if changed {
+                    self.paint_all();
+                }
+                return true;
+            }
+        }
+        let mut dirty = false;
+        if self.m.dnd_hover_dock.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(main), T_DND_HOVER);
+            }
+            dirty = true;
+        }
         let place = self.dnd_place(h, sx, sy, carried);
         let mark = place.as_ref().map(|p| p.2);
         if self.m.dock_drop != mark {
             self.m.dock_drop = mark;
             start_anim();
+            dirty = true;
+        }
+        if dirty {
             self.paint_all();
         }
         place.is_some()
     }
 
     fn dnd_leave(&mut self) {
-        if self.m.dock_drop.take().is_some() {
+        let mut dirty = self.m.dock_drop.take().is_some();
+        if self.m.dnd_hover_dock.take().is_some() {
+            let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                let _ = KillTimer(Some(main), T_DND_HOVER);
+            }
+            dirty = true;
+        }
+        if dirty {
             self.paint_all();
         }
     }
 
     /// Dropped: pin `ids` at the place under the point.
     fn dnd_drop(&mut self, h: HWND, sx: i32, sy: i32, ids: &[String], carried: Option<&str>) -> bool {
+        if self.m.dnd_hover_dock.take().is_some() {
+            let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                let _ = KillTimer(Some(main), T_DND_HOVER);
+            }
+        }
         let place = self.dnd_place(h, sx, sy, carried);
         self.m.dock_drop = None;
         let done = match place {

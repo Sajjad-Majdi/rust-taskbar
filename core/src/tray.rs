@@ -63,6 +63,30 @@ const NIF_STATE: u32 = 8;
 const NIF_GUID: u32 = 0x20;
 const NIS_HIDDEN: u32 = 1;
 
+/// ITaskbarList3 progress states (TBPF_*).
+pub const TBPF_NOPROGRESS: u32 = 0;
+pub const TBPF_INDETERMINATE: u32 = 1;
+pub const TBPF_NORMAL: u32 = 2;
+pub const TBPF_ERROR: u32 = 4;
+pub const TBPF_PAUSED: u32 = 8;
+
+/// Undocumented TaskbandHWND messages sent by shell32 ITaskbarList3 (verified on Windows 11).
+const WM_TB_PROGRESS_VAL: u32 = WM_USER + 64; // 0x440: wp=hwnd, lp=0..=65535
+const WM_TB_PROGRESS_STATE: u32 = WM_USER + 65; // 0x441: wp=hwnd, lp=TBPF_*
+const WM_TB_OVERLAY_ICON: u32 = WM_USER + 79; // 0x44F: wp=hwnd, lp=HICON (0 clears)
+const WM_TB_OVERLAY_DESC: u32 = WM_USER + 85; // 0x455: wp=hwnd, lp=desc
+
+/// Standard Windows taskbar badge/progress state reported by an app through ITaskbarList3.
+#[derive(Clone, Debug, Default)]
+pub struct WinBadge {
+    pub hwnd: isize,
+    pub progress_state: u32,
+    pub progress_val: f32,
+    /// Our own copy (CopyIcon) of the overlay HICON, destroyed on replace/clear/stop.
+    pub overlay_icon: isize,
+    pub overlay_rev: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct TrayIcon {
     pub owner: isize,
@@ -91,10 +115,23 @@ impl TrayIcon {
             _ => self.owner == owner && self.uid == uid,
         }
     }
+    /// Stable identifier that survives restarts (GUID when present, else lowercase exe basename + uid).
+    pub fn stable_key(&self) -> String {
+        if let Some(g) = self.guid {
+            return format!("guid:{g:?}");
+        }
+        let name = std::path::Path::new(&self.exe).file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if !name.is_empty() {
+            format!("exe:{name}:{}", self.uid)
+        } else {
+            format!("tip:{}:{}", self.tip.to_lowercase(), self.uid)
+        }
+    }
 }
 
 struct Host {
     icons: Vec<TrayIcon>,
+    badges: std::collections::HashMap<isize, WinBadge>,
     forward: bool,
     hwnd: HWND,
     on_change: Box<dyn Fn()>,
@@ -188,6 +225,8 @@ fn apply(icons: &mut Vec<TrayIcon>, d: &TrayNotifyData) -> bool {
 thread_local! {
     /// Explorer's tray window, found once (checked with IsWindow on every use: Explorer may restart).
     static EXPLORER: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// Explorer's real TaskbandHWND (saved before we advertise our own window as TaskbandHWND for ITaskbarList3).
+    static EXPLORER_TASKBAND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
 /// Explorer's own tray window (not ours, and not the tray host of another Rust Taskbar: two hosts would pass
@@ -255,11 +294,24 @@ unsafe fn pass_on(me: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 const TRAY_PROPS: [windows::core::PCWSTR; 4] = [windows::core::w!("TaskbarMonitor"), windows::core::w!("IsAutoHideEnabled"), windows::core::w!("TaskbandHWND"), windows::core::w!("IsExplorerShuttingDown")];
 
 /// Copy those values from Explorer's tray to our window, so code that finds ours reads the same.
+/// `TaskbandHWND` is pointed to OUR host window so ITaskbarList3 progress/overlay calls reach us
+/// (and we forward them to Explorer's real TaskbandHWND saved in EXPLORER_TASKBAND).
 fn copy_props(me: HWND) {
     let Some(ex) = explorer_tray(me) else { return };
-    for p in TRAY_PROPS {
+    for (idx, p) in TRAY_PROPS.iter().copied().enumerate() {
         unsafe {
             let v = GetPropW(ex, p);
+            if idx == 2 {
+                // TaskbandHWND: save Explorer's handle, advertise our own window
+                if !v.is_invalid() && !v.0.is_null() && v.0 != me.0 {
+                    EXPLORER_TASKBAND.set(v.0 as isize);
+                }
+                let mine = HANDLE(me.0);
+                if GetPropW(me, p) != mine {
+                    let _ = SetPropW(me, p, Some(mine));
+                }
+                continue;
+            }
             if v == GetPropW(me, p) {
                 continue;
             }
@@ -272,8 +324,84 @@ fn copy_props(me: HWND) {
     }
 }
 
+fn notify_host_change() {
+    let cb = HOST.with(|x| x.borrow_mut().as_mut().map(|x| std::mem::replace(&mut x.on_change, Box::new(|| {}))));
+    if let Some(cb) = cb {
+        cb();
+        HOST.with(|x| {
+            if let Some(x) = x.borrow_mut().as_mut() {
+                x.on_change = cb;
+            }
+        });
+    }
+}
+
+unsafe fn forward_taskband(m: u32, wp: WPARAM, lp: LPARAM) {
+    let tb = HWND(EXPLORER_TASKBAND.get() as *mut _);
+    if !tb.is_invalid() && unsafe { IsWindow(Some(tb)).as_bool() } {
+        unsafe {
+            let _ = PostMessageW(Some(tb), m, wp, lp);
+        }
+    }
+}
+
+fn apply_taskband(m: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    let target = wp.0 as isize;
+    if target == 0 {
+        return false;
+    }
+    HOST.with(|x| {
+        let mut b = x.borrow_mut();
+        let Some(h) = b.as_mut() else { return false };
+        let entry = h.badges.entry(target).or_insert_with(|| WinBadge { hwnd: target, ..Default::default() });
+        match m {
+            WM_TB_PROGRESS_VAL => {
+                let v = ((lp.0 as u32) as f32 / 65535.0).clamp(0.0, 1.0);
+                if entry.progress_state == TBPF_NOPROGRESS {
+                    entry.progress_state = TBPF_NORMAL;
+                }
+                entry.progress_val = v;
+                true
+            }
+            WM_TB_PROGRESS_STATE => {
+                let st = lp.0 as u32;
+                entry.progress_state = st;
+                if st == TBPF_NOPROGRESS {
+                    entry.progress_val = 0.0;
+                }
+                true
+            }
+            WM_TB_OVERLAY_ICON => {
+                if entry.overlay_icon != 0 {
+                    unsafe {
+                        let _ = DestroyIcon(HICON(entry.overlay_icon as *mut _));
+                    }
+                    entry.overlay_icon = 0;
+                }
+                if lp.0 != 0 {
+                    entry.overlay_icon = unsafe { CopyIcon(HICON(lp.0 as *mut _)).map(|hi| hi.0 as isize).unwrap_or(0) };
+                }
+                static OREV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+                entry.overlay_rev = OREV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        }
+    })
+}
+
 unsafe extern "system" fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if matches!(m, WM_TB_PROGRESS_VAL | WM_TB_PROGRESS_STATE | WM_TB_OVERLAY_ICON | WM_TB_OVERLAY_DESC) {
+            let changed = apply_taskband(m, wp, lp);
+            if HOST.with(|x| x.borrow().as_ref().is_some_and(|x| x.forward)) {
+                forward_taskband(m, wp, lp);
+            }
+            if changed {
+                notify_host_change();
+            }
+            return LRESULT(0);
+        }
         if for_explorer(m) && HOST.with(|x| x.borrow().as_ref().is_some_and(|x| x.forward)) {
             if let Some(r) = pass_on(h, m, wp, lp) {
                 return r;
@@ -297,15 +425,7 @@ unsafe extern "system" fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
                 if let Some(d) = parse(bytes) {
                     let ok = HOST.with(|x| x.borrow_mut().as_mut().map(|x| apply(&mut x.icons, &d)).unwrap_or(false));
                     if ok {
-                        let cb = HOST.with(|x| x.borrow_mut().as_mut().map(|x| std::mem::replace(&mut x.on_change, Box::new(|| {}))));
-                        if let Some(cb) = cb {
-                            cb();
-                            HOST.with(|x| {
-                                if let Some(x) = x.borrow_mut().as_mut() {
-                                    x.on_change = cb;
-                                }
-                            });
-                        }
+                        notify_host_change();
                     }
                     return LRESULT(ok as isize);
                 }
@@ -329,9 +449,15 @@ pub fn start(forward_to_explorer: bool, on_change: impl Fn() + 'static) -> Res<i
         let wc = WNDCLASSW { lpfnWndProc: Some(host_proc), hInstance: inst.into(), lpszClassName: PCWSTR(cls.as_ptr()), ..Default::default() };
         RegisterClassW(&wc);
         let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, PCWSTR(cls.as_ptr()), PCWSTR::null(), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?;
+        // Allow messages across UIPI integrity boundaries (admin/elevated apps sending tray & progress updates)
+        for msg in [WM_COPYDATA, WM_COMMAND, taskbar_created_msg(), WM_TB_PROGRESS_VAL, WM_TB_PROGRESS_STATE, WM_TB_OVERLAY_ICON, WM_TB_OVERLAY_DESC] {
+            let _ = ChangeWindowMessageFilterEx(h, msg, MSGFLT_ALLOW, None);
+        }
+        // Advertise TaskbandHWND on our window so ITaskbarList3 progress/overlay calls reach us even on hidden desktops
+        let _ = SetPropW(h, TRAY_PROPS[2], Some(HANDLE(h.0)));
         // above Explorer's tray in Z order, so FindWindow("Shell_TrayWnd") finds this one first
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        HOST.with(|x| *x.borrow_mut() = Some(Host { icons: vec![], forward: forward_to_explorer, hwnd: h, on_change: Box::new(on_change) }));
+        HOST.with(|x| *x.borrow_mut() = Some(Host { icons: vec![], badges: std::collections::HashMap::new(), forward: forward_to_explorer, hwnd: h, on_change: Box::new(on_change) }));
         if forward_to_explorer {
             copy_props(h);
         }
@@ -377,12 +503,38 @@ pub fn stop() {
                     let _ = DestroyIcon(HICON(t.icon as *mut _));
                 }
             }
+            for (_, b) in h.badges {
+                if b.overlay_icon != 0 {
+                    let _ = DestroyIcon(HICON(b.overlay_icon as *mut _));
+                }
+            }
             for p in TRAY_PROPS {
                 let _ = RemovePropW(h.hwnd, p);
             }
             let _ = DestroyWindow(h.hwnd);
         }
+        EXPLORER_TASKBAND.set(0);
     }
+}
+
+/// Active ITaskbarList3 progress bars and overlay icons by window handle (dead windows pruned).
+pub fn badges() -> std::collections::HashMap<isize, WinBadge> {
+    HOST.with(|x| {
+        let mut b = x.borrow_mut();
+        let Some(h) = b.as_mut() else { return std::collections::HashMap::new() };
+        h.badges.retain(|&hw, wb| {
+            let alive = unsafe { IsWindow(Some(HWND(hw as *mut _))).as_bool() };
+            let empty = wb.progress_state == TBPF_NOPROGRESS && wb.overlay_icon == 0;
+            if (!alive || empty) && wb.overlay_icon != 0 {
+                unsafe {
+                    let _ = DestroyIcon(HICON(wb.overlay_icon as *mut _));
+                }
+                wb.overlay_icon = 0;
+            }
+            alive && !empty
+        });
+        h.badges.clone()
+    })
 }
 
 /// Icons now (visible ones, in the order they came; dead owners dropped).
@@ -500,5 +652,46 @@ mod tests {
         bad[0] = 0;
         assert!(parse(&bad).is_none());
         assert!(parse(&bytes[..10]).is_none());
+    }
+    #[test]
+    fn itaskbarlist3_progress_and_overlay_captured() {
+        std::thread::spawn(|| {
+            use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+            use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_NORMAL, TaskbarList};
+            unsafe extern "system" fn dummy_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+                unsafe { DefWindowProcW(h, m, wp, lp) }
+            }
+            let d = crate::testdesk::HiddenDesktop::create("rtb_itbl3_test").expect("hidden desktop");
+            d.enter().expect("enter hidden desktop");
+            let _c = crate::util::Com::init();
+            let _ = start(false, || {});
+            unsafe {
+                let inst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap();
+                let cls = wide("RtbItbl3Dummy");
+                let wc = WNDCLASSW { lpfnWndProc: Some(dummy_proc), hInstance: inst.into(), lpszClassName: PCWSTR(cls.as_ptr()), ..Default::default() };
+                RegisterClassW(&wc);
+                let app = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(cls.as_ptr()), PCWSTR(cls.as_ptr()), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, Some(inst.into()), None).unwrap();
+                let tbl: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).unwrap();
+                tbl.HrInit().unwrap();
+                tbl.SetProgressState(app, TBPF_NORMAL).unwrap();
+                tbl.SetProgressValue(app, 45, 100).unwrap();
+                let icon = LoadIconW(None, IDI_APPLICATION).unwrap();
+                tbl.SetOverlayIcon(app, icon, windows::core::w!("Connected")).unwrap();
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let map = badges();
+                let wb = map.get(&(app.0 as isize)).expect("ITaskbarList3 badge captured");
+                assert_eq!(wb.progress_state, super::TBPF_NORMAL);
+                assert!((wb.progress_val - 0.45).abs() < 0.02, "progress={}", wb.progress_val);
+                assert_ne!(wb.overlay_icon, 0, "overlay icon copied");
+                let _ = DestroyWindow(app);
+            }
+            stop();
+        })
+        .join()
+        .expect("itaskbarlist3 test thread panicked");
     }
 }

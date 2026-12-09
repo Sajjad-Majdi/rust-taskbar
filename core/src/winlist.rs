@@ -597,7 +597,13 @@ unsafe extern "system" fn shell_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         match code {
             0x8006 => set_attention(target, true), // HSHELL_FLASH
             4 | 0x8004 => set_attention(target, false), // HSHELL_WINDOWACTIVATED / RUDEAPPACTIVATED
-            6 => recheck(HWND(target as *mut _)), // HSHELL_REDRAW: title changed
+            6 => {
+                // HSHELL_REDRAW: title OR dynamic window icon (WM_SETICON) changed
+                recheck(HWND(target as *mut _));
+                if let Some(w) = TRACKER.with(|t| t.borrow().as_ref().and_then(|t| t.wins.get(&target).cloned())) {
+                    emit(Change::Updated(w));
+                }
+            }
             // HSHELL_LANGUAGE: the input language changed; listeners read the new layout at once
             8 => emit(Change::Foreground(unsafe { GetForegroundWindow() }.0 as isize)),
             _ => {}

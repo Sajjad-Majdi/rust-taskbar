@@ -493,6 +493,36 @@ unsafe extern "system" fn strip_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
     }
 }
 
+const WM_WTSSESSION_CHANGE_MSG: u32 = 0x02B1;
+const WTS_SESSION_UNLOCK_CODE: usize = 0x8;
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND_CODE: usize = 0x7;
+const PBT_APMRESUMEAUTOMATIC_CODE: usize = 0x12;
+
+/// Register or unregister WTS session unlock notifications on `hwnd` (loaded dynamically from wtsapi32.dll).
+pub fn wts_notify(hwnd: HWND, register: bool) {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type RegFn = unsafe extern "system" fn(HWND, u32) -> i32;
+    type UnregFn = unsafe extern "system" fn(HWND) -> i32;
+    static LIB: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let h = *LIB.get_or_init(|| unsafe { LoadLibraryW(windows::core::w!("wtsapi32.dll")).map(|m| m.0 as isize).unwrap_or(0) });
+    if h == 0 {
+        return;
+    }
+    let m = windows::Win32::Foundation::HMODULE(h as *mut _);
+    unsafe {
+        if register {
+            if let Some(p) = GetProcAddress(m, windows::core::s!("WTSRegisterSessionNotification")) {
+                let f: RegFn = std::mem::transmute(p);
+                let _ = f(hwnd, 0);
+            }
+        } else if let Some(p) = GetProcAddress(m, windows::core::s!("WTSUnRegisterSessionNotification")) {
+            let f: UnregFn = std::mem::transmute(p);
+            let _ = f(hwnd);
+        }
+    }
+}
+
 fn strip_window() -> Option<isize> {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     unsafe {
@@ -500,7 +530,8 @@ fn strip_window() -> Option<isize> {
         let cls = wide(STRIP_CLASS);
         let wc = WNDCLASSW { lpfnWndProc: Some(strip_proc), hInstance: inst.into(), lpszClassName: PCWSTR(cls.as_ptr()), ..Default::default() };
         RegisterClassW(&wc);
-        let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, PCWSTR(cls.as_ptr()), PCWSTR(cls.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).ok()?;
+        let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT, PCWSTR(cls.as_ptr()), PCWSTR(cls.as_ptr()), WS_POPUP, 0, 0, 1, 1, None, None, Some(inst.into()), None).ok()?;
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
         Some(h.0 as isize)
     }
 }
@@ -557,6 +588,9 @@ fn strips_sync(reserve: &[(RECT, i32)]) -> Vec<RECT> {
         let rc = strip_rect(mon, px, offered);
         if s.px != px || !rect_eq(&s.rc, &rc) {
             let _ = appbar_msg(ABM_SETPOS, s.hwnd, 0, ABE_BOTTOM, rc, 0);
+            unsafe {
+                let _ = SetWindowPos(HWND(s.hwnd as *mut _), None, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+            }
             s.px = px;
             s.rc = rc;
             log(&format!("work area: strip of {px} px registered as an app bar at {}", rect_json(&rc)));
@@ -589,20 +623,24 @@ pub fn apply_full_work_area(t: &Target, st: &mut State) -> Vec<RECT> {
     let reserve = RESERVE.lock().map(|g| g.clone()).unwrap_or_default();
     let mut changed = vec![];
     let before: Vec<(RECT, RECT)> = if t.is_real() { monitors::list().iter().map(|m| (m.rect, m.work)).collect() } else { vec![] };
-    // 0.4.18 on Sajjad's PC: with the strip registered as an app bar, the Windows 11 shell kept the work area at the
-    // whole monitor and answered every direct write with ABN_POSCHANGED, a write-revert loop every 2 s. So no app
-    // bar: the work area is written directly (Explorer's rare reverts are fixed by fix_work_area, 10 a minute).
-    let held: Vec<RECT> = if t.is_real() { strips_remove_all(); vec![] } else { vec![] };
-    let _ = strips_sync;
+    // Try registering a real 0-alpha layered click-through AppBar first so Explorer itself maintains the work area.
+    // Self-verify within 260 ms: if this Windows 11 build still ignores the AppBar while Explorer's taskbar auto-hides,
+    // remove the AppBar immediately (zero ABN_POSCHANGED loop) and fall back to rate-limited SPI_SETWORKAREA.
+    let mut held: Vec<RECT> = if t.is_real() && !reserve.is_empty() { strips_sync(&reserve) } else { strips_remove_all(); vec![] };
     if !held.is_empty() {
-        // the shell writes the new work area while it handles the call, or a moment after
         let t0 = Instant::now();
-        loop {
-            let ok = monitors::list().iter().all(|m| !held.iter().any(|h| rect_eq(h, &m.rect)) || m.work.bottom < m.rect.bottom);
-            if ok || t0.elapsed() > Duration::from_millis(700) {
+        let mut honored = false;
+        while t0.elapsed() < Duration::from_millis(260) {
+            if monitors::list().iter().all(|m| !held.iter().any(|h| rect_eq(h, &m.rect)) || m.work.bottom < m.rect.bottom) {
+                honored = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
+        }
+        if !honored {
+            log("work area: shell ignored the visible app bar; removing it and using direct work area");
+            strips_remove_all();
+            held.clear();
         }
     }
     for m in monitors::list() {
@@ -735,6 +773,18 @@ pub fn keep_for_next_session(t: &Target) -> bool {
 /// Is the session ending right now (sign-out, restart, shutdown)?
 pub fn session_ending() -> bool {
     unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+/// Mark that Windows is signing out / restarting / shutting down so neither WM_CLOSE nor shutdown cleanup
+/// restores Explorer's taskbar (keeps it auto-hidden for zero-flash next sign-in).
+pub fn mark_session_ending() {
+    QUITTING.store(true, Ordering::SeqCst);
+    if !SESSION_KEPT.swap(true, Ordering::SeqCst) {
+        if let Some(t) = owner_target() {
+            let kept = keep_for_next_session(&t);
+            log(&format!("owner: session end marked by bar, taskbar kept hidden: {kept}"));
+        }
+    }
 }
 
 /// Undo a hide whose bar is not running (the off switch in the Settings-only window, after a session that kept the
@@ -1090,6 +1140,24 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 SetTimer(Some(h), T_WORKAREA, 500, None);
                 DefWindowProcW(h, m, wp, lp)
             }
+            WM_POWERBROADCAST_MSG if wp.0 == PBT_APMRESUMESUSPEND_CODE || wp.0 == PBT_APMRESUMEAUTOMATIC_CODE => {
+                if let Ok(mut v) = WORKAREA_FIXES.lock() {
+                    v.clear();
+                }
+                log("owner: system resumed from sleep; re-checking taskbar and work area");
+                SetTimer(Some(h), T_REHIDE, 500, None);
+                SetTimer(Some(h), T_WORKAREA, 900, None);
+                DefWindowProcW(h, m, wp, lp)
+            }
+            WM_WTSSESSION_CHANGE_MSG if wp.0 == WTS_SESSION_UNLOCK_CODE => {
+                if let Ok(mut v) = WORKAREA_FIXES.lock() {
+                    v.clear();
+                }
+                log("owner: session unlocked; re-checking taskbar and work area");
+                SetTimer(Some(h), T_REHIDE, 400, None);
+                SetTimer(Some(h), T_WORKAREA, 800, None);
+                DefWindowProcW(h, m, wp, lp)
+            }
             WM_GUARD_DIED => {
                 if !QUITTING.load(Ordering::SeqCst) && !SESSION_KEPT.load(Ordering::SeqCst) && !session_ending() {
                     let allow = GUARD_RESPAWNS.lock().map(|mut v| {
@@ -1127,13 +1195,21 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
             WM_CLOSE => {
                 QUITTING.store(true, Ordering::SeqCst);
-                if !SESSION_KEPT.load(Ordering::SeqCst) {
+                if session_ending() {
+                    if !SESSION_KEPT.swap(true, Ordering::SeqCst) {
+                        if let Some(t) = owner_target() {
+                            let kept = keep_for_next_session(&t);
+                            log(&format!("owner: session ending on close, taskbar kept hidden: {kept}"));
+                        }
+                    }
+                } else if !SESSION_KEPT.load(Ordering::SeqCst) {
                     restore_now("quit");
                 }
                 let _ = DestroyWindow(h);
                 LRESULT(0)
             }
             WM_DESTROY => {
+                wts_notify(h, false);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -1185,6 +1261,7 @@ pub fn hold(o: HoldOpts) -> Res<()> {
         let title = wide(&o.target.id());
         let h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None)
             .map_err(|e| e.message())?;
+        wts_notify(h, true);
         OWNER_HWND.store(h.0 as isize, Ordering::SeqCst);
         // panics and console close restore too (the guard is the last line)
         let prev = std::panic::take_hook();

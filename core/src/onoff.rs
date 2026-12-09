@@ -7,6 +7,8 @@ use windows::Win32::System::Registry::*;
 use windows::core::PCWSTR;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const SERIALIZE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize";
 pub const DEFAULT_RUN_NAME: &str = "RustTaskbar";
 /// The class of a running bar's hidden main window.
 pub const MAIN_CLASS: &str = "RustTaskbarMain";
@@ -34,14 +36,30 @@ pub fn autostart(name: &str) -> Option<String> {
     crate::settings::reg_string(HKEY_CURRENT_USER, RUN_KEY, name)
 }
 
-/// Some(command) writes the Run value, None removes it.
+/// Some(command) writes the Run value, clears any stale StartupApproved disable flag, and removes Windows 11's
+/// 15-30 s HKCU\Run startup delay (`Explorer\Serialize`) so the bar starts immediately at sign-in; None removes Run.
 pub fn set_autostart(name: &str, cmd: Option<&str>) -> Res<()> {
     let (k, n) = (wide(RUN_KEY), wide(name));
     let r = unsafe {
         match cmd {
             Some(c) => {
                 let w = wide(c);
-                RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), REG_SZ.0, Some(w.as_ptr() as *const _), (w.len() * 2) as u32)
+                let r = RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), REG_SZ.0, Some(w.as_ptr() as *const _), (w.len() * 2) as u32);
+                if r == ERROR_SUCCESS {
+                    // Clear any stale Task Manager / Settings StartupApproved disable entry for this app
+                    let ak = wide(APPROVED_KEY);
+                    let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(ak.as_ptr()), PCWSTR(n.as_ptr()));
+                    // Remove Windows 11's artificial HKCU\Run logon delay (only for real bar, never test runs)
+                    if name == DEFAULT_RUN_NAME {
+                        let sk = wide(SERIALIZE_KEY);
+                        let zero = 0u32.to_le_bytes();
+                        let d1 = wide("StartupDelayInMSec");
+                        let d2 = wide("WaitForIdleState");
+                        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(sk.as_ptr()), PCWSTR(d1.as_ptr()), REG_DWORD.0, Some(zero.as_ptr() as *const _), 4);
+                        let _ = RegSetKeyValueW(HKEY_CURRENT_USER, PCWSTR(sk.as_ptr()), PCWSTR(d2.as_ptr()), REG_DWORD.0, Some(zero.as_ptr() as *const _), 4);
+                    }
+                }
+                r
             }
             None => {
                 let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()));

@@ -54,6 +54,14 @@ const WM_TRAY: u32 = WM_APP + 26;
 const WM_FILL_READY: u32 = WM_APP + 27;
 /// background meter worker produced a fresh sample
 const WM_METER: u32 = WM_APP + 28;
+/// background live window-icon worker produced updated WM_SETICON handles
+const WM_LIVE_ICONS: u32 = WM_APP + 29;
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND_CODE: usize = 0x7;
+const PBT_APMRESUMEAUTOMATIC_CODE: usize = 0x12;
+const WM_WTSSESSION_CHANGE_MSG: u32 = 0x02B1;
+const WTS_SESSION_UNLOCK_CODE: usize = 0x8;
+static LIVE_ICON_SLOT: Mutex<Option<HashMap<isize, isize>>> = Mutex::new(None);
 static WINS_PENDING: AtomicBool = AtomicBool::new(false);
 static TRAY_PENDING: AtomicBool = AtomicBool::new(false);
 static METER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -206,6 +214,8 @@ const T_REBUILD: usize = 13;
 const T_FILL: usize = 14;
 /// broadcast TaskbarCreated once the message loop is actively pumping
 const T_ANNOUNCE: usize = 15;
+/// bring a running app forward when external files hover over its dock icon for 550 ms
+const T_DND_HOVER: usize = 16;
 
 /// The island a page belongs to: while it is open, that island stays out. The Settings page belongs to none
 /// (an island set to hide there goes away at once, so the choice shows on the bar itself).
@@ -458,8 +468,10 @@ struct Panel {
     surf: Surface,
     bar: usize,
     origin: (i32, i32),
-    /// the panel itself, in monitor coordinates; the window is exactly this size (acrylic covers only it)
+    /// the panel window in monitor coordinates (includes a transparent shadow margin when Win11 shaped glass is used)
     rect: R,
+    /// the glass plate itself inside `rect`, in monitor coordinates
+    glass_rect: R,
     hits: Vec<(R, Hit)>,
     hover: Option<Hit>,
     sliders: Vec<R>,
@@ -539,6 +551,10 @@ struct App {
     fill_tx: std::sync::mpsc::Sender<Vec<FillReq>>,
     /// latest live meter sample produced by the background meter worker
     meter_slot: Arc<Mutex<Option<meter::Sample>>>,
+    /// background live window-icon scanner (checks WM_GETICON off the UI thread)
+    live_icon_tx: std::sync::mpsc::Sender<Vec<isize>>,
+    /// tick counter for periodic live window-icon checks
+    live_icon_age: u8,
     last_minute: String,
     no_layout_fix: bool,
     tray_on: bool,
@@ -1192,7 +1208,7 @@ impl App {
             if let Some(sh) = b.shade.as_mut() {
                 // its place: around the island windows (not the plates), so it stays put while the magnifier
                 // widens the apps island inside its window
-                let mg = (24.0 * s).ceil();
+                let mg = (28.0 * s).ceil();
                 let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
                 for (k, isl) in b.isl.iter().enumerate() {
                     if plates.get(k).copied().flatten().is_none() {
@@ -1220,7 +1236,7 @@ impl App {
                 // clickable. The rings are made for the islands at rest; while the magnifier is on, the apps
                 // island's ring reaches as far as the island can grow. So the region changes when the magnifier
                 // starts and ends, not with every frame of it
-                let spread = 20.0 * s;
+                let spread = 24.0 * s;
                 let (mut rest, mut apps_at) = (vec![], None);
                 for (k, pill) in pills.iter().enumerate() {
                     if plates.get(k).copied().flatten().is_none() {
@@ -1244,7 +1260,7 @@ impl App {
                             // the magnified apps island lengthens (by its whole growth either way near a screen end)
                             let grow = if key.2 && Some(k) == apps_at { 2.0 * mag_reach(lay.tile) } else { 0.0 };
                             let (gx, gy) = if lay.edge[APPS].vertical() && Some(k) == apps_at { (0.0, grow) } else { (grow, 0.0) };
-                            let outer = CreateRoundRectRgn((o.x - gx - spread) as i32, (o.y - gy - spread * 0.5) as i32, (o.r() + gx + spread) as i32, (o.b() + gy + spread * 1.4) as i32, rad + spread as i32, rad + spread as i32);
+                            let outer = CreateRoundRectRgn((o.x - gx - spread) as i32, (o.y - gy - spread * 0.5) as i32, (o.r() + gx + spread) as i32, (o.b() + gy + spread * 1.45) as i32, rad + spread as i32, rad + spread as i32);
                             let inner = CreateRoundRectRgn(o.x as i32 + 1, o.y as i32 + 1, o.r() as i32, o.b() as i32, rad, rad);
                             let _ = CombineRgn(Some(outer), Some(outer), Some(inner), RGN_DIFF);
                             let _ = CombineRgn(Some(rgn), Some(rgn), Some(outer), RGN_OR);
@@ -1263,7 +1279,7 @@ impl App {
                 }
                 cv.offset(-r.x, -r.y);
                 for (pr, rad) in &shadows {
-                    cv.shadow_outside(*pr, *rad, 3.0 * s, spread, t.shadow);
+                    cv.shadow_outside(*pr, *rad, 4.0 * s, spread, t.shadow);
                 }
                 cv.offset(0.0, 0.0);
                 let drawn = unsafe { cv.dc.EndDraw(None, None) };
@@ -1515,6 +1531,9 @@ impl App {
         m.fptr = None;
         m.fdrag = false;
         m.flast = None;
+        if kind == PanelKind::Tray {
+            m.tray_pin_mode = false;
+        }
         if kind == PanelKind::Quick {
             m.ai_last = rtbcore::aiwall::last_saved();
             // it always opens on the first tile page
@@ -1608,7 +1627,7 @@ impl App {
                 SetTimer(Some(main), T_CARET, 530, None);
             }
         }
-        self.panel = Some(Panel { kind, surf, bar, origin: (x, y), rect: R::default(), hits: vec![], hover: None, sliders: vec![], drag: None, born: std::time::Instant::now(), rise: 0, thumbs: vec![], thumbs_for: vec![], sel_rect: None, sel_key: (usize::MAX, 0, 0), glide: None, item_key, out: None, from: if kind == PanelKind::Start && self.m.open_from_search { Some(Hit::Search) } else { panel_from(kind) } });
+        self.panel = Some(Panel { kind, surf, bar, origin: (x, y), rect: R::default(), glass_rect: R::default(), hits: vec![], hover: None, sliders: vec![], drag: None, born: std::time::Instant::now(), rise: 0, thumbs: vec![], thumbs_for: vec![], sel_rect: None, sel_key: (usize::MAX, 0, 0), glide: None, item_key, out: None, from: if kind == PanelKind::Start && self.m.open_from_search { Some(Hit::Search) } else { panel_from(kind) } });
         self.paint_panel();
         unsafe {
             if matches!(kind, PanelKind::Tip(_)) {
@@ -1894,9 +1913,10 @@ impl App {
     }
 
     fn paint_panel(&mut self) {
-        // a page's window is exactly its glass: no shadow of its own fits in it
-        let t = Theme { glass_shadow: 0.0, ..bar_theme(&self.m) };
+        let base_t = bar_theme(&self.m);
         let Some(p) = self.panel.as_mut() else { return };
+        let has_shadow = p.surf.glass.is_some() && !matches!(p.kind, PanelKind::Tip(_) | PanelKind::Preview(_));
+        let t = Theme { glass_shadow: if has_shadow { base_t.glass_shadow } else { 0.0 }, ..base_t };
         let Some(b) = self.bars.get(p.bar) else { return };
         let s = b.mon.scale();
         let (w, h) = ((b.mon.rect.right - b.mon.rect.left) as f32, (b.mon.rect.bottom - b.mon.rect.top) as f32);
@@ -1941,7 +1961,7 @@ impl App {
         let glass_op = ease;
         // where the page grows from: the point of its edge nearest its button (monitor coordinates)
         let fly = p.from.and_then(|hh| hit_rect(hh).or_else(|| if let Hit::Workspace(i) = hh { hit_rect(Hit::Desk(i)) } else { None })).filter(|_| p.rect.w > 0.0 && grow < 0.999).map(|a| {
-            let r = p.rect;
+            let r = if p.glass_rect.w > 0.0 { p.glass_rect } else { p.rect };
             let cx = a.cx().clamp(r.x + 12.0 * s, r.r() - 12.0 * s);
             let cy = if a.cy() >= r.b() { r.b() } else if a.cy() <= r.y { r.y } else { a.cy() };
             (FLY_FROM + (1.0 - FLY_FROM) * grow, cx, cy)
@@ -2086,8 +2106,23 @@ impl App {
             p.sel_key = key;
         }
         p.sel_rect = new_sel;
-        // the window follows the panel: same place, same size, rounded like it
-        let want = R::new(panel_r.x.floor(), panel_r.y.floor(), panel_r.w.ceil(), panel_r.h.ceil());
+        // the window follows the panel: when Win11 shaped glass is active, add a transparent shadow margin around
+        // the glass plate (clamped to screen bounds and never overlapping the taskbar strip below)
+        p.glass_rect = panel_r;
+        let want = if has_shadow && panel_r.w > 0.0 {
+            let side = (20.0 * s).ceil();
+            let top_m = (14.0 * s).ceil();
+            let bar_top = (b.origin.1 - p.origin.1) as f32 + b.lay.apps_isl.y.min(b.lay.status_isl.y);
+            let bot_lim = if panel_r.b() <= bar_top + 1.0 { (bar_top - panel_r.b() - 1.0).max(0.0) } else { (h - panel_r.b()).max(0.0) };
+            let bot_m = (24.0 * s).ceil().min(bot_lim);
+            let x0 = (panel_r.x - side).floor().max(0.0);
+            let y0 = (panel_r.y - top_m).floor().max(0.0);
+            let x1 = (panel_r.r() + side).ceil().min(w);
+            let y1 = (panel_r.b() + bot_m).ceil().min(h);
+            R::new(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
+        } else {
+            R::new(panel_r.x.floor(), panel_r.y.floor(), panel_r.w.ceil(), panel_r.h.ceil())
+        };
         let (mx, my) = (b.mon.rect.left, b.mon.rect.top);
         let rise = 0;
         // the page's corner radius, as its glass is drawn
@@ -2218,6 +2253,12 @@ impl App {
         if self.tray_on {
             tray::keep_on_top();
             self.m.tray = tray::icons();
+            self.m.win_badges = tray::badges();
+        }
+        self.live_icon_age = self.live_icon_age.wrapping_add(1);
+        if self.live_icon_age % 2 == 0 && !self.m.windows.is_empty() {
+            let hs: Vec<isize> = self.m.windows.iter().map(|w| w.hwnd).collect();
+            let _ = self.live_icon_tx.send(hs);
         }
         self.check_fullscreen();
         self.check_maximized();
@@ -3946,7 +3987,28 @@ impl App {
                 self.close_panel();
                 return;
             }
+            Hit::TrayPinToggle if kind == Some(PanelKind::Tray) => {
+                self.m.tray_pin_mode = !self.m.tray_pin_mode;
+                self.paint_panel();
+                return;
+            }
             Hit::Dock(i) if kind == Some(PanelKind::Tray) => {
+                if self.m.tray_pin_mode {
+                    if let Some(ic) = self.m.tray.get(i).cloned() {
+                        let key = ic.stable_key();
+                        if let Some(pos) = self.m.cfg.tray_pins.iter().position(|k| k == &key) {
+                            self.m.cfg.tray_pins.remove(pos);
+                        } else if self.m.cfg.tray_pins.len() < 6 {
+                            self.m.cfg.tray_pins.push(key);
+                        }
+                        self.m.cfg.save();
+                        for bi in 0..self.bars.len() {
+                            self.paint_bar(bi);
+                        }
+                        self.paint_panel();
+                    }
+                    return;
+                }
                 // tray icon i: left click goes to its app
                 if let Some(ic) = self.m.tray.get(i).cloned() {
                     let mut pt = POINT::default();
@@ -5029,59 +5091,60 @@ impl App {
 
 pub(crate) fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, anchor: R, s: f32) -> (R, Vec<(R, Hit)>, Vec<R>) {
     // compact like Windows' own (Sajjad 2026-11-28: it was too big), icons at their own pixel size (sharp)
-    // the tray's icons (the bar's own settings has its own button at the island's right end)
-    let n = m.tray.len().max(1);
-    let cols = n.min(6);
+    // In normal mode shows unpinned icons (or all if all are pinned); in pin mode shows every icon so any can be pinned/unpinned.
+    let tray = m.tray.clone();
+    let pinned_keys = m.cfg.tray_pins.clone();
+    let shown: Vec<usize> = if m.tray_pin_mode {
+        (0..tray.len()).collect()
+    } else {
+        let hidden_only: Vec<usize> = (0..tray.len()).filter(|i| !pinned_keys.contains(&tray[*i].stable_key())).collect();
+        if hidden_only.is_empty() { (0..tray.len()).collect() } else { hidden_only }
+    };
+    let n = shown.len().max(1);
+    let cols = n.min(6).max(if tray.is_empty() { 1 } else { 3 });
     let rows = n.div_ceil(6);
     let cell = (34.0 * s).round();
     let pad = (6.0 * s).round();
-    let (pw, ph) = (cols as f32 * cell + pad * 2.0, rows as f32 * cell + pad * 2.0);
+    let foot_h = if tray.is_empty() { 0.0 } else { (28.0 * s).round() };
+    let (pw, ph) = ((cols as f32 * cell + pad * 2.0).max(if tray.is_empty() { 120.0 * s } else { 114.0 * s }), rows as f32 * cell + pad * 2.0 + foot_h);
     // above its button, or below it when the status area is at the top of the screen
     let (sw, sh) = (if m.scr_w > 0.0 { m.scr_w } else { 1e5 }, if m.scr_h > 0.0 { m.scr_h } else { 1e5 });
     let (px, py) = pop_place(anchor, pw, ph, sw, sh, 10.0 * s, m.pop_edge, false, s);
     let (px, py) = crate::ui::to_wall(px, py, pw, ph, m.pop_isl, sw, sh, m.pop_edge, s);
-    let panel = R::new(px, py, pw, ph);
-    let panel = panel.snap();
+    let panel = R::new(px, py, pw, ph).snap();
     glass(cv, t, panel, 14.0 * s, s, None, true, m.cfg.blur);
     let mut hits = vec![];
-    let tray = m.tray.clone();
     if tray.is_empty() {
         cv.text("No hidden icons", panel.inset(pad, 0.0), 11.5 * s, 500, Align::Center, t.text2);
+        return (panel, hits, vec![]);
     }
-    // the small-icon size Windows uses at this scale, drawn 1:1 on whole pixels (a scaled or half-pixel bitmap blurs)
     let isz = (16.0 * s).round();
-    for (i, ic) in tray.iter().enumerate() {
-        let r = R::new(panel.x + pad + (i % 6) as f32 * cell, panel.y + pad + (i / 6) as f32 * cell, cell, cell);
+    for (slot, &i) in shown.iter().enumerate() {
+        let ic = &tray[i];
+        let r = R::new(panel.x + pad + (slot % 6) as f32 * cell, panel.y + pad + (slot / 6) as f32 * cell, cell, cell);
         let hit = Hit::Dock(i);
         let hk = m.fx.get(&format!("tray:{i}"), if m.hover == Some(hit) { 1.0 } else { 0.0 }, 0.12);
         let pk = m.fx.get(&format!("trayp:{i}"), if m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.08);
-        if hk > 0.001 {
+        let is_pinned = pinned_keys.contains(&ic.stable_key());
+        if m.tray_pin_mode && is_pinned {
+            cv.fill_round(r.inset(2.0 * s, 2.0 * s), 8.0 * s, t.accent_soft.a(0.7));
+            cv.stroke_round(r.inset(2.0 * s, 2.0 * s), 8.0 * s, t.accent.a(0.8), 1.0);
+        } else if hk > 0.001 {
             cv.fill_round(r.inset(2.0 * s, 2.0 * s), 8.0 * s, t.hover.a(t.hover.3 * hk));
         }
-        // the icon's number is in the key: an app sends a new icon when the theme changes (light icons for a dark
-        // bar, dark ones for a light bar), and a cached old picture stayed (Sajjad 2026-11-28)
-        let key = format!("trayicon:{}:{}:{}", ic.owner, ic.uid, ic.rev);
-        let k = format!("{}|{key}", isz as u32);
-        if !icons.0.contains_key(&k) {
-            // a light bar: tray apps still send white icons for Windows' dark taskbar; those turn dark
-            let light = !m.dark();
-            // an icon that comes out empty (a handle that failed to copy, or a picture with nothing in it: v2rayN's,
-            // Sajjad 2026-11-28) shows the app's own program icon instead of a hole
-            let own = (ic.icon != 0).then(|| icons::hicon_to_image(windows::Win32::UI::WindowsAndMessaging::HICON(ic.icon as *mut _), isz as u32)).flatten().filter(|img| img.px.chunks_exact(4).any(|p| p[3] > 8));
-            if own.is_none() {
-                taskbar::log(&format!("tray: the icon of {} is empty; its program icon is shown", if ic.exe.is_empty() { "an app" } else { &ic.exe }));
-            }
-            let img = own.map(|img| if light { img.for_light_bar() } else { img }).or_else(|| (!ic.exe.is_empty()).then(|| icons::file_icon(&ic.exe, isz as u32)).flatten());
-            let b = img.and_then(|img| cv.make_bitmap(img.w, img.h, &img.px));
-            icons.0.insert(k.clone(), b);
-        }
-        if let Some(Some(b)) = icons.0.get(&k) {
-            // a press sinks the icon a little; at rest it sits 1:1
-            let w = if pk > 0.001 { isz * (1.0 - 0.12 * pk) } else { isz };
-            cv.bitmap(b, R::new((r.cx() - w / 2.0).round(), (r.cy() - w / 2.0).round(), w, w), 1.0);
-        }
+        draw_tray_icon_bitmap(cv, m, icons, ic, r, isz, pk);
         hits.push((r, hit));
     }
+    // subtle bottom toggle to pin/unpin tray icons onto the status island
+    let fy = panel.b() - foot_h;
+    cv.line(panel.x + pad, fy, panel.r() - pad, fy, t.line, 1.0);
+    let br = R::new(panel.x + pad, fy + 3.0 * s, panel.w - 2.0 * pad, foot_h - 6.0 * s).snap();
+    if m.hover == Some(Hit::TrayPinToggle) || m.tray_pin_mode {
+        cv.fill_round(br, 6.0 * s, if m.tray_pin_mode { t.accent_soft } else { t.hover });
+    }
+    let label = if m.tray_pin_mode { "Done" } else { "Pin to bar" };
+    cv.text(label, br, 11.0 * s, 500, Align::Center, if m.tray_pin_mode { t.accent } else { t.text2 });
+    hits.push((br, Hit::TrayPinToggle));
     (panel, hits, vec![])
 }
 
@@ -5757,6 +5820,16 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         a.open_panel(PanelKind::Tray, i);
                     }
                 }
+                Hit::TrayPinned(idx) => {
+                    a.close_panel();
+                    if let Some(ic) = a.m.tray.get(idx).cloned() {
+                        let mut pt = POINT::default();
+                        unsafe {
+                            let _ = GetCursorPos(&mut pt);
+                        }
+                        let _ = tray::click(ic.owner, ic.uid, tray::Click::Left, pt.x, pt.y);
+                    }
+                }
                 Hit::QSettings => {
                     // a toggle, like the other buttons on the bar
                     if open == Some((PanelKind::Settings, i)) {
@@ -5850,11 +5923,29 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 let _ = ScreenToClient(h, &mut pt);
             }
             if let Some((i, ox, oy)) = a.bar_of(h) {
-                if a.bars[i].lay.hit(pt.x as f32 + ox, pt.y as f32 + oy) == Some(Hit::Quick) {
-                    let v = (a.m.status.volume as i32 + delta.signum() * 2).clamp(0, 100) as u32;
-                    a.m.status.volume = v;
-                    set_level(None, Some(v));
-                    a.paint_bar(i);
+                match a.bars[i].lay.hit(pt.x as f32 + ox, pt.y as f32 + oy) {
+                    Some(Hit::Quick) => {
+                        let v = (a.m.status.volume as i32 + delta.signum() * 2).clamp(0, 100) as u32;
+                        a.m.status.volume = v;
+                        set_level(None, Some(v));
+                        a.paint_bar(i);
+                    }
+                    Some(Hit::Dock(d)) => {
+                        // Scroll wheel over a multi-window dock icon cycles through that app's windows
+                        if let Some(wins) = a.bars[i].dock.get(d).filter(|x| x.windows.len() > 1).map(|x| x.windows.clone()) {
+                            let fg = unsafe { GetForegroundWindow().0 as isize };
+                            let cur = wins.iter().position(|&w| w == fg).unwrap_or(0);
+                            let next = if delta < 0 { (cur + 1) % wins.len() } else { (cur + wins.len() - 1) % wins.len() };
+                            let target = HWND(wins[next] as *mut _);
+                            unsafe {
+                                if IsIconic(target).as_bool() {
+                                    let _ = ShowWindowAsync(target, SW_RESTORE);
+                                }
+                                force_foreground(target);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
@@ -5898,6 +5989,43 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             a.request_rebuild();
         })
         .is_some(),
+        WM_POWERBROADCAST_MSG if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) && (wp.0 == PBT_APMRESUMESUSPEND_CODE || wp.0 == PBT_APMRESUMEAUTOMATIC_CODE) => with_app(|a| {
+            if a.tray_on {
+                tray::keep_on_top();
+                a.m.tray = tray::icons();
+                a.m.win_badges = tray::badges();
+            }
+            a.check_maximized();
+            a.fill_sync();
+            a.paint_all();
+            unsafe {
+                SetTimer(Some(h), T_SETTING, 500, None);
+            }
+        })
+        .is_some(),
+        WM_WTSSESSION_CHANGE_MSG if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) && wp.0 == WTS_SESSION_UNLOCK_CODE => with_app(|a| {
+            if a.tray_on {
+                tray::keep_on_top();
+                a.m.tray = tray::icons();
+                a.m.win_badges = tray::badges();
+            }
+            a.check_maximized();
+            a.fill_sync();
+            a.paint_all();
+            unsafe {
+                SetTimer(Some(h), T_SETTING, 400, None);
+            }
+        })
+        .is_some(),
+        WM_QUERYENDSESSION if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) => return LRESULT(1),
+        WM_ENDSESSION if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) => {
+            if wp.0 != 0 {
+                taskbar::mark_session_ending();
+                crate::model::flush_config();
+                unsafe { PostQuitMessage(0) };
+            }
+            true
+        }
         // every top-level window gets the broadcast: only the hidden main window acts, and the status (~115 ms)
         // is read on a worker; SPI_SETWORKAREA never changes theme/wifi/volume/brightness, so skip it
         WM_SETTINGCHANGE if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) => {
@@ -5939,6 +6067,27 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let _ = tray::announce(Mode::Apply);
             true
         }
+        WM_TIMER if wp.0 == T_DND_HOVER => with_app(|a| {
+            unsafe {
+                let _ = KillTimer(Some(h), T_DND_HOVER);
+            }
+            if let Some((bar, d)) = a.m.dnd_hover_dock {
+                if let Some(wins) = a.bars.get(bar).and_then(|b| b.dock.get(d)).map(|x| x.windows.clone()) {
+                    if wins.len() == 1 {
+                        let hw = HWND(wins[0] as *mut _);
+                        unsafe {
+                            if IsIconic(hw).as_bool() {
+                                let _ = ShowWindowAsync(hw, SW_RESTORE);
+                            }
+                            force_foreground(hw);
+                        }
+                    } else if wins.len() > 1 {
+                        a.open_panel(PanelKind::Preview(d), bar);
+                    }
+                }
+            }
+        })
+        .is_some(),
         WM_TIMER if wp.0 == T_REBUILD => with_app(|a| {
             unsafe {
                 let _ = KillTimer(Some(h), T_REBUILD);
@@ -6034,6 +6183,16 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 Some(Hit::Clock) => a.open_panel(PanelKind::BarMenu(BarMenu::Clock), i),
                 Some(Hit::Start) => a.open_panel(PanelKind::BarMenu(BarMenu::Start), i),
                 Some(Hit::Quick) => a.open_panel(PanelKind::BarMenu(BarMenu::Status), i),
+                Some(Hit::TrayPinned(idx)) => {
+                    a.close_panel();
+                    if let Some(ic) = a.m.tray.get(idx).cloned() {
+                        let mut pt = POINT::default();
+                        unsafe {
+                            let _ = GetCursorPos(&mut pt);
+                        }
+                        let _ = tray::click(ic.owner, ic.uid, tray::Click::Right, pt.x, pt.y);
+                    }
+                }
                 Some(Hit::Lang) => {
                     a.lang_target = a.app_front();
                     a.m.layouts = settings::keyboard_layouts();
@@ -6212,15 +6371,27 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         .is_some(),
         WM_ICONS => with_app(|a| {
             let got: Vec<(String, Option<rtbcore::icons::Image>)> = a.icon_slot.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+            if got.is_empty() {
+                return;
+            }
+            let mut any_new = false;
+            let mut any_bar = false;
             let thumbs = got.iter().any(|(k, _)| k.contains("|thumb:"));
             for (k, img) in got {
-                // a good picture replaces one that failed before
+                let is_bar = k.contains("|app:") || k.contains("|exe:") || k.contains("|hwnd:") || k.contains("|liveicon:") || k.contains("|overlay:");
                 let e = a.m.icons.entry(k).or_insert(None);
-                if e.is_none() {
+                if e.is_none() && img.is_some() {
                     *e = img;
+                    any_new = true;
+                    any_bar |= is_bar;
                 }
             }
-            if thumbs && a.kind() == Some(PanelKind::Quick) {
+            if any_bar {
+                for i in 0..a.bars.len() {
+                    a.paint_bar(i);
+                }
+            }
+            if (thumbs && a.kind() == Some(PanelKind::Quick)) || (any_new && a.panel.is_some()) {
                 a.paint_panel();
             }
         })
@@ -6326,6 +6497,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             with_app(|a| {
                 if a.tray_on {
                     a.m.tray = tray::icons();
+                    a.m.win_badges = tray::badges();
                     for i in 0..a.bars.len() {
                         a.paint_bar(i);
                     }
@@ -6336,6 +6508,17 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             })
             .is_some()
         }
+        WM_LIVE_ICONS => with_app(|a| {
+            if let Some(map) = LIVE_ICON_SLOT.lock().ok().and_then(|mut s| s.take()) {
+                if map != a.m.live_icons {
+                    a.m.live_icons = map;
+                    for i in 0..a.bars.len() {
+                        a.paint_bar(i);
+                    }
+                }
+            }
+        })
+        .is_some(),
         WM_FILL_READY => {
             let ready: Vec<FillDone> = FILL_SLOT.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
             for (hw, band, pic, size) in ready {
@@ -6366,6 +6549,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 a.refresh_lang();
                 a.check_fullscreen();
                 a.check_maximized();
+                let hs: Vec<isize> = a.m.windows.iter().map(|w| w.hwnd).collect();
+                let _ = a.live_icon_tx.send(hs);
                 for i in 0..a.bars.len() {
                     a.paint_bar(i);
                 }
@@ -6588,6 +6773,10 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         WM_LBUTTONDOWN => with_app(|a| {
             let (x, y) = panel_xy(a, lp);
             let Some(p) = a.panel.as_ref() else { return };
+            if p.glass_rect.w > 0.0 && !p.glass_rect.has(x, y) {
+                a.close_panel();
+                return;
+            }
             let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
             // a press in a text box: it takes the keys and the caret goes under the pointer; a drag selects, a
             // second press soon after selects a word (a drag then grows by words), Shift extends the selection
@@ -6704,6 +6893,21 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 } else {
                     a.paint_panel();
                 }
+            }
+        })
+        .is_some(),
+        WM_MBUTTONUP => with_app(|a| {
+            let (x, y) = panel_xy(a, lp);
+            let Some(p) = a.panel.as_ref() else { return };
+            let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
+            // Middle-click on a preview thumbnail closes that window cleanly
+            if let (PanelKind::Preview(i), Some(Hit::Thumb(k))) = (p.kind, hit) {
+                if let Some(hw) = a.bars.get(p.bar).and_then(|b| b.dock.get(i)).and_then(|d| d.windows.get(k).copied()) {
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                a.close_panel();
             }
         })
         .is_some(),
@@ -7086,6 +7290,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     let dev: &'static Dev = Box::leak(Box::new(Dev::new().map_err(|e| e.message())?));
     taskbar::log("graphics device ready");
     let (mut cfg, _) = Config::load();
+    crate::model::enable_async_save();
     HOST_GLASS.store(!cfg.old_glass, Ordering::SeqCst);
     cfg.blur = blur_now(cfg.transp);
     let mut m = Model::new(cfg);
@@ -7106,6 +7311,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let title = util::wide(&rtbcore::onoff::main_title(&run_name));
         CreateWindowExW(WS_EX_TOOLWINDOW, PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?
     };
+    taskbar::wts_notify(main, true);
     MAIN_HWND.store(main.0 as isize, Ordering::SeqCst);
     let post = |msg: u32| {
         let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
@@ -7196,7 +7402,58 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let slot = q_slot.clone();
         std::thread::spawn(move || q_worker(q_rx, slot));
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), fill_tx, meter_slot, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
+    let icon_slot: Arc<Mutex<Vec<(String, Option<rtbcore::icons::Image>)>>> = Arc::new(Mutex::new(vec![]));
+    // background cache-miss icon worker: keeps shell_icon / file_icon / window_icon off the UI thread
+    let (icon_req_tx, icon_req_rx) = std::sync::mpsc::channel::<(String, String, u32, bool)>();
+    {
+        let slot = icon_slot.clone();
+        std::thread::spawn(move || {
+            let _c = util::Com::init();
+            while let Ok(first) = icon_req_rx.recv() {
+                let mut batch = vec![first];
+                while let Ok(more) = icon_req_rx.try_recv() {
+                    batch.push(more);
+                }
+                let mut out = Vec::with_capacity(batch.len());
+                for (k, raw, size, dark) in batch {
+                    out.push((k, Model::load_icon_raw(&raw, size, dark)));
+                }
+                if let Ok(mut s) = slot.lock() {
+                    s.extend(out);
+                }
+                let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                unsafe {
+                    let _ = PostMessageW(Some(h), WM_ICONS, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+    m.icon_req_tx = Some(icon_req_tx);
+    // background live window-icon worker: detects dynamic WM_SETICON changes (Windscribe checkmark, Telegram badge)
+    let (live_icon_tx, live_icon_rx) = std::sync::mpsc::channel::<Vec<isize>>();
+    {
+        std::thread::spawn(move || {
+            while let Ok(mut hs) = live_icon_rx.recv() {
+                while let Ok(newer) = live_icon_rx.try_recv() {
+                    hs = newer;
+                }
+                let mut map = HashMap::new();
+                for hw in hs {
+                    if let Some(hi) = icons::dynamic_window_icon(HWND(hw as *mut _)) {
+                        map.insert(hw, hi);
+                    }
+                }
+                if let Ok(mut s) = LIVE_ICON_SLOT.lock() {
+                    *s = Some(map);
+                }
+                let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                unsafe {
+                    let _ = PostMessageW(Some(h), WM_LIVE_ICONS, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
@@ -7327,6 +7584,8 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         a.close_panel();
         a.destroy_bars();
     });
+    crate::model::flush_config();
+    taskbar::wts_notify(main, false);
     unsafe {
         let _ = DestroyWindow(main);
     }

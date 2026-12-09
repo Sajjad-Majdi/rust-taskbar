@@ -41,14 +41,14 @@ pub const SMALL: u8 = 0;
 pub const MEDIUM: u8 = 1;
 pub const LARGE: u8 = 2;
 
-/// A topic folder's first size: large for Browsers, Chat & Social and Office & Docs, medium for AI, Programming,
-/// Video & Music and Design & Photo, small for the rest; a folder of two apps starts small.
+/// A topic folder's first size: large (3 x 3) only when at least 7 apps exist so a 3 x 3 card never sits with
+/// an empty bottom row; medium (2 x 2) for 3..6 apps in main topics; small (1 x 1) for 1..2 apps or minor topics.
 pub fn default_size(topic: &str, apps: usize) -> u8 {
     if apps <= 2 {
         return SMALL;
     }
     match topic {
-        BROWSERS | CHAT | OFFICE => LARGE,
+        BROWSERS | CHAT | OFFICE => if apps >= 7 { LARGE } else { MEDIUM },
         AI | PROGRAMMING | MEDIA | DESIGN => MEDIUM,
         _ => SMALL,
     }

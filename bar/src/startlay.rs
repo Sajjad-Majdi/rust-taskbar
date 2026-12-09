@@ -26,8 +26,8 @@ const SEC_GAP: f32 = 10.0;
 const REC_H: f32 = 48.0;
 const EMPTY_H: f32 = 52.0;
 /// a group's title band, and the room between two groups
-const GROUP_HEAD: f32 = 26.0;
-const GROUP_GAP: f32 = 8.0;
+const GROUP_HEAD: f32 = 28.0;
+const GROUP_GAP: f32 = 14.0;
 /// Recently added shows this many apps (two rows of two)
 pub const RECENT_MAX: usize = 4;
 /// a cell of the groups' grid is at least this wide: eight to a row on a normal Start page (Sajjad 2026-12-01:
@@ -320,25 +320,57 @@ fn app_name(m: &Model, id: &str) -> String {
     m.apps.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_else(|| lost_pin_name(id))
 }
 
-/// A folder's glass: the page's own hue a step lighter (dark), a soft accent wash (light), a thin rim; hover makes
-/// it brighter, a press dims it.
+/// A folder's glass: elevated tactile card with soft contact shadow, overhead sheen, inner top-lit bevel,
+/// and subtle dark contour; hover lifts it brighter, a press sinks it.
 fn folder_glass(cv: &Canvas, t: &Theme, r: R, hot: f32, pressed: bool, s: f32) {
-    let rad = (12.0 * s).min(r.h * 0.28);
+    let rad = (13.0 * s).min(r.h * 0.28);
+    let sw = 1.0_f32.max(s.floor());
+    let inner = r.inset(sw, sw);
+    let irad = (rad - sw).max(0.0);
+    if !pressed {
+        cv.shadow_outside(r, rad, 2.0 * s, 7.0 * s, if t.dark { 0.42 + 0.14 * hot } else { 0.16 + 0.08 * hot });
+    }
     if t.dark {
-        cv.fill_round(r, rad, t.lift.a(0.085 + 0.05 * hot));
+        cv.fill_round(r, rad, t.lift.a(0.095 + 0.055 * hot));
+        cv.fill_round_vgrad_stops(r, rad, &[
+            (0.0, t.lift.a(0.065 + 0.035 * hot)),
+            (0.32, t.lift.a(0.015)),
+            (0.65, t.lift.a(0.0)),
+            (1.0, t.sink.a(0.18)),
+        ]);
         if pressed {
             cv.fill_round(r, rad, t.sink.a(0.28));
         }
-        cv.stroke_round(r, rad, t.lift.a(0.13 + 0.15 * hot), 1.0);
+        cv.stroke_round_vgrad_stops(inner, irad, &[
+            (0.0, t.lift.a(0.26 + 0.16 * hot)),
+            (0.25, t.lift.a(0.10 + 0.08 * hot)),
+            (0.85, C(0.0, 0.0, 0.0, 0.12)),
+            (1.0, C(0.0, 0.0, 0.0, 0.24)),
+        ], sw);
+        cv.stroke_round_vgrad_stops(r, rad, &[
+            (0.0, C(0.01, 0.02, 0.05, 0.18)),
+            (1.0, C(0.01, 0.02, 0.05, 0.42)),
+        ], sw);
     } else {
-        cv.fill_round(r, rad, t.tile.mix(t.accent, 0.07));
+        cv.fill_round(r, rad, t.tile.mix(t.accent, 0.04).a(0.86));
+        cv.fill_round_vgrad_stops(r, rad, &[
+            (0.0, C(1.0, 1.0, 1.0, 0.50)),
+            (0.35, C(1.0, 1.0, 1.0, 0.08)),
+            (0.70, C(1.0, 1.0, 1.0, 0.0)),
+            (1.0, C(0.06, 0.12, 0.22, 0.045)),
+        ]);
         if hot > 0.001 {
             cv.fill_round(r, rad, t.hover.a(t.hover.3 * 0.8 * hot));
         }
         if pressed {
             cv.fill_round(r, rad, t.press);
         }
-        cv.stroke_round(r, rad, t.tile_border.mix(t.accent, 0.25 * hot), 1.0);
+        cv.stroke_round_vgrad_stops(inner, irad, &[
+            (0.0, C(1.0, 1.0, 1.0, 0.90)),
+            (0.30, C(1.0, 1.0, 1.0, 0.35)),
+            (1.0, C(0.06, 0.12, 0.22, 0.04)),
+        ], sw);
+        cv.stroke_round(r, rad, t.tile_border.mix(t.accent, 0.25 * hot).a(0.16 + 0.10 * hot), sw);
     }
 }
 
@@ -387,7 +419,7 @@ fn folder_small(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, r:
 /// n x n cells (each an icon, a name and a hair of air).
 pub(crate) fn big_cells(r: R, n: usize, s: f32) -> (R, R, Vec<R>) {
     let card = r.inset(2.0 * s, 2.0 * s).snap();
-    let head = (20.0 * s).round();
+    let head = (22.0 * s).round();
     let body = R::new(card.x + 2.0 * s, card.y + head, card.w - 4.0 * s, card.h - head - 2.0 * s);
     let (cw, chh) = ((body.w / n as f32).floor(), (body.h / n as f32).floor());
     let cells = (0..n * n).map(|k| R::new(body.x + (k % n) as f32 * cw, body.y + (k / n) as f32 * chh, cw, chh).inset(1.0 * s, 1.0 * s).snap()).collect();
@@ -412,8 +444,9 @@ fn folder_big(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, r: R
     let hit = Hit::GItem(gi, ii);
     let hot = m.fx.get(&format!("fh:{name}"), if m.hover == Some(hit) { 1.0 } else { 0.0 }, 0.12);
     folder_glass(cv, t, card, hot, m.pressed == Some(hit), s);
-    cv.glyph(g::FOLDER, R::new(card.x + 7.0 * s, head.y + 1.0 * s, 14.0 * s, head.h), 10.0 * s, t.accent);
-    cv.text(name, R::new(card.x + 24.0 * s, head.y + 1.0 * s, card.w - 30.0 * s, head.h), 12.0 * s, 600, Align::Left, t.text);
+    cv.glyph(g::FOLDER, R::new(card.x + 8.0 * s, head.y + 1.0 * s, 14.0 * s, head.h - 2.0 * s), 10.5 * s, t.accent);
+    cv.text(name, R::new(card.x + 25.0 * s, head.y + 1.0 * s, card.w - 32.0 * s, head.h - 2.0 * s), 11.5 * s, 600, Align::Left, t.text);
+    cv.line(card.x + 8.0 * s, head.b() - 0.5, card.r() - 8.0 * s, head.b() - 0.5, t.line.a(0.45), 1.0);
     let direct = if apps.len() > n * n { n * n - 1 } else { n * n };
     let lh = (NAME_H * s).round();
     for (k, &c) in cells.iter().enumerate() {
@@ -780,7 +813,7 @@ fn draw_groups(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g: 
                     }
                 }
             } else {
-                let tw = (cv.measure(&gl.name, 12.5 * s, 600) + 18.0 * s).min(area.w * 0.7).round();
+                let tw = (cv.measure(&gl.name, 13.0 * s, 600) + 18.0 * s).min(area.w * 0.7).round();
                 let tr = R::new(th.x, th.y + 2.0 * s, tw, th.h - 4.0 * s).snap();
                 let hk = m.fx.get(&format!("gt:{}", gl.gi), if m.hover == Some(Hit::GTitle(gl.gi)) { 1.0 } else { 0.0 }, 0.12);
                 if hk > 0.001 {
@@ -791,7 +824,11 @@ fn draw_groups(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g: 
                 if m.pressed == Some(Hit::GTitle(gl.gi)) {
                     cv.fill_round(tr, 8.0 * s, t.press);
                 }
-                cv.text(&gl.name, R::new(tr.x + 7.0 * s, tr.y, tr.w - 9.0 * s, tr.h), 12.5 * s, 600, Align::Left, t.title);
+                cv.text(&gl.name, R::new(tr.x + 6.0 * s, tr.y, tr.w - 8.0 * s, tr.h), 13.0 * s, 600, Align::Left, t.text.a(0.92));
+                let lx = (tr.r() + if hk > 0.001 { 22.0 * s } else { 8.0 * s }).round();
+                if lx + 20.0 * s < th.r() {
+                    cv.line(lx, th.cy().round() + 0.5, th.r() - 4.0 * s, th.cy().round() + 0.5, t.line.a(0.32), 1.0);
+                }
                 if live && tr.y >= col.y && tr.b() <= col.b() {
                     hits.push((tr, Hit::GTitle(gl.gi)));
                 }
@@ -910,13 +947,13 @@ fn draw_folder(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, are
     // the veil over the columns
     cv.fill_round(area.inset(-6.0 * s, -4.0 * s), 18.0 * s, if t.dark { t.sink.a(0.46 * k) } else { C(0.0, 0.0, 0.0, 0.16 * k) });
     // its tiles are roomier than the grid's cells (a bigger icon, two lines of name), still close together
-    let cols = apps.len().clamp(3, 6);
-    let cw = (84.0 * s).min((area.w - 48.0 * s) / cols as f32).floor();
-    let ch = (78.0 * s).round();
+    let cols = apps.len().clamp(3, 5);
+    let cw = (94.0 * s).min((area.w - 56.0 * s) / cols as f32).floor();
+    let ch = (84.0 * s).round();
     let _ = g;
     let rows = apps.len().div_ceil(cols).max(1);
-    let head = (52.0 * s).round();
-    let pad = (14.0 * s).round();
+    let head = (54.0 * s).round();
+    let pad = (18.0 * s).round();
     let max_rows = ((area.h - head - 2.0 * pad - 24.0 * s) / ch).floor().max(1.0) as usize;
     let vis_rows = rows.min(max_rows);
     let w = (cols as f32 * cw + 2.0 * pad).round();
@@ -925,9 +962,43 @@ fn draw_folder(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, are
     let card = R::new((area.cx() - w / 2.0).round(), (area.y + (area.h - h) * 0.42).round() + lift, w, h);
     m.fold_r = card;
     let layer = k < 0.999 && cv.push_opacity(card.inset(-30.0 * s, -30.0 * s), k);
-    cv.shadow(card, 22.0 * s, 8.0 * s, 26.0 * s, 0.32);
-    cv.fill_round(card, 22.0 * s, if t.dark { t.solid.mix(t.lift, 0.10).a(0.98) } else { t.solid.mix(t.accent, 0.06).a(0.97) });
-    cv.stroke_round(card, 22.0 * s, if t.dark { t.lift.a(0.20) } else { t.tile_border.mix(t.accent, 0.3) }, 1.0);
+    let sw = 1.0_f32.max(s.floor());
+    cv.shadow(card, 22.0 * s, 9.0 * s, 28.0 * s, if t.dark { 0.85 } else { 0.45 });
+    cv.fill_round(card, 22.0 * s, if t.dark { t.solid.mix(t.lift, 0.13).a(0.98) } else { t.solid.mix(t.accent, 0.03).a(0.98) });
+    if t.dark {
+        cv.fill_round_vgrad_stops(card, 22.0 * s, &[
+            (0.0, C(1.0, 1.0, 1.0, 0.08)),
+            (0.25, C(1.0, 1.0, 1.0, 0.0)),
+            (1.0, t.sink.a(0.20)),
+        ]);
+        cv.stroke_round_vgrad_stops(card.inset(sw, sw), (22.0 * s - sw).max(0.0), &[
+            (0.0, C(1.0, 1.0, 1.0, 0.30)),
+            (0.20, C(1.0, 1.0, 1.0, 0.12)),
+            (0.85, C(0.0, 0.0, 0.0, 0.14)),
+            (1.0, C(0.0, 0.0, 0.0, 0.28)),
+        ], sw);
+        cv.stroke_round(card, 22.0 * s, C(0.01, 0.02, 0.05, 0.52), sw);
+    } else {
+        cv.fill_round_vgrad_stops(card, 22.0 * s, &[
+            (0.0, C(1.0, 1.0, 1.0, 0.48)),
+            (0.30, C(1.0, 1.0, 1.0, 0.0)),
+            (1.0, C(0.06, 0.12, 0.22, 0.05)),
+        ]);
+        cv.stroke_round_vgrad_stops(card.inset(sw, sw), (22.0 * s - sw).max(0.0), &[
+            (0.0, C(1.0, 1.0, 1.0, 0.94)),
+            (0.30, C(1.0, 1.0, 1.0, 0.35)),
+            (1.0, C(0.06, 0.12, 0.22, 0.06)),
+        ], sw);
+        cv.stroke_round(card, 22.0 * s, C(0.06, 0.12, 0.22, 0.22), sw);
+    }
+    // close button in the top-right of the open folder card
+    let cb = (26.0 * s).round();
+    let close_r = R::new(card.r() - pad - cb + 4.0 * s, card.y + (head - cb) / 2.0, cb, cb).snap();
+    if m.hover == Some(Hit::FOut) {
+        cv.fill_round(close_r, cb / 2.0, t.hover);
+    }
+    cv.glyph(g::CLOSE, close_r, 10.0 * s, t.text2);
+    hits.push((close_r, Hit::FOut));
     // the title: the folder's name; a click turns it into a text box
     let renaming = m.rename_key.as_deref() == Some(format!("{FOLDER}{name}").as_str()) && m.renaming.is_some();
     let tr0 = R::new(card.x + pad, card.y + 10.0 * s, card.w - 2.0 * pad, head - 16.0 * s);
@@ -997,9 +1068,10 @@ fn draw_list(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g: &G
     let col = g.list;
     let lifted = m.secdrag.as_ref().is_some_and(|d| d.moved && d.key == SEC_ALL);
     // a tint of its own (Sajjad 2026-12-01: the two parts visibly apart, not jarring)
-    let tint = col.inset(-8.0 * s, -6.0 * s);
-    // a faint accent tint of its own: a few per cent of light over the dark glass, a soft wash over the light glass
-    cv.fill_round(tint, 16.0 * s, if t.dark { t.lift.a(0.05) } else { t.tile.mix(t.accent, 0.10).a(0.62) });
+    let tint = col.inset(-6.0 * s, -2.0 * s);
+    // a refined recessed sidebar tint with a delicate rim so it separates cleanly in both dark and light themes
+    cv.fill_round(tint, 14.0 * s, if t.dark { t.lift.a(0.045) } else { t.tile.mix(t.accent, 0.06).a(0.55) });
+    cv.stroke_round(tint, 14.0 * s, if t.dark { t.lift.a(0.08) } else { t.tile_border.a(0.6) }, 1.0);
     if lifted {
         cv.shadow(col, 16.0 * s, 6.0 * s, 18.0 * s, 0.3);
         cv.fill_round(col, 16.0 * s, t.solid.mix(t.accent, 0.12).a(0.97));
