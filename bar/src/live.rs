@@ -48,6 +48,19 @@ const WM_CALDATA: u32 = WM_APP + 23;
 const WM_FRAME: u32 = WM_APP + 24;
 /// a program picked by "Pin a program…" waits in PIN_PICK
 const WM_PINPICK: u32 = WM_APP + 25;
+/// notification-area tray icons changed (coalesced)
+const WM_TRAY: u32 = WM_APP + 26;
+/// background fill worker finished rendering strip(s)
+const WM_FILL_READY: u32 = WM_APP + 27;
+/// background meter worker produced a fresh sample
+const WM_METER: u32 = WM_APP + 28;
+static WINS_PENDING: AtomicBool = AtomicBool::new(false);
+static TRAY_PENDING: AtomicBool = AtomicBool::new(false);
+static METER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static METER_GPU: AtomicBool = AtomicBool::new(false);
+type FillReq = (isize, RECT, i32);
+type FillDone = (isize, crate::fill::Band, Vec<u8>, (i32, i32));
+static FILL_SLOT: Mutex<Vec<FillDone>> = Mutex::new(Vec::new());
 static PIN_PICK: Mutex<Option<String>> = Mutex::new(None);
 /// Start's Recently added, read on the recent worker
 static NEW_APPS: Mutex<Option<Vec<(String, u64)>>> = Mutex::new(None);
@@ -191,6 +204,8 @@ const T_FOLD: usize = 12;
 const T_REBUILD: usize = 13;
 /// the strip under the islands reads the app's lowest rows again ("Reserve space", only while a strip shows)
 const T_FILL: usize = 14;
+/// broadcast TaskbarCreated once the message loop is actively pumping
+const T_ANNOUNCE: usize = 15;
 
 /// The island a page belongs to: while it is open, that island stays out. The Settings page belongs to none
 /// (an island set to hide there goes away at once, so the choice shows on the bar itself).
@@ -520,7 +535,10 @@ struct App {
     high_surrogate: Option<u16>,
     /// app icons read ahead on a worker (cache key, picture)
     icon_slot: Arc<Mutex<Vec<(String, Option<rtbcore::icons::Image>)>>>,
-    meter: meter::Meter,
+    /// background fill-strip worker
+    fill_tx: std::sync::mpsc::Sender<Vec<FillReq>>,
+    /// latest live meter sample produced by the background meter worker
+    meter_slot: Arc<Mutex<Option<meter::Sample>>>,
     last_minute: String,
     no_layout_fix: bool,
     tray_on: bool,
@@ -583,10 +601,16 @@ struct CompAttr {
 /// DWM acrylic blur behind the window (undocumented SetWindowCompositionAttribute; silently skipped when missing).
 fn set_acrylic(h: HWND, on: bool) {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type SwcaFn = unsafe extern "system" fn(HWND, *mut CompAttr) -> BOOL32;
+    static FN: std::sync::OnceLock<Option<SwcaFn>> = std::sync::OnceLock::new();
+    let Some(f) = *FN.get_or_init(|| unsafe {
+        let u = LoadLibraryW(windows::core::w!("user32.dll")).ok()?;
+        let p = GetProcAddress(u, windows::core::s!("SetWindowCompositionAttribute"))?;
+        Some(std::mem::transmute::<_, SwcaFn>(p))
+    }) else {
+        return;
+    };
     unsafe {
-        let Ok(u) = LoadLibraryW(windows::core::w!("user32.dll")) else { return };
-        let Some(f) = GetProcAddress(u, windows::core::s!("SetWindowCompositionAttribute")) else { return };
-        let f: unsafe extern "system" fn(HWND, *mut CompAttr) -> BOOL32 = std::mem::transmute(f);
         // ACCENT_ENABLE_ACRYLICBLURBEHIND with an almost clear tint: our own tint is drawn on top
         let mut p = AccentPolicy { state: if on { 4 } else { 0 }, flags: 0, gradient: 0x0110_1010, anim: 0 };
         let mut d = CompAttr { attrib: 19, data: &mut p as *mut _ as *mut _, size: size_of::<AccentPolicy>() };
@@ -623,10 +647,12 @@ fn surface(dev: &'static Dev, hwnd: HWND, w: i32, h: i32) -> Option<Surface> {
 }
 
 /// Glass gets its blur from a backdrop visual shaped like it (Windows 11). Off when bar.json says
-/// "old_glass": true, and after the visual could not be made once: then DWM's acrylic is used.
+/// "old_glass": true, and after the visual could not be made on a PC where it never worked (Windows 10).
 static HOST_GLASS: AtomicBool = AtomicBool::new(true);
 /// backdrop visuals that failed in a row
 static GLASS_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// true once Backdrop::new succeeded at least once (proves Windows 11 host backdrop is supported)
+static GLASS_WORKED: AtomicBool = AtomicBool::new(false);
 
 /// The surface of a window that shows glass, with the blur behind it: a backdrop visual shaped like the glass,
 /// or (`shaped` false, Windows 10, or the visual failed) DWM's acrylic over the whole window rectangle.
@@ -637,16 +663,17 @@ fn glass_surface(dev: &'static Dev, hwnd: HWND, blur: bool, shaped: bool) -> Opt
         match Backdrop::new(hwnd) {
             Ok(b) => {
                 GLASS_FAILS.store(0, Ordering::SeqCst);
+                GLASS_WORKED.store(true, Ordering::SeqCst);
                 surf.glass = Some(b);
                 if !SAID.swap(true, Ordering::SeqCst) {
                     taskbar::log("glass: backdrop visual (blur shaped like the glass)");
                 }
             }
             Err(e) => {
-                // one failure (windows made and gone quickly) is not the end of the shaped glass: only three in a
-                // row turn to DWM's acrylic for good
+                // On Windows 10 (where backdrop never worked), three consecutive failures switch to DWM acrylic
+                // for good. Once backdrop has worked on this PC, transient failures only fall back for that window.
                 let n = GLASS_FAILS.fetch_add(1, Ordering::SeqCst) + 1;
-                if n >= 3 {
+                if n >= 3 && !GLASS_WORKED.load(Ordering::SeqCst) {
                     HOST_GLASS.store(false, Ordering::SeqCst);
                     taskbar::log(&format!("glass: no backdrop visual ({}), {n} times; DWM acrylic from now on", e.message()));
                 } else {
@@ -661,13 +688,25 @@ fn glass_surface(dev: &'static Dev, hwnd: HWND, blur: bool, shaped: bool) -> Opt
     Some(surf)
 }
 
+/// Tear down WinRT Backdrop and DirectComposition targets BEFORE destroying the HWND, so DWM releases
+/// DesktopWindowTarget cleanly and rapid rebuilds never fail Backdrop::new.
+fn destroy_surface(mut surf: Surface) {
+    let hwnd = surf.hwnd;
+    surf.glass = None;
+    surf.swap = None;
+    drop(surf);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
 fn destroy_panel(p: Panel) {
     unsafe {
         for th in p.thumbs {
             let _ = windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail(th);
         }
-        let _ = DestroyWindow(p.surf.hwnd);
     }
+    destroy_surface(p.surf);
 }
 
 /// Bring a page to the front with the keyboard focus, also when another app holds the foreground (the Win key
@@ -804,9 +843,7 @@ impl App {
         winlist::clear_min_rects();
         for b in self.bars.drain(..) {
             for w in [b.magwin, b.shade].into_iter().flatten() {
-                unsafe {
-                    let _ = DestroyWindow(w.surf.hwnd);
-                }
+                destroy_surface(w.surf);
             }
             if let Some(f) = b.fill {
                 crate::fill::forget(HWND(f as *mut _));
@@ -816,9 +853,7 @@ impl App {
             }
             for i in b.isl {
                 dnd::revoke(i.surf.hwnd);
-                unsafe {
-                    let _ = DestroyWindow(i.surf.hwnd);
-                }
+                destroy_surface(i.surf);
             }
         }
     }
@@ -895,6 +930,7 @@ impl App {
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
+        let mut reqs: Vec<FillReq> = vec![];
         for (i, b) in self.bars.iter_mut().enumerate() {
             let want = px[i].filter(|_| b.maxed && !b.hidden_for_fullscreen);
             match want {
@@ -904,14 +940,12 @@ impl App {
                         b.fill_new = true;
                     }
                     let Some(h) = b.fill.map(|f| HWND(f as *mut _)) else { continue };
-                    // the app's lowest rows are read from the screen: not while something of ours lies over them (a
-                    // page, a menu, a preview or the grown icons while the pointer is at the bar)
+                    // the app's lowest rows are read and blurred off the UI thread: not while something of ours lies
+                    // over them (a page, a menu, a preview or the grown icons while the pointer is at the bar)
                     let r = b.mon.rect;
                     let near = pt.x >= r.left && pt.x < r.right && pt.y >= r.bottom - 3 * px && pt.y < r.bottom;
                     if (!panel_open && !near) || !crate::fill::has_picture(h) {
-                        if let Some(band) = crate::fill::capture(r, px) {
-                            crate::fill::set_band(h, band, (r.right - r.left, px));
-                        }
+                        reqs.push((h.0 as isize, r, px));
                     }
                     if b.fill_new {
                         b.fill_new = false;
@@ -935,15 +969,17 @@ impl App {
                 }
             }
         }
-        // the strip follows the app: read again a few times a second while a strip shows (a small read; drawn
-        // again only when the app's lowest rows changed)
+        if !reqs.is_empty() {
+            let _ = self.fill_tx.send(reqs);
+        }
+        // the strip follows the app: read again every 500 ms on the fill worker while a strip shows
         let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
         let any = self.bars.iter().any(|b| b.fill.is_some());
-        if any != self.fill_timer {
+        if !main.0.is_null() && any != self.fill_timer {
             self.fill_timer = any;
             unsafe {
                 if any {
-                    SetTimer(Some(main), T_FILL, 280, None);
+                    SetTimer(Some(main), T_FILL, 500, None);
                 } else {
                     let _ = KillTimer(Some(main), T_FILL);
                 }
@@ -1029,9 +1065,7 @@ impl App {
         while b.isl.len() > pills.len() {
             if let Some(i) = b.isl.pop() {
                 dnd::revoke(i.surf.hwnd);
-                unsafe {
-                    let _ = DestroyWindow(i.surf.hwnd);
-                }
+                destroy_surface(i.surf);
             }
         }
         // only a new window changes the stacking order. A window that moves or grows keeps its place: putting
@@ -1040,7 +1074,12 @@ impl App {
         let mut restack = false;
         while b.isl.len() < pills.len() {
             let Some(hwnd) = create_window(BAR_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, 0, 0, 1, 1) else { break };
-            let Some(surf) = glass_surface(self.dev, hwnd, blur, true) else { break };
+            let Some(surf) = glass_surface(self.dev, hwnd, blur, true) else {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                break;
+            };
             dnd::register(hwnd);
             b.isl.push(Island { surf, rect: R::default(), rgn: None });
             restack = true;
@@ -1143,6 +1182,10 @@ impl App {
                     if let Some(surf) = surface(self.dev, hwnd, 1, 1) {
                         b.shade = Some(Island { surf, rect: R::default(), rgn: None });
                         restack = true;
+                    } else {
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
                     }
                 }
             }
@@ -1258,6 +1301,10 @@ impl App {
                 if let Some(hwnd) = create_window(MAG_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, 0, 0, 1, 1) {
                     if let Some(surf) = surface(self.dev, hwnd, 1, 1) {
                         b.magwin = Some(Island { surf, rect: R::default(), rgn: None });
+                    } else {
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
                     }
                 }
             }
@@ -2160,8 +2207,9 @@ impl App {
                 let _ = self.q_tx.send(QJob::Load(self.m.qpage, false));
             }
         }
-        let smp = self.meter.refresh(self.m.cfg.meter_gpu).clone();
-        self.m.push_meter(smp);
+        let c = &self.m.cfg;
+        METER_ACTIVE.store(c.meter || c.meter_cpu || c.meter_ram || c.meter_gpu, Ordering::SeqCst);
+        METER_GPU.store(c.meter_gpu, Ordering::SeqCst);
         self.m.clock = datetime::now();
         if let Ok(mut a) = self.acts.lock() {
             a.expire(std::time::Instant::now());
@@ -2290,11 +2338,11 @@ impl App {
         }
         if changed {
             self.fold_check();
+            self.fill_sync();
             for i in 0..self.bars.len() {
                 self.paint_bar(i);
             }
         }
-        self.fill_sync();
     }
 
     /// The bar an island window belongs to, and the island's offset (strip coordinates).
@@ -4339,7 +4387,6 @@ impl App {
             }
             14 => {
                 c.magnify = !c.magnify;
-                rebuild = true;
             }
             35 => {
                 // one bar along the bottom (islands dragged elsewhere come down into it; their places are kept for
@@ -4349,7 +4396,6 @@ impl App {
             }
             36 => {
                 c.apps_left = v == 1;
-                rebuild = true;
             }
             // island places: back to the usual ones
             37 => {
@@ -4383,6 +4429,8 @@ impl App {
             _ => {}
         }
         c.save();
+        METER_ACTIVE.store(c.meter || c.meter_cpu || c.meter_ram || c.meter_gpu, Ordering::SeqCst);
+        METER_GPU.store(c.meter_gpu, Ordering::SeqCst);
         if leave_ws {
             self.show_all_workspaces();
             self.m.ws.merge_all();
@@ -5845,18 +5893,19 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             a.open_panel(PanelKind::Settings, bar);
         })
         .is_some(),
-        WM_DISPLAYCHANGE | WM_DPICHANGED => with_app(|a| {
+        WM_DISPLAYCHANGE | WM_DPICHANGED if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) => with_app(|a| {
             a.close_panel();
-            a.build_bars();
-            a.paint_all();
+            a.request_rebuild();
         })
         .is_some(),
         // every top-level window gets the broadcast: only the hidden main window acts, and the status (~115 ms)
-        // is read on a worker
+        // is read on a worker; SPI_SETWORKAREA never changes theme/wifi/volume/brightness, so skip it
         WM_SETTINGCHANGE if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) => {
-            // a theme change sends a burst: read the status once, 300 ms after the last one
-            unsafe {
-                SetTimer(Some(h), T_SETTING, 300, None);
+            if wp.0 != SPI_SETWORKAREA.0 as usize {
+                // a theme change sends a burst: read the status once, 300 ms after the last one
+                unsafe {
+                    SetTimer(Some(h), T_SETTING, 300, None);
+                }
             }
             true
         }
@@ -5883,6 +5932,13 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_TIMER if wp.0 == T_LANG => with_app(|a| a.refresh_lang()).is_some(),
         WM_TIMER if wp.0 == T_FOLD => with_app(|a| a.fold_check()).is_some(),
         WM_TIMER if wp.0 == T_FILL => with_app(|a| a.fill_sync()).is_some(),
+        WM_TIMER if wp.0 == T_ANNOUNCE => {
+            unsafe {
+                let _ = KillTimer(Some(h), T_ANNOUNCE);
+            }
+            let _ = tray::announce(Mode::Apply);
+            true
+        }
         WM_TIMER if wp.0 == T_REBUILD => with_app(|a| {
             unsafe {
                 let _ = KillTimer(Some(h), T_REBUILD);
@@ -6265,23 +6321,57 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             a.paint_all();
         })
         .is_some(),
-        WM_WINS => with_app(|a| {
-            a.m.windows = winlist::windows();
-            if a.m.cfg.left == 1 {
-                a.m.windows.retain(|w| rtbcore::vdesk::on_current(w.hwnd));
+        WM_TRAY => {
+            TRAY_PENDING.store(false, Ordering::SeqCst);
+            with_app(|a| {
+                if a.tray_on {
+                    a.m.tray = tray::icons();
+                    for i in 0..a.bars.len() {
+                        a.paint_bar(i);
+                    }
+                    if a.kind() == Some(PanelKind::Tray) {
+                        a.paint_panel();
+                    }
+                }
+            })
+            .is_some()
+        }
+        WM_FILL_READY => {
+            let ready: Vec<FillDone> = FILL_SLOT.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+            for (hw, band, pic, size) in ready {
+                let fh = HWND(hw as *mut _);
+                if unsafe { IsWindow(Some(fh)).as_bool() } {
+                    crate::fill::set_rendered(fh, band, pic, size);
+                }
             }
-            let visible: Vec<isize> = a.m.windows.iter().map(|w| w.hwnd).collect();
-            a.m.ws.sync(&visible, |h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
-            a.m.fg = unsafe { GetForegroundWindow().0 as isize };
-            // a new app in front, or the shell's language event: the mark follows at once
-            a.refresh_lang();
-            a.check_fullscreen();
-            a.check_maximized();
-            for i in 0..a.bars.len() {
-                a.paint_bar(i);
+            true
+        }
+        WM_METER => with_app(|a| {
+            if let Some(smp) = a.meter_slot.lock().ok().and_then(|mut s| s.take()) {
+                a.m.push_meter(smp);
             }
         })
         .is_some(),
+        WM_WINS => {
+            WINS_PENDING.store(false, Ordering::SeqCst);
+            with_app(|a| {
+                a.m.windows = winlist::windows();
+                if a.m.cfg.left == 1 {
+                    a.m.windows.retain(|w| rtbcore::vdesk::on_current(w.hwnd));
+                }
+                let visible: Vec<isize> = a.m.windows.iter().map(|w| w.hwnd).collect();
+                a.m.ws.sync(&visible, |h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
+                a.m.fg = unsafe { GetForegroundWindow().0 as isize };
+                // a new app in front, or the shell's language event: the mark follows at once
+                a.refresh_lang();
+                a.check_fullscreen();
+                a.check_maximized();
+                for i in 0..a.bars.len() {
+                    a.paint_bar(i);
+                }
+            })
+            .is_some()
+        }
         _ => false,
     };
     if handled && !matches!(m, WM_DISPLAYCHANGE | WM_SETTINGCHANGE) {
@@ -6300,13 +6390,27 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             false
         }
         WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-            // which window took the focus: written down, so "it closed by itself" can be traced
+            // Only the active open panel reacts: a closing or replaced panel disabled by close_panel()
+            // receives WA_INACTIVE with lp=0 and must NOT log or re-post WM_CLOSE.
+            let state = with_app(|a| a.panel.as_ref().filter(|p| p.surf.hwnd == h).map(|p| p.born.elapsed().as_millis()));
+            if matches!(state, Some(None)) {
+                return LRESULT(0);
+            }
             let other = HWND(lp.0 as *mut _);
             let mut pid = 0u32;
-            unsafe { GetWindowThreadProcessId(other, Some(&mut pid)) };
-            let who = format!("page lost the focus to {} ({})", util::class_name(other), util::process_path(pid));
-            taskbar::log(&who);
+            if !other.0.is_null() {
+                unsafe { GetWindowThreadProcessId(other, Some(&mut pid)) };
+            }
+            // Panel-to-panel handoff inside our own process, or transient null handoff within 80 ms of opening
+            if pid == std::process::id() && util::class_name(other) == PANEL_CLASS {
+                return LRESULT(0);
+            }
+            if other.0.is_null() && matches!(state, Some(Some(ms)) if ms < 80) {
+                return LRESULT(0);
+            }
             if std::env::var("RTB_SELFTEST").is_ok() {
+                let who = format!("page lost the focus to {} ({})", util::class_name(other), util::process_path(pid));
+                taskbar::log(&who);
                 selftest_log(&who);
             }
             // closing later (destroying inside WM_ACTIVATE is unsafe); no app borrow here, so a deactivate that
@@ -6986,9 +7090,80 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     cfg.blur = blur_now(cfg.transp);
     let mut m = Model::new(cfg);
     m.standalone = standalone;
-    m.status = read_status();
+    // Fast theme/language seed on UI thread (< 2 ms); full COM/WMI/WinRT status runs immediately on the status worker
+    m.status.dark = settings::dark_mode().0;
+    m.status.accent = settings::windows_accent();
+    m.status.kb_mark = settings::keyboard_language().1;
     m.searches = load_searches();
+    METER_ACTIVE.store(m.cfg.meter || m.cfg.meter_cpu || m.cfg.meter_ram || m.cfg.meter_gpu, Ordering::SeqCst);
+    METER_GPU.store(m.cfg.meter_gpu, Ordering::SeqCst);
+    // a hidden top-level window owns the timers and gets broadcasts (display and setting changes)
+    // created BEFORE build_bars() so MAIN_HWND is valid for every timer and worker from the very first frame
+    let run_name = LAUNCH.get().map(|l| l.1.clone()).unwrap_or_else(|| rtbcore::onoff::DEFAULT_RUN_NAME.to_string());
+    let main = unsafe {
+        let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
+        let cls = util::wide(MAIN_CLASS);
+        let title = util::wide(&rtbcore::onoff::main_title(&run_name));
+        CreateWindowExW(WS_EX_TOOLWINDOW, PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?
+    };
+    MAIN_HWND.store(main.0 as isize, Ordering::SeqCst);
+    let post = |msg: u32| {
+        let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        unsafe {
+            let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));
+        }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
     let recent_slot = Arc::new(Mutex::new(None));
+    // background fill-strip worker: captures and blurs off the UI thread (latest request wins)
+    let (fill_tx, fill_rx) = std::sync::mpsc::channel::<Vec<FillReq>>();
+    {
+        std::thread::spawn(move || {
+            while let Ok(mut reqs) = fill_rx.recv() {
+                while let Ok(newer) = fill_rx.try_recv() {
+                    reqs = newer;
+                }
+                let mut done: Vec<FillDone> = vec![];
+                for (hw, r, px) in reqs {
+                    let size = (r.right - r.left, px);
+                    if let Some(band) = crate::fill::capture(r, px) {
+                        if !crate::fill::unchanged(HWND(hw as *mut _), &band, size) {
+                            let pic = crate::fill::render(&band, size.0 as usize, size.1 as usize);
+                            done.push((hw, band, pic, size));
+                        }
+                    }
+                }
+                if !done.is_empty() {
+                    if let Ok(mut slot) = FILL_SLOT.lock() {
+                        *slot = done;
+                    }
+                    let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                    unsafe {
+                        let _ = PostMessageW(Some(h), WM_FILL_READY, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        });
+    }
+    // background live meter worker: keeps GetIfTable2 and PDH GPU counters off the UI thread
+    let meter_slot: Arc<Mutex<Option<meter::Sample>>> = Arc::new(Mutex::new(None));
+    {
+        let slot = meter_slot.clone();
+        let stop_m = stop.clone();
+        std::thread::spawn(move || {
+            let mut mt = meter::Meter::new();
+            while !stop_m.load(Ordering::SeqCst) {
+                if METER_ACTIVE.load(Ordering::SeqCst) {
+                    let smp = mt.refresh(METER_GPU.load(Ordering::SeqCst)).clone();
+                    if let Ok(mut s) = slot.lock() {
+                        *s = Some(smp);
+                    }
+                    post(WM_METER);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+    }
     // the file search worker: only the newest request is run
     let files_slot: Arc<Mutex<Option<(u64, Result<(u32, Vec<search::Hit>), String>)>>> = Arc::new(Mutex::new(None));
     let (files_tx, files_rx) = std::sync::mpsc::channel::<(u64, String, usize)>();
@@ -7021,40 +7196,26 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let slot = q_slot.clone();
         std::thread::spawn(move || q_worker(q_rx, slot));
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, meter: meter::Meter::new(), last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot: Arc::new(Mutex::new(vec![])), fill_tx, meter_slot, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
         let _ = &a.last_minute;
     });
-    // a hidden top-level window owns the timers and gets broadcasts (display and setting changes)
-    // its title carries the run name: `rtb quit --run-name` and --settings reach only this bar (a test copy never
-    // touches the real one)
-    let run_name = LAUNCH.get().map(|l| l.1.clone()).unwrap_or_else(|| rtbcore::onoff::DEFAULT_RUN_NAME.to_string());
-    let main = unsafe {
-        let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
-        let cls = util::wide(MAIN_CLASS);
-        let title = util::wide(&rtbcore::onoff::main_title(&run_name));
-        CreateWindowExW(WS_EX_TOOLWINDOW, PCWSTR(cls.as_ptr()), PCWSTR(title.as_ptr()), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?
-    };
-    MAIN_HWND.store(main.0 as isize, Ordering::SeqCst);
-    let post = |msg: u32| {
-        let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
-        unsafe {
-            let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));
-        }
-    };
 
-    // tray icons of other apps: only while we replace Explorer's taskbar
+    // tray icons of other apps: only while we replace Explorer's taskbar; announce runs on T_ANNOUNCE once the
+    // message loop is pumping (avoids a 2 s SHAppBarMessage deadlock on startup)
+    let mut need_announce = false;
     if let Some(t) = &target {
         let real = t.is_real();
-        let _ = tray::start(real, move || post(WM_STATUS));
-        if real {
-            let _ = tray::announce(Mode::Apply);
-        }
+        let _ = tray::start(real, move || {
+            if !TRAY_PENDING.swap(true, Ordering::SeqCst) {
+                post(WM_TRAY);
+            }
+        });
+        need_announce = real;
     }
     // apps (about 250 ms) and status on workers
-    let stop = Arc::new(AtomicBool::new(false));
     {
         let slot = apps_slot.clone();
         std::thread::spawn(move || {
@@ -7067,12 +7228,10 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let stop2 = stop.clone();
         std::thread::spawn(move || {
             let _c = util::Com::init();
-            // a full read every 15 s, or every 3 s while Quick Settings shows it all; the quick part every 3 s
+            // immediate initial full read, then a full read every 15 s (or every 3 s while Quick Settings is open)
             let mut last: Option<Status> = None;
             let mut n = 0u32;
             while !stop2.load(Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                n += 1;
                 let st = match &last {
                     Some(prev) if n % 5 != 0 && !crate::model::STATUS_FULL.load(Ordering::SeqCst) => crate::model::read_status_light(prev),
                     _ => read_status(),
@@ -7080,6 +7239,8 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
                 last = Some(st.clone());
                 *slot.lock().unwrap() = Some(st);
                 post(WM_STATUS);
+                n += 1;
+                std::thread::sleep(std::time::Duration::from_secs(3));
             }
         });
     }
@@ -7089,8 +7250,12 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let (store, stop3) = (acts.clone(), pipe_stop.clone());
         std::thread::spawn(move || progress::serve(store, stop3, move || post(WM_ACTS)))
     });
-    // windows: event hooks on this thread
-    let _ = winlist::start(move |_c| post(WM_WINS));
+    // windows: event hooks on this thread (coalesced so WinEvent bursts never flood the queue)
+    let _ = winlist::start(move |_c| {
+        if !WINS_PENDING.swap(true, Ordering::SeqCst) {
+            post(WM_WINS);
+        }
+    });
     // Windows' virtual desktops: told at once when one is added, closed, renamed or switched
     rtbcore::vdesk::watch(move || post(WM_VDESK));
     with_app(|a| {
@@ -7099,6 +7264,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         a.m.windows = winlist::windows();
         a.m.fg = unsafe { GetForegroundWindow().0 as isize };
         a.tick();
+        a.fill_sync();
     });
     let hook = if win_key { winkey::start_thread(main, WM_WINKEY) } else { None };
     if standalone {
@@ -7107,6 +7273,9 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     unsafe {
         SetTimer(Some(main), T_TICK, 1000, None);
         SetTimer(Some(main), T_LANG, 100, None);
+        if need_announce {
+            SetTimer(Some(main), T_ANNOUNCE, 250, None);
+        }
         if let Some(sec) = quit_after {
             SetTimer(Some(main), T_QUIT, (sec * 1000) as u32, None);
         }

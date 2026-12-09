@@ -186,10 +186,14 @@ pub fn has_picture(h: HWND) -> bool {
     STRIPS.lock().ok().is_some_and(|g| g.as_ref().is_some_and(|m| m.contains_key(&(h.0 as isize))))
 }
 
-/// The app's rows as read now, for a strip window of `size`: drawn again only when they changed (or the size did).
-/// The first picture fades in (160 ms). True when the strip was drawn again.
-pub fn set_band(h: HWND, band: Band, size: (i32, i32)) -> bool {
-    if size.0 <= 0 || size.1 <= 0 {
+/// True when `h` already holds a rendered strip of `size` whose captured band matches `band`.
+pub fn unchanged(h: HWND, band: &Band, size: (i32, i32)) -> bool {
+    STRIPS.lock().ok().is_some_and(|g| g.as_ref().and_then(|m| m.get(&(h.0 as isize))).is_some_and(|s| s.size == size && s.band.close_to(band)))
+}
+
+/// Apply an already-rendered picture (produced off the UI thread) to strip window `h`.
+pub fn set_rendered(h: HWND, band: Band, pic: Vec<u8>, size: (i32, i32)) -> bool {
+    if size.0 <= 0 || size.1 <= 0 || pic.len() != size.0 as usize * size.1 as usize * 4 {
         return false;
     }
     let first;
@@ -197,21 +201,30 @@ pub fn set_band(h: HWND, band: Band, size: (i32, i32)) -> bool {
         let Ok(mut g) = STRIPS.lock() else { return false };
         let map = g.get_or_insert_with(HashMap::new);
         let k = h.0 as isize;
-        if map.get(&k).is_some_and(|s| s.size == size && s.band.close_to(&band)) {
-            return false;
-        }
         first = !map.contains_key(&k);
-        let pic = render(&band, size.0 as usize, size.1 as usize);
         let alpha = map.get(&k).map(|s| s.alpha).unwrap_or(0);
         map.insert(k, Strip { band, pic, size, alpha });
     }
     unsafe {
-        let _ = InvalidateRect(Some(h), None, false);
-        if first {
-            SetTimer(Some(h), T_FADE, 16, None);
+        if IsWindow(Some(h)).as_bool() {
+            let _ = InvalidateRect(Some(h), None, false);
+            if first {
+                SetTimer(Some(h), T_FADE, 16, None);
+            }
         }
     }
     true
+}
+
+/// The app's rows as read now, for a strip window of `size`: drawn again only when they changed (or the size did).
+/// The first picture fades in (160 ms). True when the strip was drawn again.
+#[allow(dead_code)]
+pub fn set_band(h: HWND, band: Band, size: (i32, i32)) -> bool {
+    if size.0 <= 0 || size.1 <= 0 || unchanged(h, &band, size) {
+        return false;
+    }
+    let pic = render(&band, size.0 as usize, size.1 as usize);
+    set_rendered(h, band, pic, size)
 }
 
 pub fn forget(h: HWND) {

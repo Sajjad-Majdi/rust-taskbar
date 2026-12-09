@@ -195,10 +195,12 @@ type SetOverlayFn = unsafe extern "system" fn(GUID) -> u32;
 
 fn powrprof_fn(name: &[u8]) -> Option<unsafe extern "system" fn() -> isize> {
     use windows::Win32::System::LibraryLoader::*;
-    unsafe {
-        let lib = LoadLibraryW(windows::core::w!("powrprof.dll")).ok()?;
-        GetProcAddress(lib, windows::core::PCSTR(name.as_ptr()))
+    static LIB: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let h = *LIB.get_or_init(|| unsafe { LoadLibraryW(windows::core::w!("powrprof.dll")).map(|m| m.0 as isize).unwrap_or(0) });
+    if h == 0 {
+        return None;
     }
+    unsafe { GetProcAddress(windows::Win32::Foundation::HMODULE(h as *mut _), windows::core::PCSTR(name.as_ptr())) }
 }
 
 fn power_mode_state() -> Option<u8> {

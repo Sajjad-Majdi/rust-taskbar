@@ -564,6 +564,26 @@ fn windscribe_cli(args: &[&str], wait_s: u64) -> Res<String> {
     Ok(out)
 }
 
+/// Parse `windscribe-cli status` output (handles both older `Login state`/`Connect state:` and newer `Login:`/`Connection:`).
+pub fn windscribe_ready(out: &str) -> bool {
+    out.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("Login state") || t.starts_with("Login:") || t.starts_with("Connect state") || t.starts_with("Connection:")
+    })
+}
+
+pub fn windscribe_connected(out: &str) -> bool {
+    out.lines().any(|l| {
+        let t = l.trim_start();
+        if let Some(rest) = t.strip_prefix("Connect state:").or_else(|| t.strip_prefix("Connection:")) {
+            let v = rest.trim();
+            v.starts_with("Connected") && !v.starts_with("Disconnected")
+        } else {
+            false
+        }
+    })
+}
+
 /// Connect or disconnect Windscribe in the background (its window stays closed). Windscribe itself is started
 /// first when it is not running.
 fn set_windscribe(on: bool, mode: Mode) -> Res<Value> {
@@ -580,7 +600,7 @@ fn set_windscribe(on: bool, mode: Mode) -> Res<Value> {
         // the CLI talks to the running app
         for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_millis(250));
-            if windscribe_cli(&["status"], 5).is_ok_and(|s| s.contains("Login state")) {
+            if windscribe_cli(&["status"], 5).is_ok_and(|s| windscribe_ready(&s)) {
                 break;
             }
         }
@@ -590,7 +610,7 @@ fn set_windscribe(on: bool, mode: Mode) -> Res<Value> {
     let mut connected = !on;
     for _ in 0..15 {
         let st = windscribe_cli(&["status"], 8).unwrap_or_default();
-        connected = st.lines().any(|l| l.trim_start().starts_with("Connect state:") && l.contains("Connected"));
+        connected = windscribe_connected(&st);
         if connected == on {
             break;
         }
@@ -1186,12 +1206,24 @@ mod tests {
         assert!(!Proxy::default().on());
     }
     #[test]
+    fn windscribe_status_parser_handles_old_and_new_cli() {
+        let old_on = "Login state: Logged in\nConnect state: Connected: Best Location\n";
+        let old_off = "Login state: Logged in\nConnect state: Disconnected\n";
+        let new_on = "Login:       Logged in\nConnection:  Connected to Seattle - Cobain\n";
+        let new_off = "Login:       Logged in\nConnection:  Disconnected\n";
+        assert!(windscribe_ready(old_on) && windscribe_connected(old_on));
+        assert!(windscribe_ready(old_off) && !windscribe_connected(old_off));
+        assert!(windscribe_ready(new_on) && windscribe_connected(new_on));
+        assert!(windscribe_ready(new_off) && !windscribe_connected(new_off));
+        assert!(!windscribe_ready("") && !windscribe_connected(""));
+    }
+    #[test]
     fn windscribe_status_is_read_without_a_window() {
         // read only: `status` never connects
         if std::path::Path::new(WINDSCRIBE_DIR).join("windscribe-cli.exe").is_file() && !running(&["windscribe.exe"]).is_empty() {
             let t0 = std::time::Instant::now();
             let out = windscribe_cli(&["status"], 15).unwrap();
-            assert!(out.contains("Connect state"), "{out}");
+            assert!(windscribe_ready(&out), "{out}");
             assert!(t0.elapsed().as_secs() < 15);
         }
     }

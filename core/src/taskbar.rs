@@ -397,8 +397,32 @@ fn refit_maximized(areas: &[RECT]) {
     }
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+pub fn is_recent_ms(last: u64, now: u64, window: u64) -> bool {
+    last != 0 && now >= last && now.saturating_sub(last) <= window
+}
+
+/// Real Windows PIDs are multiples of 4 well below 0x4000_0000; NTSTATUS error codes like 0xC0000142
+/// (STATUS_DLL_INIT_FAILED) or STILL_ACTIVE (259) are never valid guard PIDs.
+pub fn valid_guard_pid(code: u32) -> bool {
+    code >= 4 && code < 0x4000_0000 && code != 259
+}
+
+static LAST_SELF_WORKAREA_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SELF_ANNOUNCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Mark that we are about to broadcast TaskbarCreated ourselves (from `tray::announce`), so `owner_proc`
+/// ignores our own broadcast instead of re-running `hide()` and deadlocking on `SHAppBarMessage`.
+pub fn mark_self_announce() {
+    SELF_ANNOUNCE_MS.store(now_ms(), Ordering::SeqCst);
+}
+
 fn set_work_area(r: &RECT) -> Res<()> {
     use windows::Win32::UI::WindowsAndMessaging::{SPI_SETWORKAREA, SPIF_SENDCHANGE, SystemParametersInfoW};
+    LAST_SELF_WORKAREA_MS.store(now_ms(), Ordering::SeqCst);
     let mut rr = *r;
     unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut rr as *mut _ as *mut _), SPIF_SENDCHANGE) }.map_err(|e| format!("SPI_SETWORKAREA: {}", e.message()))
 }
@@ -818,8 +842,8 @@ pub fn spawn_guard(t: &Target, owner_pid: u32) -> Res<u32> {
         let mut code = 0u32;
         let _ = GetExitCodeProcess(pi.hProcess, &mut code);
         let _ = CloseHandle(pi.hProcess);
-        if w != WAIT_OBJECT_0 || code == 0 || code == 259 {
-            return Err("the guard did not start".into());
+        if w != WAIT_OBJECT_0 || !valid_guard_pid(code) || !process_alive(code) {
+            return Err(format!("the guard did not start (exit {code:#x})"));
         }
         Ok(code)
     }
@@ -887,13 +911,14 @@ static GUARD_ON: AtomicBool = AtomicBool::new(true);
 static OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
 static REHIDES: AtomicU32 = AtomicU32::new(0);
 static WORKAREA_FIXES: Mutex<Vec<Instant>> = Mutex::new(vec![]);
+static GUARD_RESPAWNS: Mutex<Vec<Instant>> = Mutex::new(vec![]);
 
 fn owner_target() -> Option<Target> {
     OWNER_TARGET.lock().ok()?.clone()
 }
 
 fn start_guard_watch(t: &Target) {
-    if !GUARD_ON.load(Ordering::SeqCst) {
+    if !GUARD_ON.load(Ordering::SeqCst) || QUITTING.load(Ordering::SeqCst) || SESSION_KEPT.load(Ordering::SeqCst) || session_ending() {
         return;
     }
     match spawn_guard(t, std::process::id()) {
@@ -925,19 +950,26 @@ fn rehide(t: &Target) {
 }
 
 /// Windows 11 sometimes puts the whole monitor back as the work area without a message we receive (0.4.18 on
-/// Sajjad's PC). Every 2 s, a cheap compare; a difference goes through fix_work_area (at most 10 writes a minute).
+/// Sajjad's PC). Every 2 s (backing off to 15 s if Explorer keeps reverting), a cheap compare; a difference goes
+/// through fix_work_area (at most 10 writes a minute) so a fight with Explorer never turns into a 2 s flicker loop.
 fn work_check(t: &Target) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if !t.is_real() {
+        return;
+    }
+    let recent_fixes = WORKAREA_FIXES.lock().map(|mut v| {
+        v.retain(|t0| t0.elapsed() < Duration::from_secs(60));
+        v.len()
+    }).unwrap_or(0);
+    let interval = if recent_fixes >= 4 { Duration::from_secs(15) } else { Duration::from_secs(2) };
     let Ok(mut l) = LAST.lock() else { return };
-    if l.is_some_and(|t0| t0.elapsed() < Duration::from_secs(2)) || !t.is_real() {
+    if l.is_some_and(|t0| t0.elapsed() < interval) {
         return;
     }
     *l = Some(Instant::now());
     drop(l);
     let reserve = RESERVE.lock().map(|g| g.clone()).unwrap_or_default();
     if monitors::list().iter().any(|m| !rect_eq(&m.work, &work_for(&m.rect, &reserve))) {
-        // Explorer (its taskbar hidden, auto-hide on) puts the whole monitor back every few seconds: put ours back
-        // each time; this check itself runs at most every 2 s, so it can never become a busy loop. Logged once a minute.
         static SAID: Mutex<Option<Instant>> = Mutex::new(None);
         if let Ok(mut s) = SAID.lock() {
             if s.is_none_or(|t0| t0.elapsed() > Duration::from_secs(60)) {
@@ -945,14 +977,7 @@ fn work_check(t: &Target) {
                 log("work area: changed from outside; put back (logged once a minute)");
             }
         }
-        let mut st = State::load(t);
-        if st.hidden {
-            let changed = apply_full_work_area(t, &mut st);
-            if !changed.is_empty() {
-                let _ = st.save(t);
-                refit_maximized(&changed);
-            }
-        }
+        fix_work_area(t);
     }
 }
 
@@ -1007,6 +1032,10 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
     unsafe {
         let tc = MSG_TASKBAR_CREATED.load(Ordering::SeqCst);
         if m != 0 && m == tc {
+            if is_recent_ms(SELF_ANNOUNCE_MS.load(Ordering::SeqCst), now_ms(), 2500) {
+                log("owner: TaskbarCreated (self-announce ignored)");
+                return LRESULT(0);
+            }
             // Explorer (re)started and made a new taskbar: hide it now and once more a moment later
             if let Some(t) = owner_target() {
                 log("owner: TaskbarCreated");
@@ -1052,7 +1081,9 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 LRESULT(0)
             }
             WM_SETTINGCHANGE if wp.0 == SPI_SETWORKAREA.0 as usize => {
-                SetTimer(Some(h), T_WORKAREA, 150, None);
+                if !is_recent_ms(LAST_SELF_WORKAREA_MS.load(Ordering::SeqCst), now_ms(), 600) {
+                    SetTimer(Some(h), T_WORKAREA, 150, None);
+                }
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
@@ -1060,10 +1091,23 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 DefWindowProcW(h, m, wp, lp)
             }
             WM_GUARD_DIED => {
-                if !QUITTING.load(Ordering::SeqCst) {
-                    log(&format!("owner: guard {} ended, starting a new one", wp.0));
-                    if let Some(t) = owner_target() {
-                        start_guard_watch(&t);
+                if !QUITTING.load(Ordering::SeqCst) && !SESSION_KEPT.load(Ordering::SeqCst) && !session_ending() {
+                    let allow = GUARD_RESPAWNS.lock().map(|mut v| {
+                        v.retain(|t0| t0.elapsed() < Duration::from_secs(30));
+                        if v.len() >= 3 {
+                            false
+                        } else {
+                            v.push(Instant::now());
+                            true
+                        }
+                    }).unwrap_or(false);
+                    if allow {
+                        log(&format!("owner: guard {} ended, starting a new one", wp.0));
+                        if let Some(t) = owner_target() {
+                            start_guard_watch(&t);
+                        }
+                    } else {
+                        log(&format!("owner: guard {} ended repeatedly; pausing respawns", wp.0));
                     }
                 }
                 LRESULT(0)
@@ -1278,5 +1322,17 @@ mod tests {
         // already right: nothing to do
         let mons = vec![(m1, r(0, 0, 1920, 1040))];
         assert!(restore_plan(&saved, &mons, &trays).is_empty());
+    }
+    #[test]
+    fn guard_pid_and_recent_window_checks() {
+        assert!(!valid_guard_pid(0));
+        assert!(!valid_guard_pid(259)); // STILL_ACTIVE
+        assert!(!valid_guard_pid(0xC000_0142)); // STATUS_DLL_INIT_FAILED
+        assert!(!valid_guard_pid(0xC000_0005)); // STATUS_ACCESS_VIOLATION
+        assert!(valid_guard_pid(12344));
+        assert!(!is_recent_ms(0, 1000, 2500));
+        assert!(is_recent_ms(1000, 1500, 2500));
+        assert!(!is_recent_ms(1000, 4000, 2500));
+        assert!(!is_recent_ms(2000, 1500, 2500));
     }
 }

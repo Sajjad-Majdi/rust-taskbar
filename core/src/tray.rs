@@ -216,13 +216,19 @@ fn explorer_tray(me: HWND) -> Option<HWND> {
     None
 }
 
+fn taskbar_created_msg() -> u32 {
+    static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) })
+}
+
 /// Is this a message for the Windows taskbar itself? Windows and other apps look the taskbar up with
 /// FindWindow("Shell_TrayWnd") each time, so while our host is first in Z order they reach us, not Explorer.
 /// Explorer's touchpad gesture code does it: three fingers down posts 0x579 (show desktop / bring the windows
 /// back) and asks 0x5C6 (is the desktop shown?); "minimize all" tools send WM_COMMAND 419. All of the taskbar's
-/// own messages are WM_COMMAND or WM_USER and above (ManagedShell passes on the same set).
+/// own messages are WM_COMMAND or WM_USER and above (ManagedShell passes on the same set), except our own
+/// TaskbarCreated broadcast which must never be echoed back to Explorer.
 pub fn for_explorer(m: u32) -> bool {
-    m == WM_COMMAND || m >= WM_USER
+    (m == WM_COMMAND || m >= WM_USER) && m != taskbar_created_msg()
 }
 
 /// Hand a taskbar message on to Explorer's tray the way it came: posted stays posted, sent waits for the answer
@@ -233,7 +239,7 @@ unsafe fn pass_on(me: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let how = InSendMessageEx(None);
         if how & (ISMEX_SEND | ISMEX_CALLBACK) != 0 && how & ISMEX_REPLIED == 0 {
             let mut r = 0usize;
-            SendMessageTimeoutW(ex, m, wp, lp, SMTO_ABORTIFHUNG, 500, Some(&mut r));
+            SendMessageTimeoutW(ex, m, wp, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, 120, Some(&mut r));
             return Some(LRESULT(r as isize));
         }
         if how & ISMEX_NOTIFY != 0 {
@@ -281,7 +287,7 @@ unsafe extern "system" fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
                 // Explorer keeps its own copy (so nothing is lost if the bar quits or crashes)
                 if let Some(ex) = explorer_tray(h) {
                     let mut r = 0usize;
-                    if SendMessageTimeoutW(ex, WM_COPYDATA, wp, lp, SMTO_ABORTIFHUNG, 500, Some(&mut r)).0 != 0 {
+                    if SendMessageTimeoutW(ex, WM_COPYDATA, wp, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, 120, Some(&mut r)).0 != 0 {
                         fwd_result = Some(r);
                     }
                 }
@@ -334,10 +340,15 @@ pub fn start(forward_to_explorer: bool, on_change: impl Fn() + 'static) -> Res<i
 }
 
 /// Keep our window first (call now and then from the bar; Explorer may raise its own).
+/// Only touches Z-order when FindWindow("Shell_TrayWnd") no longer resolves to us.
 pub fn keep_on_top() {
     if let Some((h, forward)) = HOST.with(|x| x.borrow().as_ref().map(|x| (x.hwnd, x.forward))) {
         unsafe {
-            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let cls = wide(TRAY_CLASS);
+            let first = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()).ok();
+            if first != Some(h) {
+                let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
         }
         if forward {
             copy_props(h);
@@ -350,8 +361,9 @@ pub fn announce(mode: Mode) -> Res<Value> {
     if mode == Mode::DryRun {
         return Ok(json!({"dry_run": true, "would": "broadcast TaskbarCreated"}));
     }
+    crate::taskbar::mark_self_announce();
     unsafe {
-        let m = RegisterWindowMessageW(windows::core::w!("TaskbarCreated"));
+        let m = taskbar_created_msg();
         let _ = PostMessageW(Some(HWND_BROADCAST), m, WPARAM(0), LPARAM(0));
     }
     Ok(json!({"announced": true}))

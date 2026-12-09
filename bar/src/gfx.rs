@@ -979,8 +979,7 @@ impl Backdrop {
         if want == self.last {
             return false;
         }
-        self.last = want;
-        let _ = (|| -> windows::core::Result<()> {
+        let ok = (|| -> windows::core::Result<()> {
             let Some((r, rad, op)) = want else { return self.vis.SetIsVisible(false) };
             self.vis.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
             self.vis.SetSize(Vector2 { X: r.w, Y: r.h })?;
@@ -994,7 +993,12 @@ impl Backdrop {
             self.vis.SetOpacity(op)?;
             self.vis.SetIsVisible(true)
         })();
-        true
+        if ok.is_ok() {
+            self.last = want;
+            true
+        } else {
+            false
+        }
     }
 
     /// Send the changes to DWM now. Call it right after the window's `present`, so the shape and the picture

@@ -820,8 +820,8 @@ fn draw_groups(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g: 
             let kx = format!("gi:{x}:x");
             let ky = format!("gi:{x}:y");
             let ex = m.fx.get(&kx, r0.x - col.x, 0.2);
-            let ey = m.fx.get(&ky, r0.y - area.y + m.sec_scroll, 0.2);
-            let r = R::new((col.x + ex).round(), (area.y + ey - m.sec_scroll).round(), r0.w, r0.h);
+            let ey = m.fx.get(&ky, r0.y - area.y, 0.2);
+            let r = R::new((col.x + ex).round(), (area.y + ey).round(), r0.w, r0.h);
             if r.b() < col.y || r.y > col.b() {
                 // not on screen: still in the arrows' list
                 if live {

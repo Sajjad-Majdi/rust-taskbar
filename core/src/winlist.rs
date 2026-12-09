@@ -351,6 +351,25 @@ fn recheck(h: HWND) {
     }
 }
 
+/// Cheap position-only recheck (for high-frequency EVENT_OBJECT_LOCATIONCHANGE during window drags):
+/// never calls cross-process WM_GETTEXT (`window_text`), only reads minimize/maximize/monitor state.
+fn recheck_pos(h: HWND) {
+    let key = h.0 as isize;
+    let Some(old) = TRACKER.with(|t| t.borrow().as_ref().and_then(|t| t.wins.get(&key).cloned())) else { return };
+    let minimized = unsafe { IsIconic(h).as_bool() };
+    let maximized = unsafe { IsZoomed(h).as_bool() };
+    let monitor = unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST).0 as isize };
+    if minimized != old.minimized || maximized != old.maximized || monitor != old.monitor {
+        let w = WinInfo { minimized, maximized, monitor, ..old };
+        TRACKER.with(|t| {
+            if let Some(t) = t.borrow_mut().as_mut() {
+                t.wins.insert(key, w.clone());
+            }
+        });
+        emit(Change::Updated(w));
+    }
+}
+
 fn set_attention(h: isize, on: bool) {
     let changed = TRACKER.with(|t| {
         let mut b = t.borrow_mut();
@@ -391,11 +410,8 @@ unsafe extern "system" fn win_event(_hk: HWINEVENTHOOK, ev: u32, h: HWND, id_obj
             emit(Change::Foreground(h.0 as isize));
         }
         EVENT_OBJECT_LOCATIONCHANGE => {
-            // frequent while dragging: only known windows, only a monitor or minimize change counts
-            let known = TRACKER.with(|t| t.borrow().as_ref().is_some_and(|t| t.wins.contains_key(&(h.0 as isize))));
-            if known {
-                recheck(h);
-            }
+            // frequent while dragging: only known windows, only minimize/maximize/monitor changes (no WM_GETTEXT)
+            recheck_pos(h);
         }
         _ => recheck(h),
     }

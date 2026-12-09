@@ -128,7 +128,7 @@ pub fn shell_icon(parsing_name: &str, size: u32) -> Option<Image> {
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wn.as_ptr()), None).ok()?;
         let f: IShellItemImageFactory = item.cast().ok()?;
         let bmp = f.GetImage(SIZE { cx: size as i32, cy: size as i32 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK).ok()?;
-        let img = hbitmap_to_image(bmp);
+        let img = hbitmap_to_image(bmp).map(Image::trim_excess_padding);
         let _ = DeleteObject(bmp.into());
         img
     }
@@ -204,6 +204,51 @@ pub fn hbitmap_to_image(bmp: HBITMAP) -> Option<Image> {
     }
 }
 
+impl Image {
+    /// Some shell/Office icons come back inside a large empty transparent border (< 68% filled), making them
+    /// look tiny beside normal icons. Crop only excessive transparent borders into a centred square with a small
+    /// margin; normal icons (>= 68% filled) are returned untouched.
+    pub fn trim_excess_padding(self) -> Image {
+        if self.w < 16 || self.h < 16 || self.px.len() != (self.w * self.h * 4) as usize {
+            return self;
+        }
+        let (w, h) = (self.w as usize, self.h as usize);
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+        for y in 0..h {
+            for x in 0..w {
+                if self.px[(y * w + x) * 4 + 3] >= 16 {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        if x0 > x1 || y0 > y1 {
+            return self;
+        }
+        let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
+        let content = bw.max(bh);
+        let canvas = w.max(h);
+        if content < 4 || content * 100 >= canvas * 68 {
+            return self;
+        }
+        let pad = (content / 16).max(1);
+        let side = (content + 2 * pad).min(w).min(h);
+        let cx = (x0 + x1) / 2;
+        let cy = (y0 + y1) / 2;
+        let sx = cx.saturating_sub(side / 2).min(w - side);
+        let sy = cy.saturating_sub(side / 2).min(h - side);
+        let mut out = vec![0u8; side * side * 4];
+        for row in 0..side {
+            let src = ((sy + row) * w + sx) * 4;
+            let dst = row * side * 4;
+            out[dst..dst + side * 4].copy_from_slice(&self.px[src..src + side * 4]);
+        }
+        Image { w: side as u32, h: side as u32, px: out }
+    }
+}
+
 /// Save as PNG with WIC (for probes and screenshots).
 pub fn save_png(img: &Image, path: &str) -> Res<()> {
     use windows::Win32::Graphics::Imaging::*;
@@ -258,5 +303,27 @@ mod glyph_tests {
         assert!(!img(&[[255, 255, 255, 255], [250, 250, 250, 255], [255, 255, 255, 255]]).is_light_glyph());
         // almost nothing drawn: left alone
         assert!(!img(&[[255, 255, 255, 255]]).is_light_glyph());
+    }
+    #[test]
+    fn excess_padding_trimmed_but_normal_icons_untouched() {
+        let mk = |size: u32, margin: u32| {
+            let mut px = vec![0u8; (size * size * 4) as usize];
+            for y in margin..(size - margin) {
+                for x in margin..(size - margin) {
+                    let i = ((y * size + x) * 4) as usize;
+                    px[i..i + 4].copy_from_slice(&[200, 100, 50, 255]);
+                }
+            }
+            Image { w: size, h: size, px }
+        };
+        // 64x64 with 20px border (24x24 glyph = 37.5%): cropped down cleanly
+        let padded = mk(64, 20).trim_excess_padding();
+        assert!(padded.w < 36 && padded.w == padded.h && padded.w >= 24);
+        // 64x64 with 4px border (56x56 glyph = 87.5%): left untouched
+        let normal = mk(64, 4).trim_excess_padding();
+        assert_eq!((normal.w, normal.h), (64, 64));
+        // empty transparent canvas: untouched, no panic
+        let empty = Image { w: 32, h: 32, px: vec![0u8; 32 * 32 * 4] }.trim_excess_padding();
+        assert_eq!((empty.w, empty.h), (32, 32));
     }
 }
