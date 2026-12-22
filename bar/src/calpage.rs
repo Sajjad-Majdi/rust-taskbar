@@ -71,8 +71,8 @@ pub fn draw_calendar(cv: &Canvas, t: &Theme, m: &Model, anchor: R, w: f32, h: f3
     let mut y = panel.y + pad;
     let (gy, gm, gd) = datetime::from_jalali(sy, sm, sd).unwrap_or((2026, 1, 1));
     let wd = datetime::weekday(gy, gm, gd);
-    let is_friday = wd == 4;
-    cv.text_font(&fa(sd), R::new(ix, y, 84.0 * s, head_h - 8.0 * s), Font::Fa, 46.0 * s, 600, Align::Left, if is_friday { t.danger } else { t.accent }, false);
+    let is_holiday = wd == 4 || occ.iter().any(|(_, h)| *h);
+    cv.text_font(&fa(sd), R::new(ix, y, 84.0 * s, head_h - 8.0 * s), Font::Fa, 46.0 * s, 600, Align::Left, if is_holiday { t.danger } else { t.accent }, false);
     let tx = ix + 90.0 * s;
     let tw = panel.r() - pad - tx;
     let jal = format!("{} {} {} {}", cal::WEEKDAYS_FA[wd], fa(sd), cal::JALALI_MONTHS[(sm - 1) as usize], fa(sy));
@@ -166,6 +166,16 @@ pub fn draw_calendar(cv: &Canvas, t: &Theme, m: &Model, anchor: R, w: f32, h: f3
         cv.text(label, r, 12.5 * s, 500, Align::Center, if hh == Hit::CalToday { t.accent } else { t.text2 });
         hits.push((r, hh));
         fx += lw + 4.0 * s;
+    }
+    if let Some(dnd) = m.status.dnd {
+        let dr = R::new(panel.r() - pad - 30.0 * s, fy + 2.0 * s, 30.0 * s, 30.0 * s);
+        if dnd {
+            cv.fill_round(dr, 9.0 * s, t.accent_soft);
+        } else if hov(Hit::CalDnd) {
+            cv.fill_round(dr, 9.0 * s, t.hover);
+        }
+        cv.glyph(0xE708, dr, 13.0 * s, if dnd { t.accent } else { t.text2 });
+        hits.push((dr, Hit::CalDnd));
     }
     (panel, hits)
 }

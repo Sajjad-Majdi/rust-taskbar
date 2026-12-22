@@ -1081,6 +1081,8 @@ pub enum EditField {
     /// Quick Settings Wi-Fi page: the security key / a hidden network's name
     WifiPass,
     WifiSsid,
+    /// Quick Settings Bluetooth page: pairing PIN
+    BtPin,
 }
 
 impl EditField {
@@ -1095,6 +1097,7 @@ impl EditField {
             EditField::WifiSsid => 32,
             EditField::WifiPass => 63,
             EditField::Key => 300,
+            EditField::BtPin => 16,
         }
     }
 }
@@ -1113,6 +1116,8 @@ pub enum QPage {
     Sound,
     Project,
     A11y,
+    /// Native Windows VPN profiles (RAS)
+    Vpn,
     /// the desktop background: picture or slideshow, fit, AI pictures (Sajjad 2026-11-28: its own page)
     Background,
     /// a new wallpaper made from a sentence (opened from the Background page; Sajjad 2026-11-28)
@@ -1387,15 +1392,23 @@ pub struct Status {
     pub online: bool,
     pub volume: u32,
     pub muted: bool,
+    pub mic_muted: Option<bool>,
     pub sound_device: String,
     pub battery: settings::Battery,
     pub dark: bool,
     pub accent: Option<u32>,
     pub brightness: Option<u32>,
     pub vpns: Vec<settings::Vpn>,
+    /// Native Windows built-in VPN profiles (RAS)
+    pub ras_vpns: Vec<rtbcore::rasvpn::RasProfile>,
     pub media: Option<media::Track>,
+    pub media_all: Vec<media::Track>,
+    /// Cached decoded album art for the active media track (key = "app|title|artist")
+    pub media_art: Option<(String, rtbcore::icons::Image)>,
     /// airplane mode, hotspot, energy saver, night light
     pub quick: rtbcore::quick::Quick,
+    /// Do Not Disturb / Focus Assist (synced with Windows via WNF)
+    pub dnd: Option<bool>,
 }
 
 /// Full read (about 100-150 ms; run off the UI thread, COM initialised).
@@ -1424,10 +1437,31 @@ pub fn read_status_light(prev: &Status) -> Status {
         battery: settings::battery(),
         dark: apps_dark,
         accent: settings::windows_accent(),
-        vpns: settings::vpns(),
+        dnd: rtbcore::dnd_focus::is_on(),
         light: true,
         ..prev.clone()
     }
+}
+
+static MEDIA_ART_CACHE: std::sync::Mutex<Option<(String, Option<rtbcore::icons::Image>)>> = std::sync::Mutex::new(None);
+
+fn load_media_art(tr: &media::Track) -> Option<(String, rtbcore::icons::Image)> {
+    if !tr.has_art || tr.title.is_empty() {
+        return None;
+    }
+    let key = crate::qextra::media_art_key(tr);
+    if let Ok(g) = MEDIA_ART_CACHE.lock() {
+        if let Some((k, img)) = g.as_ref() {
+            if k == &key {
+                return img.clone().map(|i| (key, i));
+            }
+        }
+    }
+    let img = media::art_for(Some(&tr.app)).ok().and_then(|b| rtbcore::icons::decode_bytes(&b, 100));
+    if let Ok(mut g) = MEDIA_ART_CACHE.lock() {
+        *g = Some((key.clone(), img.clone()));
+    }
+    img.map(|i| (key, i))
 }
 
 pub fn read_status() -> Status {
@@ -1437,7 +1471,13 @@ pub fn read_status() -> Status {
     let radios = settings::radios().unwrap_or_default();
     let radio = |k: &str| radios.iter().find(|(n, _)| n == k).map(|(_, on)| *on);
     let vol = audio::volume().unwrap_or_default();
-    let online = wf.connected || !settings::adapters_up().iter().all(|(n, d)| n.to_lowercase().contains("loopback") || d.to_lowercase().contains("loopback"));
+    let mic_muted = audio::mic_volume().ok().map(|v| v.muted);
+    let ups = settings::adapters_up();
+    let online = wf.connected || !ups.iter().all(|(n, d)| n.to_lowercase().contains("loopback") || d.to_lowercase().contains("loopback"));
+    let media_cur = media::current().ok().flatten();
+    let media_all = media::all().unwrap_or_default();
+    let art_target = media_cur.as_ref().filter(|t| !t.title.is_empty()).or_else(|| media_all.iter().find(|t| !t.title.is_empty()));
+    let media_art = art_target.and_then(load_media_art);
     Status {
         kb_mark: settings::keyboard_language().1,
         quick: rtbcore::quick::read(),
@@ -1450,14 +1490,19 @@ pub fn read_status() -> Status {
         online,
         volume: vol.level,
         muted: vol.muted,
+        mic_muted,
         sound_device: vol.device,
         battery: settings::battery(),
         dark: apps_dark,
         accent: settings::windows_accent(),
         brightness: settings::brightness(),
         vpns: settings::vpns(),
-        media: media::current().ok().flatten(),
+        ras_vpns: rtbcore::rasvpn::profiles(),
+        media: media_cur,
+        media_all,
+        media_art,
         background: settings::background(),
+        dnd: rtbcore::dnd_focus::is_on(),
         light: false,
     }
 }
@@ -1942,6 +1987,12 @@ pub struct Model {
     pub qauto: bool,
     pub qpass: String,
     pub qssid: String,
+    /// Bluetooth page: inline pairing PIN and which device id is asking for it
+    pub qbt_pin: String,
+    pub qbt_pin_for: Option<String>,
+    /// Quick Settings media card: chosen player index and last drawn seek track rect
+    pub media_idx: usize,
+    pub media_seek_r: crate::gfx::R,
     /// how far the page's list is scrolled (pixels)
     pub qscroll: f32,
     /// the Settings window: the open section's page scrolls when it is taller than the window
@@ -1966,6 +2017,8 @@ pub struct Model {
     pub kb_anim: Option<(String, std::time::Instant)>,
     /// the dock menu's app: its jump list "Recent" items (name, path)
     pub jump: Vec<(String, String)>,
+    /// full jump list sections (Pinned, custom categories, Frequent, Recent, Tasks), loaded asynchronously
+    pub jump_sections: Vec<rtbcore::jumplist::JumpSection>,
     /// the dock menu's app: what its on/off rows show (read from Windows when the menu opens)
     pub dmenu: DockMenuInfo,
     /// installed keyboard layouts (HKL, language, name), read when the language list opens
@@ -2104,6 +2157,10 @@ impl Model {
             qauto: true,
             qpass: String::new(),
             qssid: String::new(),
+            qbt_pin: String::new(),
+            qbt_pin_for: None,
+            media_idx: 0,
+            media_seek_r: crate::gfx::R::default(),
             qscroll: 0.0,
             set_scroll: 0.0,
             set_sec: 0,
@@ -2116,6 +2173,7 @@ impl Model {
             kb_hkl: 0,
             kb_anim: None,
             jump: vec![],
+            jump_sections: vec![],
             dmenu: DockMenuInfo::default(),
             standalone: false,
             edit: None,
@@ -2169,14 +2227,14 @@ impl Model {
         best
     }
 
-    /// Indices into `self.tray` of tray icons pinned onto the status island (capped at 6 so the bar stays tidy).
+    /// Indices into `self.tray` of tray icons pinned onto the status island (ordered by `tray_pins`).
     pub fn pinned_tray_indices(&self) -> Vec<usize> {
         let mut out = vec![];
         for key in &self.cfg.tray_pins {
             if let Some(idx) = self.tray.iter().position(|ic| !ic.hidden && ic.stable_key() == *key) {
                 if !out.contains(&idx) {
                     out.push(idx);
-                    if out.len() >= 6 {
+                    if out.len() >= crate::trayui::MAX_TRAY_PINS {
                         break;
                     }
                 }

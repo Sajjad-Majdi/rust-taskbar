@@ -1089,9 +1089,13 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             // Explorer (re)started and made a new taskbar: hide it now and once more a moment later
             if let Some(t) = owner_target() {
                 log("owner: TaskbarCreated");
+                if let Ok(mut v) = WORKAREA_FIXES.lock() {
+                    v.clear();
+                }
                 // the new Explorer knows none of our app bars: they are registered again by the hide
                 strips_forget();
                 let _ = hide(&t, std::process::id());
+                crate::tray::on_explorer_restart();
                 SetTimer(Some(h), T_REHIDE, 400, None);
             }
             return LRESULT(0);

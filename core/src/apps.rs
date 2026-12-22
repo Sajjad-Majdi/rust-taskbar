@@ -221,7 +221,7 @@ pub fn recent_items(id: &str, n: u32) -> Vec<(String, String)> {
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::Common::IObjectArray;
     let mut out = vec![];
-    if id.is_empty() || id.contains('\\') {
+    if id.is_empty() {
         return out;
     }
     unsafe {

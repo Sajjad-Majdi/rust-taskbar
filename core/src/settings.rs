@@ -793,23 +793,39 @@ fn wmi_first(svc: &windows::Win32::System::Wmi::IWbemServices, class: &str) -> R
     }
 }
 
-/// Brightness 0..100 of the built-in panel (None when not supported).
+/// Brightness 0..100 of the built-in panel (WMI), falling back to external monitors via DDC/CI.
 pub fn brightness() -> Option<u32> {
     use windows::Win32::System::Variant::*;
-    unsafe {
-        let svc = wmi().ok()?;
-        let o = wmi_first(&svc, "WmiMonitorBrightness").ok()?;
-        let mut v = VARIANT::default();
-        o.Get(windows::core::w!("CurrentBrightness"), 0, &mut v, None, None).ok()?;
-        let b = VariantToUInt32(&v).ok();
-        let _ = VariantClear(&mut v);
-        b
-    }
+    let wmi_val = (|| -> Option<u32> {
+        unsafe {
+            let svc = wmi().ok()?;
+            let o = wmi_first(&svc, "WmiMonitorBrightness").ok()?;
+            let mut v = VARIANT::default();
+            o.Get(windows::core::w!("CurrentBrightness"), 0, &mut v, None, None).ok()?;
+            let b = VariantToUInt32(&v).ok();
+            let _ = VariantClear(&mut v);
+            b
+        }
+    })();
+    wmi_val.or_else(crate::ddc::brightness)
 }
 
 pub fn set_brightness(level: u32, mode: Mode) -> Res<Value> {
     use windows::Win32::System::Variant::*;
-    let cur = brightness().ok_or("brightness is not supported on this display")?;
+    let wmi_cur = (|| -> Option<u32> {
+        unsafe {
+            let svc = wmi().ok()?;
+            let o = wmi_first(&svc, "WmiMonitorBrightness").ok()?;
+            let mut v = VARIANT::default();
+            o.Get(windows::core::w!("CurrentBrightness"), 0, &mut v, None, None).ok()?;
+            let b = VariantToUInt32(&v).ok();
+            let _ = VariantClear(&mut v);
+            b
+        }
+    })();
+    let Some(cur) = wmi_cur else {
+        return crate::ddc::set_brightness(level, mode);
+    };
     let level = level.min(100);
     if mode == Mode::DryRun {
         return dry(format!("set brightness from {cur} to {level}"));

@@ -363,60 +363,78 @@ fn audio_interfaces(addr: &str) -> Res<Vec<String>> {
     Ok(out)
 }
 
-/// One-shot KS property on one filter. Real change: only called from Apply paths. Overlapped and waited for at
-/// most 5 s, then cancelled: a driver that never answers must not hold a thread (a thread stuck in a driver call
-/// cannot be killed, and it keeps the whole process from ending).
+/// One-shot KS property on one filter. Heap-allocates OVERLAPPED so a timed-out driver cancel never causes stack UAF.
 fn ks_oneshot(path: &str, id: u32) -> Res<()> {
-    use windows::Win32::Foundation::{ERROR_IO_PENDING, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
     unsafe {
         let w = wide(path);
-        let h = CreateFileW(
-            PCWSTR(w.as_ptr()),
-            GENERIC_READ.0 | GENERIC_WRITE.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-            None,
-        )
-        .map_err(em)?;
+        let h = HandleGuard(
+            CreateFileW(
+                PCWSTR(w.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                None,
+            )
+            .map_err(em)?,
+        );
         let ev = CreateEventW(None, true, false, PCWSTR::null()).map_err(em)?;
-        let mut ov = OVERLAPPED { hEvent: ev, ..Default::default() };
+        let mut ov = Box::new(OVERLAPPED { hEvent: ev, ..Default::default() });
         let prop = KsProperty { set: KSPROPSETID_BT_AUDIO, id, flags: KSPROPERTY_TYPE_GET };
         let mut ret = 0u32;
         let r = DeviceIoControl(
-            h,
+            h.0,
             IOCTL_KS_PROPERTY,
             Some(&prop as *const KsProperty as *const core::ffi::c_void),
             std::mem::size_of::<KsProperty>() as u32,
             None,
             0,
             None,
-            Some(&mut ov),
+            Some(ov.as_mut()),
         );
         let out = match r {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let _ = CloseHandle(ev);
+                Ok(())
+            }
             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
                 if WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0 {
-                    GetOverlappedResult(h, &ov, &mut ret, false).map_err(em)
+                    let res = GetOverlappedResult(h.0, ov.as_ref(), &mut ret, false).map_err(em);
+                    let _ = CloseHandle(ev);
+                    res
                 } else {
-                    let _ = CancelIoEx(h, Some(&ov));
-                    // give the cancel a moment; the OVERLAPPED must outlive the request
-                    let _ = WaitForSingleObject(ev, 1000);
+                    let _ = CancelIoEx(h.0, Some(ov.as_ref()));
+                    if WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0 {
+                        let _ = CloseHandle(ev);
+                    } else {
+                        // Kernel still holds pointer to OVERLAPPED/ev: intentionally leak rather than UAF.
+                        std::mem::forget(ov);
+                    }
                     Err("the Bluetooth driver did not answer in 5 s".into())
                 }
             }
-            Err(e) => Err(em(e)),
+            Err(e) => {
+                let _ = CloseHandle(ev);
+                Err(em(e))
+            }
         };
-        let _ = CloseHandle(h);
-        let _ = CloseHandle(ev);
         out
     }
 }
-
-const NOT_AUDIO: &str = "Windows connects this device by itself when it is in use";
 
 /// Paired device by id (or name) from the fast list.
 fn find_paired_device(id: &str) -> Res<BtDevice> {
@@ -426,14 +444,71 @@ fn find_paired_device(id: &str) -> Res<BtDevice> {
         .ok_or_else(|| "no such paired Bluetooth device".to_string())
 }
 
+fn non_audio_connect(d: &BtDevice, mode: Mode) -> Res<Value> {
+    if mode == Mode::DryRun {
+        return Ok(json!({"dry_run": true, "would": format!("connect non-audio Bluetooth device {}", d.name), "connected_now": d.connected}));
+    }
+    let hid = HSTRING::from(d.id.as_str());
+    // Try Classic Bluetooth device wake/query first, then BLE device query.
+    if let Ok(dev) = BluetoothDevice::FromIdAsync(&hid).and_then(|op| op.get()) {
+        // Accessing ConnectionStatus / SdpRecords prompts Windows to activate the classic Bluetooth link.
+        let st = dev.ConnectionStatus().ok();
+        let _ = dev.Close();
+        if st == Some(BluetoothConnectionStatus::Connected) {
+            return Ok(json!({"device": d.name, "connected": true}));
+        }
+    }
+    if let Ok(le) = BluetoothLEDevice::FromIdAsync(&hid).and_then(|op| op.get()) {
+        let st = le.ConnectionStatus().ok();
+        let _ = le.Close();
+        if st == Some(BluetoothConnectionStatus::Connected) {
+            return Ok(json!({"device": d.name, "connected": true}));
+        }
+    }
+    // Also probe KS audio endpoints in case Windows classified a headset/speaker as "other".
+    if let Some(addr) = addr_from_id(&d.id) {
+        if let Ok(paths) = audio_interfaces(&addr) {
+            if !paths.is_empty() {
+                let mut ok = 0;
+                for p in &paths {
+                    if ks_oneshot(p, KSPROPERTY_ONESHOT_RECONNECT).is_ok() {
+                        ok += 1;
+                    }
+                }
+                if ok > 0 {
+                    return Ok(json!({"device": d.name, "connected": true}));
+                }
+            }
+        }
+    }
+    // Fallback: re-enable HID service via Win32 BluetoothSetServiceState when we have a 48-bit address.
+    if let Some(addr) = addr_from_id(&d.id).and_then(|a| u64::from_str_radix(&a, 16).ok()) {
+        use windows::Win32::Devices::Bluetooth::*;
+        let mut info = BLUETOOTH_DEVICE_INFO { dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32, ..Default::default() };
+        info.Address.Anonymous.ullLong = addr;
+        const HID_SVC: GUID = GUID::from_u128(0x00001124_0000_1000_8000_00805f9b34fb);
+        let r = unsafe { BluetoothSetServiceState(None, &info, &HID_SVC, BLUETOOTH_SERVICE_ENABLE) };
+        if r == 0 {
+            return Ok(json!({"device": d.name, "connected": true}));
+        }
+    }
+    Err("Make sure the device is awake and in range".into())
+}
+
 fn audio_switch(id: &str, mode: Mode, connect: bool) -> Res<Value> {
     let d = find_paired_device(id)?;
     if d.kind != "audio" {
-        return Err(NOT_AUDIO.into());
+        if connect {
+            return non_audio_connect(&d, mode);
+        }
+        return Err("Windows disconnects this device when idle".into());
     }
     let addr = addr_from_id(&d.id).ok_or("cannot read the device address")?;
     let paths = audio_interfaces(&addr)?;
     if paths.is_empty() {
+        if connect {
+            return non_audio_connect(&d, mode);
+        }
         return Err("no audio endpoint found for this device".into());
     }
     // the sink filter (`\snk`) is the headset playback path; use it alone when it exists
@@ -467,34 +542,68 @@ pub fn disconnect(id: &str, mode: Mode) -> Res<Value> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Pair / unpair
+// Pair / unpair (including CustomPairing with PIN/passkey support)
 
 const NEEDS_SETTINGS: &str = "Pair this device in Windows Settings";
+pub const ERR_PIN_REQUIRED: &str = "PIN_REQUIRED";
 
 pub fn pair(id: &str, mode: Mode) -> Res<Value> {
+    pair_with_pin(id, None, mode)
+}
+
+/// Pair a nearby Bluetooth device, supporting ConfirmOnly, ConfirmPinMatch, and ProvidePin (when `pin` is supplied).
+/// Returns `Err("PIN_REQUIRED")` when the device demands a PIN and `pin` was `None`, so the UI can prompt inline.
+pub fn pair_with_pin(id: &str, pin: Option<&str>, mode: Mode) -> Res<Value> {
     if mode == Mode::DryRun {
-        return Ok(json!({"dry_run": true, "would": format!("pair {id}")}));
+        return Ok(json!({"dry_run": true, "would": format!("pair {id}{}", if pin.is_some() { " with PIN" } else { "" })}));
     }
     let info = DeviceInformation::CreateFromIdAsync(&HSTRING::from(id)).and_then(|op| op.get()).map_err(em)?;
     let pairing = info.Pairing().map_err(em)?;
+    let dev_name = info.Name().map(|n| n.to_string()).unwrap_or_default();
     if pairing.IsPaired().unwrap_or(false) {
-        return Ok(json!({"device": info.Name().map(|n| n.to_string()).unwrap_or_default(), "paired": true}));
+        return Ok(json!({"device": dev_name, "paired": true}));
     }
     if !pairing.CanPair().unwrap_or(false) {
         return Err(NEEDS_SETTINGS.into());
     }
-    let op = pairing.PairAsync().map_err(em)?;
+    let custom = pairing.Custom().map_err(em)?;
+    let pin_owned = pin.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let need_pin = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let np2 = need_pin.clone();
+    let handler = TypedEventHandler::<DeviceInformationCustomPairing, DevicePairingRequestedEventArgs>::new(move |_, args| {
+        if let Some(a) = args.as_ref() {
+            let kind = a.PairingKind().unwrap_or(DevicePairingKinds::None);
+            if kind == DevicePairingKinds::ConfirmOnly || kind == DevicePairingKinds::ConfirmPinMatch {
+                let _ = a.Accept();
+            } else if kind == DevicePairingKinds::ProvidePin {
+                if let Some(p) = &pin_owned {
+                    let _ = a.AcceptWithPin(&HSTRING::from(p.as_str()));
+                } else {
+                    np2.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        Ok(())
+    });
+    let tok = custom.PairingRequested(&handler).map_err(em)?;
+    let kinds = DevicePairingKinds::ConfirmOnly | DevicePairingKinds::ConfirmPinMatch | DevicePairingKinds::ProvidePin;
+    let op = custom.PairAsync(kinds).map_err(em)?;
     let t0 = Instant::now();
     while op.Status().map_err(em)? == windows_future::AsyncStatus::Started {
         if t0.elapsed() > Duration::from_secs(30) {
             let _ = op.Cancel();
-            return Err(NEEDS_SETTINGS.into());
+            let _ = custom.RemovePairingRequested(tok);
+            return Err(if need_pin.load(std::sync::atomic::Ordering::SeqCst) { ERR_PIN_REQUIRED } else { NEEDS_SETTINGS }.into());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    let _ = custom.RemovePairingRequested(tok);
     let res = op.GetResults().map_err(em)?;
+    if need_pin.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ERR_PIN_REQUIRED.into());
+    }
     match res.Status().map_err(em)? {
-        DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired => Ok(json!({"device": info.Name().map(|n| n.to_string()).unwrap_or_default(), "paired": true})),
+        DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired => Ok(json!({"device": dev_name, "paired": true})),
         DevicePairingResultStatus::RequiredHandlerNotRegistered
         | DevicePairingResultStatus::AuthenticationNotAllowed
         | DevicePairingResultStatus::ProtectionLevelCouldNotBeMet
@@ -572,7 +681,8 @@ mod tests {
                 println!("DRY connect {:?}", connect(&d.id, Mode::DryRun));
                 println!("DRY disconnect {:?}", disconnect(&d.id, Mode::DryRun));
             } else {
-                assert_eq!(connect(&d.id, Mode::DryRun).unwrap_err(), NOT_AUDIO);
+                let r = connect(&d.id, Mode::DryRun).unwrap();
+                assert_eq!(r["dry_run"], true);
             }
         }
     }
