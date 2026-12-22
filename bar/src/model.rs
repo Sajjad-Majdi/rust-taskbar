@@ -1,5 +1,6 @@
 //! What the bar shows: settings (bar.json), apps and pins, windows grouped into dock items, status snapshot,
 //! clock, meter history, live activities, media, launcher state.
+pub use crate::startcfg::*;
 use rtbcore::apps::App;
 use rtbcore::icons::Image;
 use rtbcore::winlist::WinInfo;
@@ -93,6 +94,8 @@ pub struct Config {
     /// that edge, as a part of the edge's length (None: its usual place in the bottom row). At the left or right
     /// edge it stands upright (Sajjad 2026-11-30). A moved island stays out, also over a maximized app
     pub isl_pos: [Option<(Edge, f32)>; 3],
+    /// what the user changed about the Start page (startcfg.rs)
+    pub st: StartOpts,
 }
 
 /// The screen edge an island touches. At the left and right edges an island stands upright (its items top to
@@ -168,9 +171,27 @@ pub fn default_hidden() -> Vec<String> {
     vec![SEC_FREQ.to_string(), SEC_RECENT.to_string()]
 }
 
+/// A folder's size as a file keeps it. Files from before 0.4.20 know only small, medium (2 x 2) and large (3 x 3): a
+/// topic folder still at the size the app gave it is Automatic now, a large one shows as many apps as it did.
+fn size_from_json(f: &Value, old_file: bool) -> Option<(String, u8)> {
+    let name = f["name"].as_str()?;
+    let n = f["apps"].as_array().map(Vec::len).unwrap_or(0);
+    if let Some(c) = f["cols"].as_u64() {
+        return Some((name.to_string(), if c == 0 { AUTO } else { (c as u8 - 1).min(SIZE_MAX) }));
+    }
+    let k = size_of_name(f["size"].as_str()?)?;
+    let topic = rtbcore::catalog::topic_order().into_iter().find(|t| t.eq_ignore_ascii_case(name));
+    let k = match topic {
+        Some(t) if old_file && rtbcore::catalog::default_size(t, n) == k => AUTO,
+        _ if k == 2 && n > 6 => 3,
+        _ => k,
+    };
+    Some((name.to_string(), k))
+}
+
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_groups: None, start_folders: vec![], folder_size: HashMap::new(), start_sorted: 0, start_order: vec![], start_hidden: default_hidden(), start_all_right: false, old_glass: false, quick_order: vec![], tray_pins: vec![], isl_pos: [None; 3] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_groups: None, start_folders: vec![], folder_size: HashMap::new(), start_sorted: 0, start_order: vec![], start_hidden: default_hidden(), start_all_right: false, old_glass: false, quick_order: vec![], tray_pins: vec![], isl_pos: [None; 3], st: StartOpts::default() }
     }
 }
 
@@ -222,7 +243,7 @@ impl Config {
         };
         let folder_size: HashMap<String, u8> = v["start_folders"]
             .as_array()
-            .map(|a| a.iter().filter_map(|f| Some((f["name"].as_str()?.to_string(), size_of_name(f["size"].as_str()?)?))).collect())
+            .map(|a| a.iter().filter_map(|f| size_from_json(f, !v["start_look"].is_object())).collect())
             .unwrap_or_default();
         let c = Config {
             theme: match v["theme"].as_str() {
@@ -272,8 +293,9 @@ impl Config {
             // 0.4.16: the two-column Start page; a file from before has none of this (the default layout). The groups
             // area cannot be hidden; old section keys (folders) are dropped by start_sections
             start_order: strs(&v["start_layout"]["order"]),
-            start_hidden: if v["start_layout"]["hidden"].is_array() { strs(&v["start_layout"]["hidden"]).into_iter().filter(|k| k != SEC_PINNED && !k.starts_with(FOLDER)).collect() } else { default_hidden() },
+            start_hidden: if v["start_layout"]["hidden"].is_array() { strs(&v["start_layout"]["hidden"]).into_iter().filter(|k| (k != SEC_PINNED || v["start_look"].is_object()) && !k.starts_with(FOLDER)).collect() } else { default_hidden() },
             start_all_right: v["start_layout"]["all"].as_str() == Some("right"),
+            st: StartOpts::from_json(&v["start_look"]),
             old_glass: v["old_glass"].as_bool().unwrap_or(false),
             quick_order: v["quick_tiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             tray_pins: v["tray_pins"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
@@ -346,8 +368,14 @@ impl Config {
             "left_last": (["workspaces", "desktops"][self.left_was.min(1) as usize]),
             "max_mode": if self.max_mode == MAX_RESERVE { "reserve" } else { "full" },
             "magnify": self.magnify, "bar": if self.full { "full" } else { "islands" }, "apps": if self.apps_left { "left" } else { "centre" },
-            "start_folders": self.start_folders.iter().map(|(n, a)| json!({"name": n, "apps": a, "size": SIZE_NAMES[self.fsize(n) as usize]})).collect::<Vec<_>>(),
+            "start_folders": self.start_folders.iter().map(|(n, a)| {
+                let k = self.fsize(n);
+                // "size" for older versions, "cols" for this one (0: automatic)
+                let (size, cols) = if k == AUTO { (rtbcore::catalog::default_size(n, a.len()), 0) } else { (k.min(2), k as u32 + 1) };
+                json!({"name": n, "apps": a, "size": SIZE_NAMES[size as usize], "cols": cols})
+            }).collect::<Vec<_>>(),
             "start_sorted": self.start_sorted,
+            "start_look": self.st.to_json(),
             "start_layout": {"order": self.start_order, "hidden": self.start_hidden, "all": if self.start_all_right { "right" } else { "left" }},
         });
         let mut v = v;
@@ -542,22 +570,27 @@ impl Config {
         self.start_folders.iter().find(|f| f.0 == name).map(|f| f.1.clone()).unwrap_or_default()
     }
 
-    /// A folder's apps as shown: the most used first (apps used alike keep their stored order).
+    /// A folder's apps as shown: the most used first (apps used alike keep their stored order), or the user's own
+    /// order; without the ones he hid. (By name: `Model::folder_list` sorts, it knows the names.)
     pub fn folder_shown(&self, name: &str, score: &HashMap<String, f64>) -> Vec<String> {
         let mut v = self.folder_apps(name);
+        v.retain(|id| !self.is_away(id));
+        if self.st.sort == 2 {
+            return v;
+        }
         let sc = |id: &String| score.get(id).copied().unwrap_or(0.0);
         v.sort_by(|a, b| sc(b).total_cmp(&sc(a)));
         v
     }
 
-    /// A folder's size (0 small, 1 medium, 2 large).
+    /// A folder's size: 0 one cell, k: a card k + 1 cells wide, AUTO.
     pub fn fsize(&self, name: &str) -> u8 {
-        self.folder_size.get(name).copied().unwrap_or(0).min(2)
+        self.folder_size.get(name).copied().map(|k| if k == AUTO { AUTO } else { k.min(SIZE_MAX) }).unwrap_or(AUTO)
     }
 
     pub fn set_fsize(&mut self, name: &str, size: u8) {
         if self.start_folders.iter().any(|f| f.0 == name) {
-            self.folder_size.insert(name.to_string(), size.min(2));
+            self.folder_size.insert(name.to_string(), if size == AUTO { AUTO } else { size.min(SIZE_MAX) });
         }
     }
 
@@ -673,7 +706,7 @@ impl Config {
             self.groups_mut()[gi].1[i] = entry;
         }
         self.start_folders.push((name.clone(), vec![target.to_string(), dragged.to_string()]));
-        self.folder_size.insert(name.clone(), rtbcore::catalog::SMALL);
+        self.folder_size.insert(name.clone(), AUTO);
         self.tidy();
         Some(name)
     }
@@ -751,6 +784,7 @@ impl Config {
             self.folder_size.insert(new.to_string(), sz);
         }
         let (o, n) = (format!("{FOLDER}{old}"), format!("{FOLDER}{new}"));
+        self.move_colour(&o, &n);
         for g in self.groups_mut().iter_mut() {
             for x in g.1.iter_mut() {
                 if *x == o {
@@ -769,7 +803,8 @@ impl Config {
         }
         match self.start_groups.as_mut().and_then(|g| g.get_mut(gi)) {
             Some(g) => {
-                g.0 = new.to_string();
+                let old = std::mem::replace(&mut g.0, new.to_string());
+                self.move_colour(&format!("group:{old}"), &format!("group:{new}"));
                 true
             }
             None => false,
@@ -848,14 +883,13 @@ impl Config {
                             }
                         }
                     }
-                    let k = self.folder_apps(&name).len();
-                    self.folder_size.entry(name.clone()).or_insert(cat::default_size(topic, k));
+                    self.folder_size.entry(name.clone()).or_insert(AUTO);
                     if self.place_of(&format!("{FOLDER}{name}")).is_none() {
                         self.place_topic_folder(&name, topic);
                     }
                 }
                 None => {
-                    self.folder_size.insert(topic.to_string(), cat::default_size(topic, ids.len()));
+                    self.folder_size.insert(topic.to_string(), AUTO);
                     self.start_folders.push((topic.to_string(), ids));
                     self.place_topic_folder(topic, topic);
                 }
@@ -961,6 +995,8 @@ pub const SEC_ALL: &str = "all";
 pub const SEC_FREQ: &str = "frequent";
 pub const SEC_RECENT: &str = "recent";
 pub const SEC_PINNED: &str = "pinned";
+/// the apps the user pinned himself (0.4.20)
+pub const SEC_FAVS: &str = "favs";
 
 /// A section's heading.
 pub fn sec_title(key: &str) -> String {
@@ -969,6 +1005,7 @@ pub fn sec_title(key: &str) -> String {
         SEC_FREQ => "Frequent".into(),
         SEC_RECENT => "Recently added".into(),
         SEC_PINNED => "Groups".into(),
+        SEC_FAVS => "Pinned".into(),
         k => k.to_string(),
     }
 }
@@ -977,7 +1014,7 @@ impl Config {
     /// The right column's sections in the user's order (any it does not know yet slot in after the one before it in
     /// the default order: Frequent, Recently added, the groups).
     pub fn start_sections(&self) -> Vec<String> {
-        let all: Vec<String> = vec![SEC_FREQ.into(), SEC_RECENT.into(), SEC_PINNED.into()];
+        let all: Vec<String> = vec![SEC_FAVS.into(), SEC_FREQ.into(), SEC_RECENT.into(), SEC_PINNED.into()];
         let mut out: Vec<String> = vec![];
         for k in &self.start_order {
             if all.contains(k) && !out.contains(k) {
@@ -1010,9 +1047,9 @@ impl Config {
         self.start_order = shown;
     }
 
-    /// Frequent, Recently added or All apps away (the groups always show).
+    /// A section away.
     pub fn hide_section(&mut self, key: &str) {
-        if key != SEC_PINNED && !self.start_hidden.iter().any(|k| k == key) {
+        if !self.start_hidden.iter().any(|k| k == key) {
             self.start_hidden.push(key.to_string());
         }
     }
@@ -1191,6 +1228,32 @@ pub enum CtxAct {
     BgFit(u32),
     /// the loose pinned apps into their topic folders (catalog.rs)
     SortFolders,
+    /// an app into the Pinned section, or off it
+    Fav(String, bool),
+    /// an app out of Start (search still finds it)
+    HideApp(String),
+    /// the card with an app's own name and icon
+    Look(String),
+    /// colour k (0 none) of a folder or a group ("folder:<name>" / "group:<name>")
+    Colour(String, u8),
+    /// the order of apps inside folders: 0 use, 1 name, 2 own
+    Order(u8),
+    /// a section over the whole width, or back in the column
+    Wide(String, bool),
+    /// All apps at the left (0), at the right (1), over the whole page (2)
+    AllSide(u8),
+    /// every app of a folder
+    OpenAll(String),
+    /// an app or folder into a group of its own; a menu of places it can go to
+    NewGroup(String),
+    MoveMenu(String),
+    ToGroup(String, usize),
+    /// an app's open window
+    SwitchTo(String),
+    /// the page's size: 0 small, 1 normal, 2 large
+    PageSize(u8),
+    /// choices beside each other in one row: (text, chosen, what it does)
+    Chips(Vec<(String, bool, CtxAct)>),
     Separator,
 }
 
@@ -1466,6 +1529,15 @@ pub fn read_status() -> Status {
 /// بده»): about 40 % shorter than before, still eased out so it lands softly.
 pub const ANIM: f32 = 0.6;
 
+/// Windows' "Animation effects" are off (read when a page opens): things change place without a glide.
+pub static CALM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A picture file (an app's own icon may be one; else its file's icon is taken).
+pub fn is_picture(p: &str) -> bool {
+    let l = p.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".jfif"].iter().any(|e| l.ends_with(e))
+}
+
 /// Eased values by key (hover, press, on/off, a sliding mark): the pages' small motions. `get` returns the value
 /// now; while any value still moves, `until` says how long the pages must keep painting.
 #[derive(Default)]
@@ -1476,7 +1548,8 @@ pub struct Fx {
 
 impl Fx {
     pub fn get(&mut self, key: &str, target: f32, dur: f32) -> f32 {
-        let dur = dur * ANIM;
+        // Windows' "Animation effects" off: only a trace of motion
+        let dur = if CALM.load(std::sync::atomic::Ordering::Relaxed) { 0.001 } else { dur * ANIM };
         let now = std::time::Instant::now();
         let ease = |e: &(f32, f32, std::time::Instant, f32)| {
             let k = (now.duration_since(e.2).as_secs_f32() / e.3.max(0.001)).min(1.0);
@@ -1503,6 +1576,9 @@ impl Fx {
         self.vals.get(key).map(|e| e.1).unwrap_or(0.0)
     }
     /// Something drawn moves by itself (the AI page's light while a picture is made): keep painting a little longer.
+    pub fn has(&self, key: &str) -> bool {
+        self.vals.contains_key(key)
+    }
     pub fn keep(&mut self, secs: f32) {
         let end = std::time::Instant::now() + std::time::Duration::from_secs_f32(secs);
         self.until = Some(self.until.map_or(end, |u| u.max(end)));
@@ -1510,6 +1586,10 @@ impl Fx {
     /// Forget a value: the next `get` shows its target at once (a page that opens again starts fresh).
     pub fn forget(&mut self, key: &str) {
         self.vals.remove(key);
+    }
+    /// Forget every value whose key starts with `pre`.
+    pub fn forget_all(&mut self, pre: &str) {
+        self.vals.retain(|k, _| !k.starts_with(pre));
     }
     /// Set a value with no motion (it follows something that moves by itself, like the magnifier).
     pub fn snap(&mut self, key: &str, v: f32) {
@@ -1648,8 +1728,6 @@ pub struct SDrag {
     /// where it is carried out of: "grp" (a group of the pinned area), "fold:<name>" (the open folder); None from
     /// Frequent, Recently added or All apps (let go on a group, it is pinned there)
     pub src: Option<String>,
-    /// how many cells a side it takes in a group (1 an app or a small folder, 2 medium, 3 large)
-    pub span: usize,
     pub x0: f32,
     pub y0: f32,
     pub x: f32,
@@ -1678,37 +1756,6 @@ pub struct GroupDrawn {
     pub items: Vec<String>,
     /// where each item lies with the carried one left out (where a drop lands); the same order, without it
     pub rest: Vec<(String, R)>,
-}
-
-/// Items of `spans` cells a side (1 an app or a small folder, 2 medium, 3 large) laid on a grid `cols` cells wide,
-/// each at the first free place, left to right and top to bottom (a small item fills the room beside a big one,
-/// like Windows 10's tiles). Returns each item's (row, column) and the rows used.
-pub fn pack(spans: &[usize], cols: usize) -> (Vec<(usize, usize)>, usize) {
-    let cols = cols.max(1);
-    let mut used: Vec<Vec<bool>> = vec![];
-    let mut out = vec![];
-    let mut rows = 0;
-    for &sp in spans {
-        let k = sp.clamp(1, cols);
-        let mut r = 0;
-        let place = loop {
-            while used.len() < r + k {
-                used.push(vec![false; cols]);
-            }
-            if let Some(c) = (0..=cols - k).find(|&c| (r..r + k).all(|y| (c..c + k).all(|x| !used[y][x]))) {
-                break (r, c);
-            }
-            r += 1;
-        };
-        for y in place.0..place.0 + k {
-            for x in place.1..place.1 + k {
-                used[y][x] = true;
-            }
-        }
-        rows = rows.max(place.0 + k);
-        out.push(place);
-    }
-    (out, rows)
 }
 
 /// Where an item carried to (px, py) lands in a group whose items (the carried one left out) lie at `rest`: on the
@@ -1769,6 +1816,8 @@ pub struct SecDrag {
     pub grab: (f32, f32),
     pub moved: bool,
     pub to: usize,
+    /// carried up over the columns: it takes the whole width
+    pub wide: bool,
 }
 
 /// A section as the Start page drew it last: its key, its apps in the shown order, its rectangle (page
@@ -1994,6 +2043,36 @@ pub struct Model {
     pub tray_pin_mode: bool,
     /// external file drag hovering over a running dock app: (bar, dock_idx)
     pub dnd_hover_dock: Option<(usize, usize)>,
+    /// hover and press motions (read while drawing with the model borrowed)
+    pub fxh: std::cell::RefCell<Fx>,
+    /// Start: the steps back and forward, the message with its Undo (text, when, with a button)
+    pub steps: Steps,
+    pub toast: Option<(String, std::time::Instant, bool)>,
+    /// All apps over the whole page
+    pub all_wide: bool,
+    /// the page pulled by its edge: which sides (left -1 / right 1, top -1), the press, the size then
+    pub rsz: Option<(i8, i8, (f32, f32), (f32, f32))>,
+    /// a folder's right edge pulled: its name, where the press was, its cells then, a cell's width
+    pub fsz: Option<(String, f32, f32, f32)>,
+    /// the app whose name and icon are being changed, and where its card points to
+    pub look_of: Option<(String, R)>,
+    /// Alt is down: the first nine apps show their number
+    pub alt_on: bool,
+    /// where the open folder grows out of
+    pub fold_from: R,
+    /// the arrows (or the pointer) picked something: only then its plate shows
+    pub sel_on: bool,
+    /// where the two columns start (above them: the sections over the whole width)
+    pub start_top: f32,
+    /// the cut name shown in full now: its cell, the name
+    pub tip_for: Option<(R, String)>,
+    pub look_last: Option<(String, R)>,
+    /// the cells in a row of the sections' grid as drawn
+    pub cols_now: usize,
+    /// read from Windows when Start opens: it waits for a restart, the PC can hibernate, the user's picture
+    pub restart_due: bool,
+    pub can_hibernate: bool,
+    pub face: Option<String>,
     /// optional background icon loader (when Some, cache-miss icons load off the UI thread)
     pub icon_req_tx: Option<std::sync::mpsc::Sender<(String, String, u32, bool)>>,
 }
@@ -2087,6 +2166,23 @@ impl Model {
             tray_pin_mode: false,
             dnd_hover_dock: None,
             icon_req_tx: None,
+            fxh: std::cell::RefCell::new(Fx::default()),
+            steps: Steps::default(),
+            toast: None,
+            all_wide: false,
+            rsz: None,
+            fsz: None,
+            look_of: None,
+            alt_on: false,
+            fold_from: R::default(),
+            sel_on: false,
+            start_top: 0.0,
+            tip_for: None,
+            look_last: None,
+            cols_now: 8,
+            restart_due: false,
+            can_hibernate: false,
+            face: None,
             ai: AiState::Idle,
             ai_prompt: String::new(),
             ai_last: None,
@@ -2121,6 +2217,69 @@ impl Model {
             edit: None,
             search_gen: 0,
         }
+    }
+
+    /// A soft 0..1 while the pointer is on `hit` (or it is pressed).
+    pub fn hot(&self, hit: crate::ui::Hit) -> f32 {
+        self.soft("h", hit, self.hover == Some(hit) || self.pressed == Some(hit))
+    }
+    /// A soft 0..1 while `hit` is pressed.
+    pub fn down(&self, hit: crate::ui::Hit) -> f32 {
+        self.soft("p", hit, self.pressed == Some(hit))
+    }
+    /// The caret's strength: it fades out and in instead of blinking hard.
+    pub fn caret_k(&self) -> f32 {
+        self.fxh.borrow_mut().get("caret", if self.caret { 1.0 } else { 0.0 }, 0.28)
+    }
+    fn soft(&self, pre: &str, hit: crate::ui::Hit, on: bool) -> f32 {
+        let key = format!("{pre}{hit:?}");
+        let mut fx = self.fxh.borrow_mut();
+        // things never touched keep no entry
+        if !on && !fx.has(&key) {
+            return 0.0;
+        }
+        if on && !fx.has(&key) {
+            fx.snap(&key, 0.0);
+        }
+        let v = fx.get(&key, if on { 1.0 } else { 0.0 }, if on { 0.12 } else { 0.22 });
+        if !on && v < 0.002 {
+            fx.forget(&key);
+        }
+        v
+    }
+
+    /// An app's name on Start: the user's own, else the app's.
+    pub fn app_label(&self, id: &str) -> String {
+        if let Some(n) = self.cfg.st.alias.get(id) {
+            return n.clone();
+        }
+        self.apps.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_else(|| lost_pin_name(id))
+    }
+    /// Its icon's cache key: the user's own picture, else the app's icon.
+    pub fn app_key(&self, id: &str) -> String {
+        match self.cfg.st.pics.get(id) {
+            Some(p) if is_picture(p) => format!("pic:{p}"),
+            Some(p) => format!("exe:{p}"),
+            None => format!("app:{id}"),
+        }
+    }
+    /// A folder's apps as Start shows them: installed ones, in the chosen order.
+    pub fn folder_list(&self, name: &str) -> Vec<String> {
+        let score = crate::usage::scores();
+        let mut v: Vec<String> = self.cfg.folder_shown(name, &score).into_iter().filter(|id| self.apps.iter().any(|a| a.id == *id)).collect();
+        if self.cfg.st.sort == 1 {
+            v.sort_by_key(|id| self.app_label(id).to_lowercase());
+        }
+        v
+    }
+    /// Before a change of Start named `what`: the way back.
+    pub fn mark(&mut self, what: &str) {
+        self.steps.mark(what, &self.cfg);
+    }
+    /// The change is done: a message with its Undo.
+    pub fn done(&mut self, text: String) {
+        self.steps.tidy(&self.cfg);
+        self.toast = Some((text, std::time::Instant::now(), true));
     }
 
     pub fn dark(&self) -> bool {
@@ -2200,6 +2359,8 @@ impl Model {
             icons::window_icon(windows::Win32::Foundation::HWND(h as *mut _)).and_then(|i| icons::hicon_to_image(i, size))
         } else if let Some(p) = key.strip_prefix("file:") {
             icons::file_icon(p, size)
+        } else if let Some(p) = key.strip_prefix("pic:") {
+            icons::picture_thumb(p, size, size)
         } else if let Some(p) = key.strip_prefix("thumb:") {
             icons::picture_thumb(p, size, size * 5 / 8)
         } else {
@@ -2263,6 +2424,35 @@ impl Model {
         self.shown = usize::MAX;
         // a filter is typed on the English layout: the text is never "fixed" then
         self.results = search::run_opts_n(&text, &self.apps, &self.windows, files, fix_layout && filter.is_none(), n_files, n_local);
+        // apps the user renamed are found by his name too, and shown under it
+        if !self.cfg.st.alias.is_empty() {
+            for (id, n) in &self.cfg.st.alias {
+                let Some(a) = self.apps.iter().find(|a| a.id == *id) else { continue };
+                let hits = &mut self.results.apps;
+                if let Some(h) = hits.iter_mut().find(|h| h.target == *id) {
+                    h.title = n.clone();
+                    h.matched = search::score(&self.results.query, n).map(|x| x.1).unwrap_or_default();
+                    continue;
+                }
+                let one = App { name: n.clone(), ..a.clone() };
+                hits.extend(search::search_apps(&self.results.query, &[one], 1));
+            }
+            self.results.apps.sort_by_key(|h| -h.score);
+        }
+        // what search looks through (Settings > Start); a scope picked by hand still shows its kind
+        if self.scope == 0 {
+            let on = self.cfg.st.look_in;
+            if !on[0] {
+                self.results.files.clear();
+                self.results.files_note.clear();
+            }
+            if !on[1] {
+                self.results.settings.retain(|h| h.kind == "action");
+            }
+            if !on[2] {
+                self.results.windows.clear();
+            }
+        }
         if let Some(fixed) = self.results.layout_switched.clone().filter(|_| filter.is_none()) {
             self.undo = Some(self.query.text.clone());
             self.query.set_keep(&fixed);
@@ -2579,8 +2769,8 @@ mod tests {
         assert_eq!(c.groups()[0].1, ["folder:AI", "folder:Programming"]);
         assert_eq!(c.groups()[1].1, ["folder:Browsers", "folder:Chat & Social"]);
         assert_eq!(c.folder_apps("AI"), ["OpenAI.ChatGPT_2p2nqsd0c76g0!App", "Claude_pzs8sxrjxfjjc!Claude"]);
-        // two apps: small; the lone System Tools app goes to Other; unknown apps are not pinned
-        assert_eq!(c.fsize("AI"), rtbcore::catalog::SMALL);
+        // as wide as there is room; the lone System Tools app goes to Other; unknown apps are not pinned
+        assert_eq!(c.fsize("AI"), AUTO);
         assert_eq!(c.groups()[2].1, ["folder:Files & Utilities", "folder:Other"]);
         assert_eq!(c.folder_apps("Other"), [r"C:\x\RustTaskManager.exe"]);
         assert!(!c.on_start("com.sajjad.kargah"));
@@ -2688,7 +2878,7 @@ mod tests {
         // folder the user put into a group of his own stays there
         assert_eq!(c.groups()[c.place_of("folder:Programming").unwrap().0].0, "Work");
         assert_eq!(c.groups().iter().find(|g| g.0 == "Work").unwrap().1, ["folder:AI", "folder:Programming"]);
-        assert_eq!(c.fsize("Programming"), 1);
+        assert_eq!(c.fsize("Programming"), 1, "not the size the app gives two apps: the user's own");
         assert_eq!(c.groups().iter().find(|g| g.0 == MY_GROUP).unwrap().1, ["folder:Mine"]);
         assert_eq!(c.groups().iter().find(|g| g.0 == "Mine too").unwrap().1, ["folder:Browsers"]);
         assert!(!c.migrate_start(&apps));
@@ -2768,31 +2958,38 @@ mod tests {
     #[test]
     fn sections_and_layout() {
         let mut c = Config::default();
-        assert_eq!(c.start_sections(), [SEC_FREQ, SEC_RECENT, SEC_PINNED]);
-        assert_eq!(c.start_shown(), [SEC_PINNED]);
+        assert_eq!(c.start_sections(), [SEC_FAVS, SEC_FREQ, SEC_RECENT, SEC_PINNED]);
+        assert_eq!(c.start_shown(), [SEC_FAVS, SEC_PINNED]);
         c.show_section(SEC_FREQ);
         c.hide_section(SEC_PINNED);
-        assert_eq!(c.start_shown(), [SEC_FREQ, SEC_PINNED], "the groups are never hidden");
-        c.move_section(SEC_FREQ, 1);
-        assert_eq!(c.start_shown(), [SEC_PINNED, SEC_FREQ]);
+        assert_eq!(c.start_shown(), [SEC_FAVS, SEC_FREQ], "the groups may go too");
+        assert_eq!(Config::from_json(&c.to_json()).start_shown(), [SEC_FAVS, SEC_FREQ]);
+        c.show_section(SEC_PINNED);
+        c.move_section(SEC_FREQ, 2);
+        assert_eq!(c.start_shown(), [SEC_FAVS, SEC_PINNED, SEC_FREQ]);
         // old section keys (0.4.16 folder sections) drop out
         let l = Config::from_json(&json!({"start_layout": {"order": ["folder:AI", "recent", "pinned"], "hidden": ["folder:AI", "pinned"]}}));
-        assert_eq!(l.start_sections(), [SEC_FREQ, SEC_RECENT, SEC_PINNED]);
+        assert_eq!(l.start_sections(), [SEC_FAVS, SEC_FREQ, SEC_RECENT, SEC_PINNED]);
         assert!(l.start_hidden.is_empty());
         c.reset_layout();
-        assert_eq!(c.start_shown(), [SEC_PINNED]);
+        assert_eq!(c.start_shown(), [SEC_FAVS, SEC_PINNED]);
     }
 
     #[test]
-    fn packing_and_drop_places() {
-        // a large and a medium side by side, small ones fill the room beside them (five cells to a row)
-        let (at, rows) = pack(&[3, 2, 1, 1, 2], 5);
-        assert_eq!(at, [(0, 0), (0, 3), (2, 3), (2, 4), (3, 0)]);
-        assert_eq!(rows, 5);
-        let (at, rows) = pack(&[1, 1, 3], 4);
-        assert_eq!((at, rows), (vec![(0, 0), (0, 1), (1, 0)], 4));
-        // spans wider than the grid shrink to it
-        assert_eq!(pack(&[3], 2).0, [(0, 0)]);
+    fn old_folder_sizes_load_without_loss() {
+        let ten: Vec<String> = (0..10).map(|i| format!("a{i}")).collect();
+        let f = |name: &str, size: &str, n: usize| json!({"name": name, "apps": ten[..n], "size": size});
+        let c = Config::from_json(&json!({"start_folders": [f("AI", "medium", 5), f("AI2", "medium", 5), f("Office & Docs", "small", 9), f("Mine", "large", 10), f("Few", "large", 5)]}));
+        // a topic folder at the size the app gave it: automatic; everything else as wide as it was
+        assert_eq!(["AI", "AI2", "Office & Docs", "Mine", "Few"].map(|n| c.fsize(n)), [AUTO, 1, 0, 3, 2]);
+        let l = Config::from_json(&c.to_json());
+        assert_eq!(l.folder_size, c.folder_size);
+        // an older version still finds a size it knows
+        assert!(c.to_json()["start_folders"].as_array().unwrap().iter().all(|x| SIZE_NAMES.contains(&x["size"].as_str().unwrap())));
+    }
+
+    #[test]
+    fn drop_places_in_a_group() {
         let rest = [R::new(0.0, 0.0, 100.0, 100.0), R::new(100.0, 0.0, 100.0, 100.0), R::new(0.0, 100.0, 200.0, 200.0)];
         let yes = |_: usize| true;
         let no = |_: usize| false;

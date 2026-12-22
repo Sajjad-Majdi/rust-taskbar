@@ -198,6 +198,8 @@ const T_PREVIEW: usize = 4;
 const T_PREVIEW_CLOSE: usize = 5;
 const T_SELFTEST: usize = 6;
 const T_CARET: usize = 7;
+/// the picture picked for an app's own icon: (app id, path)
+static PICKED: Mutex<Option<(String, String)>> = Mutex::new(None);
 const T_SETTING: usize = 8;
 /// the drag-and-drop test of a test copy (RTB_DND_TEST), once
 const T_DNDTEST: usize = 31;
@@ -1570,6 +1572,29 @@ impl App {
             m.sec_scroll = 0.0;
             m.sec_target = 0.0;
             m.start_edit = false;
+            m.sel_on = false;
+            m.all_wide = m.cfg.st.opens_all;
+            m.toast = None;
+            m.look_of = None;
+            m.alt_on = false;
+            m.rsz = None;
+            m.fsz = None;
+            // the page opens in its state: nothing of the last visit still glides
+            m.fx.snap("st:wide", if m.all_wide { 1.0 } else { 0.0 });
+            for k in ["st:search", "fp:k", "toast", "look", "st:alt", "st:edit", "st:let", "fn:k"] {
+                m.fx.snap(k, 0.0);
+            }
+            m.fx.forget_all("rr:");
+            for k in ["pg:w", "pg:h", "st:band", "sf:ph"] {
+                m.fx.forget(k);
+            }
+            let (due, hib) = settings::power_state();
+            m.restart_due = due;
+            m.can_hibernate = hib;
+            if m.face.is_none() {
+                m.face = settings::account_picture();
+            }
+            CALM.store(!settings::animations_on(), Ordering::SeqCst);
             m.secdrag = None;
             m.rename_key = None;
             m.renaming = None;
@@ -1660,7 +1685,9 @@ impl App {
         let scales: Vec<f32> = self.bars.iter().map(|b| b.mon.scale()).collect();
         let mut sizes: Vec<u32> = vec![];
         for s in scales.iter().copied().chain(std::iter::once(1.0)) {
-            for px in [20.0, 24.0, 28.0, 32.0, 40.0] {
+            // the bar's and the search's sizes, then Start's: the list, a cell, the open folder
+            let ic = self.m.cfg.st.icon_px();
+            for px in [20.0, 28.0, 22.0, ic, ic + 4.0] {
                 let n = (px * s).round() as u32;
                 if !sizes.contains(&n) {
                     sizes.push(n);
@@ -1869,6 +1896,7 @@ impl App {
         self.m.ctx = None;
         self.m.hover = None;
         self.m.pressed = None;
+        self.m.look_of = None;
         self.mark_page_buttons();
     }
 
@@ -1913,7 +1941,7 @@ impl App {
     }
 
     fn paint_panel(&mut self) {
-        let base_t = bar_theme(&self.m);
+        let base_t = if self.kind() == Some(PanelKind::Start) { crate::pages::start_theme(&self.m) } else { bar_theme(&self.m) };
         let Some(p) = self.panel.as_mut() else { return };
         let has_shadow = p.surf.glass.is_some() && !matches!(p.kind, PanelKind::Tip(_) | PanelKind::Preview(_));
         let t = Theme { glass_shadow: if has_shadow { base_t.glass_shadow } else { 0.0 }, ..base_t };
@@ -2128,7 +2156,8 @@ impl App {
         // the page's corner radius, as its glass is drawn
         let rad = match p.kind {
             PanelKind::Launcher => crate::pages::LAUNCH_RAD,
-            PanelKind::Start | PanelKind::Settings => 24.0,
+            PanelKind::Start => self.m.cfg.st.radius as f32,
+            PanelKind::Settings => 24.0,
             PanelKind::Quick | PanelKind::Calendar => 20.0,
             PanelKind::Preview(_) => 16.0,
             PanelKind::Tray | PanelKind::Menu(_) | PanelKind::WsMenu(_) | PanelKind::BarMenu(_) => 14.0,
@@ -2182,7 +2211,8 @@ impl App {
         // the blur behind the page, in the page's own rounded shape (after the present: both go together); it
         // grows with the page
         if let Some(g) = p.surf.glass.as_mut() {
-            let shape = (self.m.cfg.blur && panel_r.w > 0.0).then(|| {
+            let (blur, transp) = if p.kind == PanelKind::Start { (crate::pages::start_blur(&self.m), crate::pages::st_transp(&self.m)) } else { (self.m.cfg.blur, self.m.cfg.transp) };
+            let shape = (blur && panel_r.w > 0.0).then(|| {
                 let r = R::new(panel_r.x - want.x, panel_r.y - want.y, panel_r.w, panel_r.h);
                 match fly {
                     Some((k, cx, cy)) => {
@@ -2192,7 +2222,7 @@ impl App {
                     None => (r, rad),
                 }
             });
-            if g.set(shape, glass_op * crate::theme::blur_k(self.m.cfg.transp)) {
+            if g.set(shape, glass_op * crate::theme::blur_k(transp)) {
                 g.commit();
             }
         }
@@ -2200,7 +2230,7 @@ impl App {
             start_anim();
         }
         // a hover or switch began to move in this frame: the motion timer paints the rest
-        if self.m.fx.running() {
+        if self.m.fx.running() || self.m.fxh.borrow().running() {
             start_anim();
         }
     }
@@ -2494,6 +2524,7 @@ impl App {
                 self.ask_ai();
                 return false;
             }
+            "web" => web_search(&self.m.query.text),
             // the calendar answer: the calendar page
             "answer" => {
                 let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
@@ -2595,7 +2626,7 @@ impl App {
         }
         if self.kind() == Some(PanelKind::Start) && self.m.start_view != StartView::Search {
             // the home view: the selected tile or row starts, as with a click
-            if let Some((_, hit, _)) = self.m.start_nav.get(self.m.sel).cloned() {
+            if let Some((_, hit, _)) = self.m.start_nav.get(self.m.sel).cloned().filter(|_| self.m.sel_on) {
                 self.panel_click(hit, 0.0);
             }
             return;
@@ -2653,19 +2684,132 @@ impl App {
                 reveal(&path);
                 true
             }
-            CtxAct::PinStart(id) => {
-                // at the end of the last group
-                self.m.cfg.pin_start(&id);
-                self.m.cfg.save();
-                start_anim();
-                false
-            }
+            CtxAct::PinStart(id) => return self.do_act(CtxAct::Fav(id, true)),
             CtxAct::UnpinStart(id) => {
+                self.m.mark("out");
                 self.m.cfg.unpin_start(&id);
-                self.m.cfg.save();
-                self.m.sel = 0;
+                self.start_done(format!("{} is in All apps only", self.m.app_label(&id)));
                 false
             }
+            CtxAct::Fav(id, on) => {
+                self.m.mark("pin");
+                self.m.cfg.set_fav(&id, on);
+                self.start_done(format!("{} is {}", self.m.app_label(&id), if on { "pinned" } else { "unpinned" }));
+                false
+            }
+            CtxAct::HideApp(id) => {
+                self.m.mark("hide");
+                self.m.cfg.st.hide.push(id.clone());
+                self.m.cfg.st.favs.retain(|x| *x != id);
+                self.start_done(format!("{} is hidden from Start", self.m.app_label(&id)));
+                false
+            }
+            CtxAct::Look(id) => {
+                self.look_open(&id);
+                false
+            }
+            CtxAct::Colour(item, k) => {
+                self.m.mark("colour");
+                if k == 0 {
+                    self.m.cfg.st.colour.remove(&item);
+                } else {
+                    self.m.cfg.st.colour.insert(item, k);
+                }
+                self.start_done("Colour changed".into());
+                false
+            }
+            CtxAct::Order(k) => {
+                self.m.mark("order");
+                self.m.cfg.st.sort = k.min(2);
+                self.start_done(["Most used first", "Sorted by name", "Your own order"][k.min(2) as usize].into());
+                false
+            }
+            CtxAct::Wide(key, on) => {
+                self.m.mark("width");
+                self.m.cfg.st.wide.retain(|x| *x != key);
+                if on {
+                    self.m.cfg.st.wide.push(key);
+                }
+                self.start_done("Section moved".into());
+                false
+            }
+            CtxAct::AllSide(k) => {
+                self.m.mark("side");
+                self.m.cfg.st.opens_all = k == 2;
+                self.m.cfg.show_section(SEC_ALL);
+                if k < 2 {
+                    self.m.cfg.start_all_right = k == 1;
+                }
+                self.m.all_wide = k == 2;
+                self.start_done("All apps moved".into());
+                false
+            }
+            CtxAct::OpenAll(name) => {
+                for id in self.m.folder_list(&name) {
+                    launch_bg(&id);
+                }
+                true
+            }
+            CtxAct::NewGroup(item) => {
+                self.m.mark("group");
+                let gi = self.m.cfg.move_item(&item, None, 0);
+                self.start_done("New group".into());
+                self.m.open_folder = None;
+                self.m.sec_target = 1e6;
+                self.rename_group_start(gi);
+                false
+            }
+            CtxAct::MoveMenu(id) => {
+                let at = self.m.ctx_last.as_ref().map(|c| c.anchor).unwrap_or_default();
+                let mine = self.m.cfg.folder_of(&id);
+                let mut rows: Vec<(String, u32, CtxAct)> = vec![];
+                for (gi, g) in self.m.cfg.groups().iter().enumerate() {
+                    if gi > 0 {
+                        rows.push((String::new(), 0, CtxAct::Separator));
+                    }
+                    rows.push((g.0.clone(), 0xF168, CtxAct::ToGroup(id.clone(), gi)));
+                    for f in g.1.iter().filter_map(|x| x.strip_prefix(FOLDER)).filter(|f| mine.as_deref() != Some(*f)) {
+                        rows.push((f.to_string(), g::FOLDER, CtxAct::AddToFolder(id.clone(), f.to_string())));
+                    }
+                }
+                // a menu longer than the page: the groups only
+                if rows.len() > 18 {
+                    rows.retain(|x| matches!(x.2, CtxAct::ToGroup(..)));
+                }
+                rows.push((String::new(), 0, CtxAct::Separator));
+                rows.push(("New group".into(), g::ADD, CtxAct::NewGroup(id)));
+                self.m.ctx = Some(Ctx { rows, anchor: at, armed: None });
+                false
+            }
+            CtxAct::ToGroup(id, gi) => {
+                self.m.mark("move");
+                let n = self.m.cfg.groups().get(gi).map(|g| (g.0.clone(), g.1.len())).unwrap_or_default();
+                self.m.cfg.move_item(&id, Some(gi), n.1);
+                self.start_done(format!("{} is in {}", self.item_name(&id), n.0));
+                false
+            }
+            CtxAct::SwitchTo(id) => {
+                let hw = self.m.apps.iter().find(|a| a.id == id).and_then(|a| {
+                    let k = a.group_key();
+                    self.m.windows.iter().find(|w| w.group == k || (!w.aumid.is_empty() && w.aumid == a.id) || (!a.path.is_empty() && w.exe.eq_ignore_ascii_case(&a.path))).map(|w| w.hwnd)
+                });
+                match hw {
+                    Some(h) => unsafe {
+                        let h = HWND(h as *mut _);
+                        if IsIconic(h).as_bool() {
+                            let _ = ShowWindowAsync(h, SW_RESTORE);
+                        }
+                        SwitchToThisWindow(h, true);
+                    },
+                    None => launch_bg(&id),
+                }
+                true
+            }
+            CtxAct::PageSize(k) => {
+                self.set_option(62, k);
+                false
+            }
+            CtxAct::Chips(_) => false,
             CtxAct::PinBar(id) => {
                 if !self.m.cfg.pins.contains(&id) {
                     self.m.cfg.pins.push(id);
@@ -2729,28 +2873,26 @@ impl App {
                 true
             }
             CtxAct::AddToFolder(id, name) => {
+                self.m.mark("move");
                 self.m.cfg.add_to_folder(&id, &name);
-                self.m.cfg.save();
-                self.m.sel = 0;
+                self.start_done(format!("{} is in {name}", self.m.app_label(&id)));
                 false
             }
             CtxAct::RemoveFromFolder(id, name) => {
                 // out of the folder, loose in its group right after it
+                self.m.mark("move");
                 self.m.cfg.remove_from_folder(&id, &name);
-                self.m.cfg.save();
-                self.m.sel = 0;
                 if !self.m.cfg.start_folders.iter().any(|f| f.0 == name) {
                     self.m.open_folder = None;
                 }
-                start_anim();
+                self.start_done(format!("{} is out of {name}", self.m.app_label(&id)));
                 false
             }
             CtxAct::Ungroup(name) => {
+                self.m.mark("ungroup");
                 self.m.cfg.ungroup(&name);
-                self.m.cfg.save();
-                self.m.sel = 0;
                 self.m.open_folder = None;
-                start_anim();
+                self.start_done(format!("{name} is taken apart"));
                 false
             }
             CtxAct::RenameFolder(name) => {
@@ -2763,9 +2905,9 @@ impl App {
                 false
             }
             CtxAct::FolderSize(name, k) => {
+                self.m.mark("width");
                 self.m.cfg.set_fsize(&name, k);
-                self.m.cfg.save();
-                start_anim();
+                self.start_done(format!("{name} is {}", if k == AUTO { "as wide as it needs".to_string() } else if k == 0 { "small".into() } else { format!("{} wide", k + 1) }));
                 false
             }
             CtxAct::RenameGroup(gi) => {
@@ -2773,9 +2915,9 @@ impl App {
                 false
             }
             CtxAct::HideSection(key) => {
+                self.m.mark("section");
                 self.m.cfg.hide_section(&key);
-                self.m.cfg.save();
-                self.m.sel = 0;
+                self.start_done(format!("{} is hidden", sec_title(&key)));
                 false
             }
             CtxAct::EditLayout => {
@@ -2791,13 +2933,10 @@ impl App {
             }
             CtxAct::SortFolders => {
                 let apps = self.m.apps.clone();
+                self.m.mark("sort");
                 let n = self.m.cfg.sort_into_folders(&apps, false, false);
-                if n > 0 {
-                    self.m.cfg.save();
-                }
-                start_anim();
                 taskbar::log(&format!("start: {n} apps sorted into folders"));
-                self.m.sel = 0;
+                self.start_done(if n == 1 { "1 app sorted into a folder".into() } else { format!("{n} apps sorted into folders") });
                 false
             }
             CtxAct::Separator => false,
@@ -2807,143 +2946,147 @@ impl App {
     /// The in-page menu for a thing on the Start page or the search page (right-click, power), at `at`.
     fn ctx_for(&self, hit: Hit, at: R) -> Option<Ctx> {
         let m = &self.m;
-        let app_rows = |id: &str, on_start: bool| {
+        let sep = || (String::new(), 0, CtxAct::Separator);
+        let row = |l: &str, gl: u32, a: CtxAct| (l.to_string(), gl, a);
+        // an app: open it; what to do with it on Start; what Windows offers
+        let app_rows = |id: &str| {
             let a = m.apps.iter().find(|a| a.id == id);
-            let mut v = vec![("Open".to_string(), g::OPEN_EXT, CtxAct::Launch(id.to_string()))];
+            let id = id.to_string();
+            let mut v = vec![];
+            if crate::startlay::running(m).contains(&id) {
+                v.push(row("Go to its window", g::WINDOW, CtxAct::SwitchTo(id.clone())));
+                v.push(row("New window", g::NEW_WINDOW, CtxAct::Launch(id.clone())));
+            } else {
+                v.push(row("Open", g::OPEN_EXT, CtxAct::Launch(id.clone())));
+            }
             // a Store app has no program file to show; a packaged desktop program (Terminal) still runs as administrator
             if a.is_some_and(|a| !a.path.is_empty() || a.desktop) {
-                v.push(("Run as administrator".to_string(), g::ADMIN, CtxAct::RunAdmin(id.to_string())));
+                v.push(row("Run as administrator", g::ADMIN, CtxAct::RunAdmin(id.clone())));
             }
             if a.is_some_and(|a| !a.path.is_empty()) {
-                v.push(("Open file location".to_string(), g::FOLDER, CtxAct::Locate(id.to_string())));
+                v.push(row("Open file location", g::FOLDER, CtxAct::Locate(id.clone())));
             }
-            v.push((String::new(), 0, CtxAct::Separator));
-            if on_start {
-                v.push(("Unpin from Start".to_string(), g::UNPIN, CtxAct::UnpinStart(id.to_string())));
-            } else {
-                v.push(("Pin to Start".to_string(), g::PIN, CtxAct::PinStart(id.to_string())));
+            // its own recent files, as in its jump list
+            let recent = rtbcore::apps::recent_items(&id, 4);
+            if !recent.is_empty() {
+                v.push(sep());
+                v.extend(recent.into_iter().map(|(n, p)| (n, g::DOC, CtxAct::OpenPath(p))));
             }
-            if m.cfg.pins.iter().any(|p| p == id) {
-                v.push(("Unpin from taskbar".to_string(), g::UNPIN, CtxAct::UnpinBar(id.to_string())));
-            } else {
-                v.push(("Pin to taskbar".to_string(), g::PIN, CtxAct::PinBar(id.to_string())));
+            v.push(sep());
+            let fav = m.cfg.is_fav(&id);
+            v.push(row(if fav { "Unpin from Start" } else { "Pin to Start" }, if fav { g::UNPIN } else { g::PIN }, CtxAct::Fav(id.clone(), !fav)));
+            let on_bar = m.cfg.pins.contains(&id);
+            v.push(if on_bar { row("Unpin from taskbar", g::UNPIN, CtxAct::UnpinBar(id.clone())) } else { row("Pin to taskbar", g::PIN, CtxAct::PinBar(id.clone())) });
+            v.push(row("Move to\u{2026}", 0xE8DE, CtxAct::MoveMenu(id.clone())));
+            if let Some(f) = m.cfg.folder_of(&id) {
+                v.push((format!("Take out of {f}"), 0xE8C6, CtxAct::RemoveFromFolder(id.clone(), f)));
             }
-            v.push((String::new(), 0, CtxAct::Separator));
+            v.push(row("Name and icon\u{2026}", 0xE70F, CtxAct::Look(id.clone())));
+            v.push(row("Hide from Start", 0xED1A, CtxAct::HideApp(id.clone())));
+            v.push(sep());
             if a.is_some_and(|a| a.packaged) {
-                v.push(("App settings".to_string(), g::SETTINGS, CtxAct::AppSettings(id.to_string())));
+                v.push(row("App settings", g::SETTINGS, CtxAct::AppSettings(id.clone())));
             }
-            v.push(("Uninstall".to_string(), g::DELETE, CtxAct::Uninstall(id.to_string())));
+            v.push(row("Uninstall\u{2026}", g::DELETE, CtxAct::Uninstall(id)));
             v
         };
         let file_rows = |rc: &Recent| {
-            let mut v = vec![("Open".to_string(), g::OPEN_EXT, CtxAct::OpenPath(rc.lnk.clone()))];
+            let mut v = vec![row("Open", g::OPEN_EXT, CtxAct::OpenPath(rc.lnk.clone()))];
             if !rc.target.is_empty() {
-                v.push(("Open file location".to_string(), g::FOLDER, CtxAct::Locate(rc.target.clone())));
-                v.push(("Copy path".to_string(), 0xE8C8, CtxAct::CopyPath(rc.target.clone())));
+                v.push(row("Open file location", g::FOLDER, CtxAct::Locate(rc.target.clone())));
+                v.push(row("Copy path", 0xE8C8, CtxAct::CopyPath(rc.target.clone())));
             }
             v
         };
-        // the folders an app can go to (every one it is not in), and out of its own
-        let folder_rows = |id: &str| {
-            let mine = m.cfg.folder_of(id);
-            let mut v = vec![(String::new(), 0, CtxAct::Separator)];
-            if let Some(f) = &mine {
-                v.push(("Take out of folder".to_string(), 0xE8C6, CtxAct::RemoveFromFolder(id.to_string(), f.clone())));
-            }
-            for (f, _) in m.cfg.start_folders.iter().filter(|f| mine.as_deref() != Some(f.0.as_str())).take(8) {
-                v.push((format!("Add to {f}"), g::FOLDER, CtxAct::AddToFolder(id.to_string(), f.clone())));
-            }
-            v
+        let colours = |item: &str| {
+            let now = m.cfg.st.colour.get(item).copied().unwrap_or(0);
+            CtxAct::Chips((0..=COLOURS.len() as u8).map(|k| (String::new(), now == k, CtxAct::Colour(item.to_string(), k))).collect())
         };
-        // a folder's own menu: its size (the one it has ticked), its name, ungroup
+        let order = || CtxAct::Chips(["Use", "Name", "Own"].iter().enumerate().map(|(k, l)| (l.to_string(), m.cfg.st.sort as usize == k, CtxAct::Order(k as u8))).collect());
+        // a folder: how wide its card is, its colour, the order inside; its name; open or take apart
         let folder_menu = |name: &str| {
             let now = m.cfg.fsize(name);
-            let mut v: Vec<(String, u32, CtxAct)> = ["Small", "Medium", "Large"].iter().enumerate().map(|(k, l)| (l.to_string(), if now as usize == k { g::CHECK } else { 0xECA5 }, CtxAct::FolderSize(name.to_string(), k as u8))).collect();
-            v.push((String::new(), 0, CtxAct::Separator));
-            v.push(("Rename".to_string(), 0xE8AC, CtxAct::RenameFolder(name.to_string())));
-            v.push(("Ungroup (apps stay on Start)".to_string(), 0xE8C6, CtxAct::Ungroup(name.to_string())));
-            v.push((String::new(), 0, CtxAct::Separator));
-            v.push(("Sort into folders".to_string(), SORT_GLYPH, CtxAct::SortFolders));
+            let mut sizes = vec![("Auto".to_string(), now == AUTO, CtxAct::FolderSize(name.to_string(), AUTO)), ("Small".to_string(), now == 0, CtxAct::FolderSize(name.to_string(), 0))];
+            sizes.extend((1..=4u8).map(|k| ((k + 1).to_string(), now == k, CtxAct::FolderSize(name.to_string(), k))));
+            let mut v = vec![row("Width", 0, CtxAct::Chips(sizes)), row("Colour", 0, colours(&format!("{FOLDER}{name}"))), row("Order", 0, order()), sep()];
+            v.push(row("Rename", 0xE8AC, CtxAct::RenameFolder(name.to_string())));
+            v.push(row("Move to a new group", g::ADD, CtxAct::NewGroup(format!("{FOLDER}{name}"))));
+            let n = m.folder_list(name).len();
+            if (2..=8).contains(&n) {
+                v.push((format!("Open all {n} apps"), g::OPEN_EXT, CtxAct::OpenAll(name.to_string())));
+            }
+            v.push(sep());
+            v.push(row("Take the folder apart", 0xE8C6, CtxAct::Ungroup(name.to_string())));
             v
         };
+        let size = || {
+            let now = page_step(&m.cfg.st);
+            CtxAct::Chips(["Small", "Normal", "Large"].iter().enumerate().map(|(k, l)| (l.to_string(), now == Some(k as u8), CtxAct::PageSize(k as u8))).collect())
+        };
         let grp_item = |gi: usize, ii: usize| m.start_grps.iter().find(|x| x.gi == gi).and_then(|x| x.items.get(ii)).cloned();
+        let home = self.kind() == Some(PanelKind::Start) && m.start_view == StartView::Home;
         let rows = match hit {
-            Hit::Tile(si, i) => {
-                let sec = m.start_secs.get(si)?;
-                let id = sec.ids.get(i)?.clone();
-                let mut v = app_rows(&id, m.cfg.on_start(&id));
-                v.extend(folder_rows(&id));
-                v
-            }
+            Hit::Tile(..) | Hit::GSub(..) | Hit::FApp(_) | Hit::AllApp(_) => app_rows(&crate::startlay::hit_app(m, hit)?),
             Hit::GItem(gi, ii) => {
                 let item = grp_item(gi, ii)?;
                 match item.strip_prefix(FOLDER) {
                     Some(name) => folder_menu(name),
-                    None => {
-                        let mut v = app_rows(&item, true);
-                        v.extend(folder_rows(&item));
-                        v.push(("Sort into folders".to_string(), SORT_GLYPH, CtxAct::SortFolders));
-                        v
-                    }
+                    None => app_rows(&item),
                 }
             }
-            Hit::GMore(gi, ii) => folder_menu(grp_item(gi, ii)?.strip_prefix(FOLDER)?),
-            Hit::GSub(gi, ii, k) => {
-                let name = grp_item(gi, ii)?.strip_prefix(FOLDER)?.to_string();
-                let id = self.folder_list(&name).get(k)?.clone();
-                let mut v = app_rows(&id, true);
-                v.extend(folder_rows(&id));
-                v
-            }
-            Hit::FApp(i) => {
-                let name = m.open_folder.clone()?;
-                let id = self.folder_list(&name).get(i)?.clone();
-                let mut v = app_rows(&id, true);
-                v.extend(folder_rows(&id));
-                v
-            }
-            Hit::FTitle => folder_menu(m.open_folder.as_deref()?),
+            Hit::GMore(gi, ii) | Hit::GEdge(gi, ii) => folder_menu(grp_item(gi, ii)?.strip_prefix(FOLDER)?),
+            Hit::FTitle | Hit::FCard => folder_menu(m.open_folder.as_deref()?),
             Hit::GTitle(gi) => {
-                m.cfg.groups().get(gi)?;
+                let name = m.cfg.groups().get(gi)?.0.clone();
                 vec![
-                    ("Rename group".to_string(), 0xE8AC, CtxAct::RenameGroup(gi)),
-                    ("Sort into folders".to_string(), SORT_GLYPH, CtxAct::SortFolders),
-                    (String::new(), 0, CtxAct::Separator),
-                    ("Edit layout".to_string(), 0xE70F, CtxAct::EditLayout),
+                    row("Colour", 0, colours(&format!("group:{name}"))),
+                    row("Order", 0, order()),
+                    sep(),
+                    row("Rename", 0xE8AC, CtxAct::RenameGroup(gi)),
+                    row("Sort single apps into folders", SORT_GLYPH, CtxAct::SortFolders),
+                    sep(),
+                    row("Customise Start", 0xE70F, CtxAct::EditLayout),
                 ]
             }
-            Hit::SecHead(si) => {
-                let key = if si == crate::startlay::ALL_SEC { SEC_ALL.to_string() } else { m.start_secs.get(si)?.key.clone() };
-                let mut v = vec![];
-                if key != SEC_PINNED {
-                    v.push(("Hide".to_string(), 0xED1A, CtxAct::HideSection(key.clone())));
+            Hit::SecHead(si) | Hit::SecGrip(si) => {
+                if si == crate::startlay::ALL_SEC {
+                    let now = if m.cfg.st.opens_all { 2 } else { m.cfg.start_all_right as u8 };
+                    vec![
+                        row("Place", 0, CtxAct::Chips(["Left", "Right", "Whole page"].iter().enumerate().map(|(k, l)| (l.to_string(), now as usize == k, CtxAct::AllSide(k as u8))).collect())),
+                        sep(),
+                        row("Hide", 0xED1A, CtxAct::HideSection(SEC_ALL.to_string())),
+                        row("Customise Start", 0xE70F, CtxAct::EditLayout),
+                    ]
+                } else {
+                    let key = m.start_secs.get(si)?.key.clone();
+                    let wide = m.cfg.st.wide.contains(&key);
+                    vec![
+                        row("Width", 0, CtxAct::Chips(vec![("Column".into(), !wide, CtxAct::Wide(key.clone(), false)), ("Whole page".into(), wide, CtxAct::Wide(key.clone(), true))])),
+                        sep(),
+                        row("Hide", 0xED1A, CtxAct::HideSection(key)),
+                        row("Customise Start", 0xE70F, CtxAct::EditLayout),
+                    ]
                 }
-                v.push(("Edit layout".to_string(), 0xE70F, CtxAct::EditLayout));
-                v
             }
-            Hit::AllApp(ai) => {
-                let id = m.apps.get(ai)?.id.clone();
-                let mut v = app_rows(&id, m.cfg.on_start(&id));
-                v.extend(folder_rows(&id));
-                v
-            }
+            // the page itself
+            Hit::EditBtn | Hit::PageEdge(..) | Hit::StartField if home => vec![row("Page", 0, size()), sep(), row("Customise Start", 0xE70F, CtxAct::EditLayout)],
             Hit::Recent(j) => file_rows(m.recent.get(j)?),
             // a search result: what Windows offers for its kind
             Hit::Result(i) => {
                 let h = flat_hits(m).get(i).cloned()?;
                 match h.kind {
-                    "app" => app_rows(&h.target, m.cfg.on_start(&h.target)),
+                    "app" => app_rows(&h.target),
                     "file" => vec![
-                        ("Open".to_string(), g::OPEN_EXT, CtxAct::OpenPath(h.target.clone())),
-                        ("Open file location".to_string(), g::FOLDER, CtxAct::Locate(h.target.clone())),
-                        ("Copy path".to_string(), 0xE8C8, CtxAct::CopyPath(h.target.clone())),
+                        row("Open", g::OPEN_EXT, CtxAct::OpenPath(h.target.clone())),
+                        row("Open file location", g::FOLDER, CtxAct::Locate(h.target.clone())),
+                        row("Copy path", 0xE8C8, CtxAct::CopyPath(h.target.clone())),
                     ],
-                    "window" => vec![("Close window".to_string(), g::CLOSE, CtxAct::CloseWindow(h.target.parse().unwrap_or(0)))],
-                    "setting" => vec![("Open".to_string(), g::OPEN_EXT, CtxAct::OpenSettings(h.target.clone()))],
+                    "window" => vec![row("Close window", g::CLOSE, CtxAct::CloseWindow(h.target.parse().unwrap_or(0)))],
+                    "setting" => vec![row("Open", g::OPEN_EXT, CtxAct::OpenSettings(h.target.clone()))],
                     _ => return None,
                 }
             }
-            Hit::Foot(k) if k == crate::pages::FOOT_POWER => power_rows(),
+            Hit::Foot(k) if k == crate::pages::FOOT_POWER => power_rows(m),
             _ => return None,
         };
         Some(Ctx { rows, anchor: at, armed: None })
@@ -2953,7 +3096,7 @@ impl App {
     fn ctx_click(&mut self, i: usize) {
         let Some(c) = self.m.ctx.clone() else { return };
         let Some((_, _, act)) = c.rows.get(i).cloned() else { return };
-        if act == CtxAct::Separator {
+        if act == CtxAct::Separator || matches!(act, CtxAct::Chips(_)) {
             return;
         }
         if matches!(act, CtxAct::Uninstall(_)) && c.armed != Some(i) {
@@ -2972,6 +3115,8 @@ impl App {
                 return;
             }
         }
+        // (a menu that leads to another keeps its place)
+        self.m.ctx_last = Some(c);
         self.m.ctx = None;
         if self.do_act(act) {
             self.close_panel();
@@ -2990,6 +3135,8 @@ impl App {
         let old = self.m.start_view;
         self.m.prev_view = old;
         self.m.start_view = v;
+        // the results come in fresh
+        self.m.fx.forget_all("rr:");
         // search results replace the page at once (typing must feel instant); the other views slide
         self.m.view_t0 = None;
         self.m.sel = 0;
@@ -3030,15 +3177,130 @@ impl App {
         self.m.start_grps.iter().find(|x| x.gi == gi)?.items.get(ii)?.strip_prefix(FOLDER).map(String::from)
     }
 
-    /// A folder's apps as the page shows them: the most used first, only installed ones.
+    /// A folder's apps as the page shows them.
     fn folder_list(&self, name: &str) -> Vec<String> {
-        let score = crate::usage::scores();
-        self.m.cfg.folder_shown(name, &score).into_iter().filter(|id| self.m.apps.iter().any(|a| a.id == *id)).collect()
+        self.m.folder_list(name)
+    }
+
+    /// A change of Start is done: saved, said (with its Undo), and the page glides to it.
+    fn start_done(&mut self, text: String) {
+        self.m.cfg.save();
+        self.m.sel = 0;
+        self.m.sel_on = false;
+        self.m.done(text);
+        start_anim();
+    }
+
+    /// Back one step (or forward again).
+    fn start_undo(&mut self, back: bool) {
+        self.commit_rename();
+        let m = &mut self.m;
+        let ok = if back { m.steps.undo(&mut m.cfg) } else { m.steps.redo(&mut m.cfg) }.is_some();
+        m.ctx = None;
+        if !ok {
+            return;
+        }
+        if m.open_folder.as_ref().is_some_and(|n| !m.cfg.start_folders.iter().any(|f| f.0 == *n)) {
+            m.open_folder = None;
+        }
+        m.all_wide = m.cfg.st.opens_all;
+        m.cfg.save();
+        m.toast = Some((if back { "Undone" } else { "Done again" }.into(), std::time::Instant::now(), false));
+        m.sel_on = false;
+        start_anim();
+        self.paint_panel();
+    }
+
+    /// What a menu or a message calls an item ("folder:<name>" or an app).
+    fn item_name(&self, item: &str) -> String {
+        item.strip_prefix(FOLDER).map(String::from).unwrap_or_else(|| self.m.app_label(item))
+    }
+
+    /// The card where an app gets its own name and icon, beside the app.
+    fn look_open(&mut self, id: &str) {
+        self.commit_rename();
+        let near = self.m.start_nav.iter().find(|(_, h, _)| crate::startlay::hit_app(&self.m, *h).as_deref() == Some(id)).map(|x| x.0);
+        let at = self.m.ctx_last.as_ref().map(|c| c.anchor).or(near).unwrap_or_default();
+        self.m.look_of = Some((id.to_string(), at));
+        self.m.rename_key = Some(format!("app:{id}"));
+        self.m.renaming = Some(rename_field(&self.m.app_label(id)));
+        self.m.caret = true;
+        start_anim();
+    }
+
+    /// An app of Start starts. Ctrl: the page stays for the next one; Shift: as administrator.
+    fn start_app(&mut self, id: &str) {
+        let (ctrl, shift) = key_mods();
+        self.start_app_as(id, ctrl && !shift, shift);
+    }
+    fn start_app_as(&mut self, id: &str, stay: bool, admin: bool) {
+        if self.m.new_apps.iter().any(|x| x.0 == id) && !self.m.cfg.st.seen.iter().any(|x| x == id) {
+            self.m.cfg.st.seen.push(id.to_string());
+        }
+        self.m.cfg.save();
+        if admin {
+            self.do_act(CtxAct::RunAdmin(id.to_string()));
+        } else {
+            launch_bg(id);
+        }
+        if stay {
+            self.m.toast = Some((format!("{} is opening", self.m.app_label(id)), std::time::Instant::now(), false));
+            start_anim();
+            self.paint_panel();
+        } else {
+            self.close_panel();
+        }
+    }
+
+    /// The page, or a folder's card, follows the pulled edge.
+    fn pull_tick(&mut self, x: f32, y: f32) {
+        let s = self.panel.as_ref().and_then(|p| self.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
+        if let Some((sx, sy, (x0, y0), (w0, h0))) = self.m.rsz {
+            // a page centred over its island grows to both sides
+            let two = if self.m.cfg.apps_left && (self.m.cfg.full || self.m.cfg.isl_pos[APPS].is_none()) { 1.0 } else { 2.0 };
+            let st = &mut self.m.cfg.st;
+            if sx != 0 {
+                st.w = ((w0 + (x - x0) * sx as f32 * two) / s).clamp(PAGE_MIN.0, PAGE_MAX.0).round() as u16;
+            }
+            if sy != 0 {
+                st.h = ((h0 + (y - y0) * sy as f32) / s).clamp(PAGE_MIN.1, PAGE_MAX.1).round() as u16;
+            }
+            // near the first size it settles there
+            if (st.w as f32 - PAGE_W).abs() < 8.0 {
+                st.w = 0;
+            }
+            if (st.h as f32 - PAGE_H).abs() < 8.0 {
+                st.h = 0;
+            }
+        } else if let Some((name, x0, cells, cw)) = self.m.fsz.clone() {
+            let n = (cells + (x - x0) / cw).round().clamp(1.0, SIZE_MAX as f32 + 1.0) as u8;
+            self.m.cfg.set_fsize(&name, n.max(2) - 1);
+        }
+        start_anim();
+        self.paint_panel();
+    }
+
+    fn pull_end(&mut self) {
+        if self.m.rsz.take().is_some() {
+            self.start_done("Page size changed".into());
+        } else if let Some((name, ..)) = self.m.fsz.take() {
+            self.start_done(format!("{name} has its own width"));
+        }
+        // a press without a pull changed nothing
+        if !self.m.steps.can().0 {
+            self.m.toast = None;
+        }
+        self.paint_panel();
     }
 
     /// The folder opens over the page (its apps, its name to click and rename).
     fn show_folder(&mut self, name: &str) {
         self.commit_rename();
+        // it grows out of its own card or square
+        let item = format!("{FOLDER}{name}");
+        self.m.fold_from = self.m.start_grps.iter().find_map(|g| g.rest.iter().find(|x| x.0 == item).map(|x| x.1)).unwrap_or_default();
+        self.m.sel_on = false;
+        self.m.look_of = None;
         self.m.open_folder = Some(name.to_string());
         self.m.fold_scroll = 0.0;
         self.m.sel = 0;
@@ -3073,6 +3335,8 @@ impl App {
         self.commit_rename();
         self.m.open_folder = None;
         self.m.start_edit = on;
+        self.m.all_wide = !on && self.m.cfg.st.opens_all;
+        self.m.look_of = None;
         self.m.secdrag = None;
         self.m.letters = false;
         self.m.ctx = None;
@@ -3088,6 +3352,19 @@ impl App {
         let Some((r, _, col)) = self.m.start_nav.get(self.m.sel).cloned() else { return };
         let (lv, rv) = self.m.start_cols;
         let s = self.panel.as_ref().and_then(|p| self.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
+        if col >= 2 {
+            // the open folder scrolls to the row
+            if col == 2 {
+                let f = self.m.fold_r;
+                if r.b() > f.b() - 8.0 * s {
+                    self.m.fold_scroll += r.b() - f.b() + 14.0 * s;
+                } else if r.y < f.y + 46.0 * s {
+                    self.m.fold_scroll = (self.m.fold_scroll - (f.y + 50.0 * s - r.y)).max(0.0);
+                }
+                start_anim();
+            }
+            return;
+        }
         let (view, scroll, target) = if col == 0 { (lv, self.m.all_scroll, &mut self.m.all_target) } else { (rv, self.m.sec_scroll, &mut self.m.sec_target) };
         // where it is once the glide in progress ends
         let y = r.y + scroll - *target;
@@ -3182,7 +3459,19 @@ impl App {
         let Some(buf) = self.m.renaming.take() else { return };
         let Some(key) = self.m.rename_key.take() else { return };
         let new = buf.text.trim().to_string();
-        if let Some(gi) = key.strip_prefix("group:").and_then(|x| x.parse::<usize>().ok()) {
+        self.m.mark("name");
+        if let Some(id) = key.strip_prefix("app:").map(String::from) {
+            // its own name again (or nothing): no name of the user's
+            self.m.look_of = None;
+            let app = self.m.apps.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_default();
+            if new.is_empty() || new == app {
+                self.m.cfg.st.alias.remove(&id);
+            } else {
+                self.m.cfg.st.alias.insert(id, new);
+            }
+            self.m.cfg.save();
+            start_anim();
+        } else if let Some(gi) = key.strip_prefix("group:").and_then(|x| x.parse::<usize>().ok()) {
             if self.m.cfg.rename_group(gi, &new) {
                 self.m.cfg.save();
             }
@@ -3197,6 +3486,7 @@ impl App {
                 self.m.cfg.save();
             }
         }
+        self.m.steps.tidy(&self.m.cfg);
     }
 
     /// Re-run the search for the scope now chosen.
@@ -3305,16 +3595,14 @@ impl App {
             }
             Hit::AllApp(ai) => {
                 if let Some(id) = self.m.apps.get(ai).map(|a| a.id.clone()) {
-                    launch_bg(&id);
+                    self.start_app(&id);
                 }
-                self.close_panel();
                 return;
             }
             Hit::Tile(si, i) => {
                 if let Some((_, id)) = self.tile_app(si, i) {
-                    launch_bg(&id);
+                    self.start_app(&id);
                 }
-                self.close_panel();
                 return;
             }
             Hit::FolderName | Hit::FCard => {}
@@ -3327,18 +3615,14 @@ impl App {
                             let n = n.to_string();
                             self.show_folder(&n);
                         }
-                        None => {
-                            launch_bg(&item);
-                            self.close_panel();
-                        }
+                        None => self.start_app(&item),
                     }
                     return;
                 }
             }
             Hit::GSub(gi, ii, k) => {
                 if let Some(id) = self.grp_folder(gi, ii).and_then(|n| self.folder_list(&n).get(k).cloned()) {
-                    launch_bg(&id);
-                    self.close_panel();
+                    self.start_app(&id);
                     return;
                 }
             }
@@ -3352,8 +3636,7 @@ impl App {
             Hit::GTitle(gi) => self.rename_group_start(gi),
             Hit::FApp(i) => {
                 if let Some(id) = self.m.open_folder.clone().and_then(|n| self.folder_list(&n).get(i).cloned()) {
-                    launch_bg(&id);
-                    self.close_panel();
+                    self.start_app(&id);
                     return;
                 }
             }
@@ -3373,17 +3656,14 @@ impl App {
             Hit::SecHide(si) => {
                 let key = if si == crate::startlay::ALL_SEC { Some(SEC_ALL.to_string()) } else { self.m.start_secs.get(si).map(|x| x.key.clone()) };
                 if let Some(k) = key {
-                    self.m.cfg.hide_section(&k);
-                    self.m.cfg.save();
-                    self.m.sel = 0;
-                    start_anim();
+                    self.do_act(CtxAct::HideSection(k));
                 }
             }
             Hit::SecShow(k) => {
                 if let Some(key) = self.m.cfg.start_hidden.get(k).cloned() {
+                    self.m.mark("section");
                     self.m.cfg.show_section(&key);
-                    self.m.cfg.save();
-                    start_anim();
+                    self.start_done(format!("{} shows", sec_title(&key)));
                 }
             }
             Hit::EditBtn => {
@@ -3392,10 +3672,70 @@ impl App {
                 return;
             }
             Hit::EditReset => {
-                self.m.cfg.reset_layout();
-                self.m.cfg.save();
-                self.m.sel = 0;
+                self.set_option(65, 0);
+            }
+            Hit::ListWide => {
+                self.m.all_wide = !self.m.all_wide;
+                self.m.letters = false;
+                self.m.all_target = 0.0;
+                self.m.sel_on = false;
                 start_anim();
+            }
+            Hit::ListOut => self.m.letters = false,
+            Hit::ToastUndo | Hit::EUndo => {
+                self.start_undo(true);
+                return;
+            }
+            Hit::ERedo => {
+                self.start_undo(false);
+                return;
+            }
+            Hit::CtxChip(i, k) => {
+                let act = self.m.ctx.as_ref().and_then(|c| c.rows.get(i)).and_then(|r| if let CtxAct::Chips(v) = &r.2 { v.get(k).map(|x| x.2.clone()) } else { None });
+                if let Some(act) = act {
+                    let mut keep = self.m.ctx.clone();
+                    self.do_act(act.clone());
+                    // the menu stays: the choice shows on the page at once, another one is one click away
+                    if let Some(CtxAct::Chips(v)) = keep.as_mut().and_then(|c| c.rows.get_mut(i)).map(|r| &mut r.2) {
+                        for x in v.iter_mut() {
+                            x.1 = x.2 == act;
+                        }
+                    }
+                    self.m.ctx = keep;
+                    start_anim();
+                }
+            }
+            Hit::LookCard | Hit::PageEdge(..) | Hit::GEdge(..) => {}
+            Hit::LookPic => {
+                // Windows' own picker takes the focus (the page closes); the picture is there when Start opens again
+                if let Some((id, _)) = self.m.look_of.clone() {
+                    self.close_panel();
+                    if std::env::var_os("RTB_SELFTEST").is_none() {
+                        std::thread::spawn(move || {
+                            let _c = util::Com::init();
+                            if let Some(p) = settings::pick_path(false) {
+                                if let Ok(mut g) = PICKED.lock() {
+                                    *g = Some((id, p));
+                                }
+                                let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                                unsafe {
+                                    let _ = PostMessageW(Some(h), WM_RECENT, WPARAM(0), LPARAM(0));
+                                }
+                            }
+                        });
+                    }
+                }
+                return;
+            }
+            Hit::LookReset => {
+                if let Some((id, _)) = self.m.look_of.take() {
+                    self.m.renaming = None;
+                    self.m.rename_key = None;
+                    self.m.mark("look");
+                    self.m.cfg.st.alias.remove(&id);
+                    self.m.cfg.st.pics.remove(&id);
+                    self.start_done(format!("{} looks as at first", self.m.app_label(&id)));
+                }
             }
             Hit::Recent(i) => {
                 if let Some(rc) = self.m.recent.get(i).cloned() {
@@ -3471,7 +3811,8 @@ impl App {
                 let s = self.bars.get(bar).map(|b| b.mon.scale()).unwrap_or(1.0);
                 self.m.all_target = crate::startlay::letter_y(&self.m, gi, s);
                 // the selection goes to the group's first app
-                if let Some(first) = crate::pages::app_groups(&self.m.apps).get(gi).and_then(|g| g.1.first().copied()) {
+                self.m.sel_on = true;
+                if let Some(first) = crate::startlay::list_groups(&self.m).get(gi).and_then(|g| g.1.first().copied()) {
                     if let Some(k) = self.m.start_nav.iter().position(|(_, h, _)| *h == Hit::AllApp(first)) {
                         self.m.sel = k;
                     }
@@ -3485,6 +3826,7 @@ impl App {
                     ("Change account settings".to_string(), g::SETTINGS, CtxAct::OpenPath("ms-settings:yourinfo".into())),
                     (String::new(), 0, CtxAct::Separator),
                     ("Lock".to_string(), g::LOCK, CtxAct::Power("lock")),
+                    ("Switch user".to_string(), 0xE716, CtxAct::Power("switch")),
                     ("Sign out".to_string(), g::SIGNOUT, CtxAct::Power("signout")),
                 ];
                 self.m.ctx = Some(Ctx { rows, anchor: at, armed: None });
@@ -4470,6 +4812,10 @@ impl App {
             // older option numbers (per-island auto-hide 31 / 32, the full-width bar's auto-hide 38, "Islands: Hide /
             // Keep shown" 33, the left island's own auto-hide 30 0 / 1): gone, they change nothing any more
             30..=38 => return,
+            50..=69 => {
+                self.start_option(o, v);
+                return;
+            }
             7 => {
                 let on = !rtbcore::aiwall::enabled();
                 if let Err(e) = rtbcore::aiwall::set_enabled(on) {
@@ -4522,6 +4868,108 @@ impl App {
                 self.raise_panel();
             }
         }
+    }
+
+    /// Settings > Start and the page's own strip in edit mode: option `o` set to `v`. Every one is a step of undo and
+    /// shows at once.
+    fn start_option(&mut self, o: u8, v: u8) {
+        if o == 67 {
+            // the page itself, ready to change
+            let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+            self.open_panel(PanelKind::Start, bar);
+            self.set_edit(true);
+            return;
+        }
+        self.m.mark("look");
+        let st = &mut self.m.cfg.st;
+        let what = match o {
+            50 => {
+                st.icon = v.min(2);
+                "Icon size changed"
+            }
+            51 => {
+                st.dense = v.min(2);
+                "Density changed"
+            }
+            52 => {
+                st.names = !st.names;
+                if st.names { "Names show" } else { "Names are hidden" }
+            }
+            53 => {
+                st.cols = if v == 0 { 0 } else { v.clamp(4, 14) };
+                "Columns changed"
+            }
+            54 => {
+                st.sort = v.min(2);
+                "Order changed"
+            }
+            55 => {
+                st.field_low = v == 1;
+                "Search moved"
+            }
+            56 => {
+                if let Some(x) = st.look_in.get_mut(v as usize) {
+                    *x = !*x;
+                }
+                "Search changed"
+            }
+            57 => {
+                st.opens_all = v == 1;
+                "Opening changed"
+            }
+            58 => {
+                st.accent = if v == 0 { None } else { ACCENTS.get(v as usize - 1).copied() };
+                "Accent changed"
+            }
+            59 => {
+                st.transp = if st.transp.is_some() { None } else { Some(self.m.cfg.transp) };
+                st.tint = if st.tint.is_some() { None } else { Some(self.m.cfg.strength) };
+                // both together: a look of its own, or the bar's
+                if st.transp.is_some() != st.tint.is_some() {
+                    st.tint = st.transp.map(|_| self.m.cfg.strength);
+                }
+                "Look changed"
+            }
+            61 => {
+                st.radius = [8, 16, 24, 32][v.min(3) as usize];
+                "Corners changed"
+            }
+            62 => {
+                (st.w, st.h) = PAGE_STEPS[v.min(2) as usize];
+                "Page size changed"
+            }
+            63 => {
+                // All apps: left, right, off
+                if v == 2 {
+                    self.m.cfg.hide_section(SEC_ALL);
+                } else {
+                    self.m.cfg.show_section(SEC_ALL);
+                    self.m.cfg.start_all_right = v == 1;
+                }
+                "All apps moved"
+            }
+            64 => {
+                st.hide.clear();
+                "Hidden apps show again"
+            }
+            66 => {
+                if let Some(k) = [SEC_FAVS, SEC_FREQ, SEC_RECENT, SEC_PINNED].get(v as usize) {
+                    if self.m.cfg.start_hidden.iter().any(|x| x == k) {
+                        self.m.cfg.show_section(k);
+                    } else {
+                        self.m.cfg.hide_section(k);
+                    }
+                }
+                "Sections changed"
+            }
+            _ => {
+                self.m.cfg.reset_look();
+                self.m.all_wide = false;
+                "Back to the default look"
+            }
+        };
+        self.start_done(what.into());
+        self.paint_panel();
     }
 
     /// The open page above the bar's windows again (new island windows go to the top).
@@ -4631,6 +5079,7 @@ impl App {
             }
         }
         let fx = self.m.fx.running()
+            || self.m.fxh.borrow().running()
             || self.m.ctx_t0.is_some_and(|t| t.elapsed().as_secs_f32() < 0.17)
             || self.m.ctx_out.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() < 0.13);
         if self.m.sdrag.as_ref().is_some_and(|d| d.moved) {
@@ -4794,7 +5243,7 @@ impl App {
                 }
             }
             Hit::Tile(si, i) => match self.tile_app(si, i) {
-                Some((_, id)) => (id, None),
+                Some((k, id)) => (id, (k == SEC_FAVS).then(|| "favs".to_string())),
                 None => return,
             },
             Hit::AllApp(ai) => match self.m.apps.get(ai) {
@@ -4803,17 +5252,12 @@ impl App {
             },
             _ => return,
         };
-        let folder = id.strip_prefix(FOLDER).map(String::from);
-        let name = match &folder {
-            Some(n) => n.clone(),
-            None => self.m.apps.iter().find(|a| a.id == id).map(|a| a.name.clone()).unwrap_or_else(|| lost_pin_name(&id)),
-        };
-        let span = folder.as_ref().map(|n| self.m.cfg.fsize(n) as usize + 1).unwrap_or(1);
+        let name = self.item_name(&id);
         // a row (All apps, Recently added) is carried as a tile, held at its middle
-        let cell = self.m.start_grps.iter().flat_map(|g| g.rest.iter()).find(|(k, _)| !k.starts_with(FOLDER)).map(|(_, r)| (r.w - 6.0 * s, r.h - 4.0 * s)).unwrap_or((96.0 * s, 92.0 * s));
-        let big = !matches!(hit, Hit::AllApp(_)) && r.h >= 60.0 * s;
+        let cell = (72.0 * s, (self.m.cfg.st.icon_px() + 28.0) * s);
+        let big = !matches!(hit, Hit::AllApp(_)) && r.h >= 40.0 * s && r.w < r.h * 2.0 && !id.starts_with(FOLDER);
         let (size, grab) = if big { ((r.w, r.h), (x - r.x, y - r.y)) } else { (cell, (cell.0 / 2.0, cell.1 * 0.45)) };
-        self.m.sdrag = Some(SDrag { id, name, src, span, x0: x, y0: y, x, y, grab, size, moved: false, over: None, at: DropAt::None, since: std::time::Instant::now(), bar_at: None });
+        self.m.sdrag = Some(SDrag { id, name, src, x0: x, y0: y, x, y, grab, size, moved: false, over: None, at: DropAt::None, since: std::time::Instant::now(), bar_at: None });
     }
 
     /// The carried item is let go (or the drag is dropped): it glides from the pointer to its place while its lifted
@@ -4912,7 +5356,14 @@ impl App {
         let now = std::time::Instant::now();
         let mut over: Option<String> = None;
         let mut at = DropAt::None;
-        if !on_bar && in_col {
+        // the Pinned section takes an app at the place under the pointer
+        let favs = self.m.start_secs.iter().position(|x| x.key == SEC_FAVS && x.r.inset(-6.0 * s, -8.0 * s).has(d.x, d.y));
+        if let Some(si) = favs.filter(|_| !on_bar && !d.id.starts_with(FOLDER)) {
+            let n = self.m.start_secs[si].ids.len();
+            let cells: Vec<R> = (0..n).filter_map(|i| self.m.start_nav.iter().find(|x| x.1 == Hit::Tile(si, i)).map(|x| x.0)).collect();
+            over = Some("favs".to_string());
+            at = crate::model::group_drop(&cells, d.x, d.y, &|_| false, if d.over.as_deref() == Some("favs") { d.at } else { DropAt::None });
+        } else if !on_bar && in_col {
             if let Some(g) = self.m.start_grps.iter().find(|g| g.r.inset(-6.0 * s, -12.0 * s).has(d.x, d.y)) {
                 let key = format!("grp:{}", g.gi);
                 let prev = if d.over.as_deref() == Some(key.as_str()) { d.at } else { DropAt::None };
@@ -4942,7 +5393,21 @@ impl App {
     fn drop_carried(&mut self, d: SDrag) {
         let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
         self.end_carry(&d);
-        if let Some(at) = d.bar_at {
+        self.m.mark("move");
+        let what = self.item_name(&d.id);
+        let mut said = None;
+        if d.over.as_deref() == Some("favs") {
+            if let DropAt::Gap { at, .. } = d.at {
+                // shown places to stored ones: pinned apps that are not installed now keep theirs
+                let shown: Vec<String> = self.m.cfg.st.favs.iter().filter(|x| self.m.apps.iter().any(|a| a.id == **x)).cloned().collect();
+                let before = shown.iter().skip(at).find(|x| **x != d.id).cloned();
+                let f = &mut self.m.cfg.st.favs;
+                f.retain(|x| *x != d.id);
+                let i = before.and_then(|b| f.iter().position(|x| *x == b)).unwrap_or(f.len());
+                f.insert(i, d.id.clone());
+                said = Some(format!("{what} is pinned"));
+            }
+        } else if let Some(at) = d.bar_at {
             // the pinned app at that place on the bar: the new one goes before it
             let before = self.bars.get(bar).and_then(|b| b.dock.iter().filter(|x| x.pinned && x.app_id.as_deref() != Some(d.id.as_str())).nth(at)).and_then(|x| x.app_id.clone());
             let pins = &mut self.m.cfg.pins;
@@ -4952,7 +5417,9 @@ impl App {
                 None => pins.push(d.id.clone()),
             }
             self.m.cfg.pins_set = true;
+            self.m.toast = Some((format!("{what} is on the taskbar"), std::time::Instant::now(), false));
         } else if d.over.as_deref() == Some("new") {
+            said = Some("New group".to_string());
             let gi = self.m.cfg.move_item(&d.id, None, 0);
             self.rename_group_start(gi);
         } else if let Some(gi) = d.over.as_deref().and_then(|k| k.strip_prefix("grp:")).and_then(|x| x.parse::<usize>().ok()) {
@@ -4964,7 +5431,9 @@ impl App {
                         let apps = self.m.apps.clone();
                         let joined = target.starts_with(FOLDER);
                         if let Some(name) = self.m.cfg.merge_into(&d.id, &target, &apps) {
+                            said = Some(format!("{what} is in {name}"));
                             if !joined {
+                                self.m.fold_from = g.rest[k].1;
                                 // a new folder: it opens with its name ready to type
                                 self.m.open_folder = Some(name.clone());
                                 self.m.fold_scroll = 0.0;
@@ -4983,12 +5452,20 @@ impl App {
                         Some((k, _)) => list.iter().position(|x| x == k).unwrap_or(list.len()),
                         None => g.rest.last().and_then(|(k, _)| list.iter().position(|x| x == k)).map(|i| i + 1).unwrap_or(list.len()),
                     };
-                    self.m.cfg.move_item(&d.id, Some(gi), idx);
+                    let to = self.m.cfg.move_item(&d.id, Some(gi), idx);
+                    said = Some(format!("{what} is in {}", self.m.cfg.groups().get(to).map(|g| g.0.clone()).unwrap_or_default()));
                 }
                 _ => {}
             }
         }
         self.m.cfg.save();
+        // nothing moved: nothing to say
+        let before = self.m.steps.len();
+        self.m.steps.tidy(&self.m.cfg);
+        if let Some(x) = said.filter(|_| self.m.steps.len() == before) {
+            self.m.done(x);
+        }
+        self.m.sel_on = false;
         self.m.dock_drop = None;
         start_anim();
         self.paint_all();
@@ -5014,7 +5491,7 @@ impl App {
             }
         };
         self.commit_rename();
-        self.m.secdrag = Some(SecDrag { key, x0: x, y0: y, x, y, grab: (x - r.x, y - r.y), moved: false, to });
+        self.m.secdrag = Some(SecDrag { key, x0: x, y0: y, x, y, grab: (x - r.x, y - r.y), moved: false, to, wide: false });
     }
 
     /// The carried All apps column: the side it goes to (the right column's place is worked out as it is drawn).
@@ -5024,18 +5501,31 @@ impl App {
         if d.key == SEC_ALL {
             let mid = (l.x.min(r.x) + l.r().max(r.r())) / 2.0;
             d.to = (d.x > mid) as usize;
+        } else {
+            // up over the columns: the section takes the whole width
+            d.wide = d.y < self.m.start_top + if d.wide { 30.0 } else { -2.0 };
         }
     }
 
     /// The carried section let go: it takes the place it showed (saved at once).
     fn drop_section(&mut self, d: SecDrag) {
+        self.m.mark("section");
         if d.key == SEC_ALL {
             self.m.cfg.start_all_right = d.to == 1;
         } else {
-            self.m.cfg.move_section(&d.key, d.to);
+            self.m.cfg.st.wide.retain(|x| *x != d.key);
+            if d.wide {
+                self.m.cfg.st.wide.push(d.key.clone());
+            } else {
+                // its place among the sections drawn in the column, in the list of all shown ones
+                let wide = self.m.cfg.st.wide.clone();
+                let shown: Vec<String> = self.m.cfg.start_shown().into_iter().filter(|k| *k != d.key).collect();
+                let col: Vec<&String> = shown.iter().filter(|k| !wide.contains(k) && self.m.start_secs.iter().any(|x| x.key == **k)).collect();
+                let to = col.get(d.to).and_then(|k| shown.iter().position(|x| x == *k)).unwrap_or(shown.len());
+                self.m.cfg.move_section(&d.key, to);
+            }
         }
-        self.m.cfg.save();
-        start_anim();
+        self.start_done(format!("{} moved", sec_title(&d.key)));
         self.paint_panel();
     }
 
@@ -5045,7 +5535,14 @@ impl App {
         if p.kind == PanelKind::Settings {
             let Some(tr) = p.sliders.get(i).copied().filter(|r| r.w > 0.0) else { return };
             let v = (((x - tr.x) / tr.w).clamp(0.0, 1.0) * 100.0).round() as u8;
-            if i == 0 {
+            if i >= 2 {
+                // Start's own tint and transparency
+                if i == 2 {
+                    self.m.cfg.st.tint = Some(v);
+                } else {
+                    self.m.cfg.st.transp = Some(v);
+                }
+            } else if i == 0 {
                 self.m.cfg.strength = v;
             } else {
                 // 0 % is solid: no blur behind any window (and back on above 0)
@@ -5300,14 +5797,15 @@ fn web_search(q: &str) {
 }
 
 /// The power menu: Lock and Sleep at once; Restart and Shut down ask once more. (Sign out is in the account menu.)
-pub fn power_rows() -> Vec<(String, u32, CtxAct)> {
-    vec![
-        ("Lock".to_string(), g::LOCK, CtxAct::Power("lock")),
-        ("Sleep".to_string(), g::SLEEP, CtxAct::Power("sleep")),
-        (String::new(), 0, CtxAct::Separator),
-        ("Restart".to_string(), g::RESTART, CtxAct::Power("restart")),
-        ("Shut down".to_string(), g::POWER, CtxAct::Power("shutdown")),
-    ]
+pub fn power_rows(m: &Model) -> Vec<(String, u32, CtxAct)> {
+    let mut v = vec![("Lock".to_string(), g::LOCK, CtxAct::Power("lock")), ("Sleep".to_string(), g::SLEEP, CtxAct::Power("sleep"))];
+    if m.can_hibernate {
+        v.push(("Hibernate".to_string(), 0xE823, CtxAct::Power("hibernate")));
+    }
+    v.push((String::new(), 0, CtxAct::Separator));
+    v.push((if m.restart_due { "Restart to finish updates" } else { "Restart" }.to_string(), g::RESTART, CtxAct::Power("restart")));
+    v.push(("Shut down".to_string(), g::POWER, CtxAct::Power("shutdown")));
+    v
 }
 
 /// Back to the Quick Settings tiles.
@@ -6397,6 +6895,14 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         })
         .is_some(),
         WM_RECENT => with_app(|a| {
+            // a picture picked for an app's own icon
+            if let Some((id, p)) = PICKED.lock().ok().and_then(|mut g| g.take()) {
+                a.m.mark("look");
+                let name = a.m.app_label(&id);
+                a.m.cfg.st.pics.insert(id, p);
+                a.start_done(format!("{name} has its own icon"));
+                a.paint_panel();
+            }
             if let Some(v) = NEW_APPS.lock().ok().and_then(|mut g| g.take()) {
                 if v != a.m.new_apps {
                     a.m.new_apps = v;
@@ -6632,12 +7138,20 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 let (ox, oy) = a.panel.as_ref().map(|p| (p.rect.x, p.rect.y)).unwrap_or((0.0, 0.0));
                 let (x, y) = (pt.x as f32 + ox, pt.y as f32 + oy);
                 let hit = a.panel.as_ref().and_then(|p| p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h));
-                a.m.fdrag || is_text_hit(hit, a.m.renaming.is_some())
+                // the page's edges and a folder's right edge can be pulled
+                let edge = a.m.rsz.map(|z| Hit::PageEdge(z.0, z.1)).or(a.m.fsz.as_ref().map(|_| Hit::GEdge(0, 0))).or(hit);
+                match edge {
+                    Some(Hit::PageEdge(_, 0) | Hit::GEdge(..)) => IDC_SIZEWE,
+                    Some(Hit::PageEdge(0, _)) => IDC_SIZENS,
+                    Some(Hit::PageEdge(sx, sy)) => if sx == sy { IDC_SIZENWSE } else { IDC_SIZENESW },
+                    _ if a.m.fdrag || is_text_hit(hit, a.m.renaming.is_some()) => IDC_IBEAM,
+                    _ => IDC_ARROW,
+                }
             });
             match beam {
                 Some(b) => {
                     unsafe {
-                        let _ = SetCursor(LoadCursorW(None, if b { IDC_IBEAM } else { IDC_ARROW }).ok());
+                        let _ = SetCursor(LoadCursorW(None, b).ok());
                     }
                     return LRESULT(1);
                 }
@@ -6655,6 +7169,10 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             if a.m.fdrag {
                 a.m.fptr = Some((x, false, 1));
                 a.paint_panel();
+                return;
+            }
+            if a.m.rsz.is_some() || a.m.fsz.is_some() {
+                a.pull_tick(x, y);
                 return;
             }
             if a.m.qdrag.is_some() {
@@ -6726,8 +7244,10 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     (PanelKind::Launcher, Some(Hit::Result(i) | Hit::Recent(i))) => a.m.sel = i,
                     (PanelKind::Start, Some(Hit::Result(i))) => a.m.sel = i,
                     (PanelKind::Start, Some(hh @ (Hit::Tile(..) | Hit::AllApp(_) | Hit::GItem(..) | Hit::GSub(..) | Hit::GMore(..) | Hit::FApp(_)))) => {
+                        // the arrows go on from the pointer; the plate shows only for keys
                         if let Some(k) = a.m.start_nav.iter().position(|(_, x, _)| *x == hh) {
                             a.m.sel = k;
+                            a.m.sel_on = false;
                         }
                     }
                     _ => {}
@@ -6755,6 +7275,9 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let dragged = a.panel.as_mut().and_then(|p| p.drag.take());
             if dragged.is_some() && a.kind() == Some(PanelKind::Settings) {
                 a.m.cfg.save();
+            }
+            if a.m.rsz.is_some() || a.m.fsz.is_some() {
+                a.pull_end();
             }
             // a carried Quick Settings tile whose capture was taken away: it lands where it would have
             if let Some(d) = a.m.qdrag.take().filter(|d| d.moved) {
@@ -6800,7 +7323,16 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 a.paint_panel();
                 return;
             }
-            if a.m.renaming.is_some() && hit != Some(Hit::FolderName) {
+            let on_card = matches!(hit, Some(Hit::FolderName | Hit::LookCard | Hit::LookPic | Hit::LookReset));
+            // a click beside the name and icon card closes it (the name stays)
+            if a.m.look_of.is_some() && !on_card {
+                a.commit_rename();
+                a.m.look_of = None;
+                start_anim();
+                a.paint_panel();
+                return;
+            }
+            if a.m.renaming.is_some() && !on_card {
                 a.commit_rename();
             }
             if let Some((f, _)) = a.m.edit.as_ref() {
@@ -6810,7 +7342,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 }
             }
             // a click beside an open in-page menu only closes the menu
-            if a.m.ctx.is_some() && !matches!(hit, Some(Hit::Ctx(_))) {
+            if a.m.ctx.is_some() && !matches!(hit, Some(Hit::Ctx(_) | Hit::CtxChip(..))) {
                 a.m.ctx = None;
                 a.paint_panel();
                 return;
@@ -6823,6 +7355,25 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     a.panel_click(Hit::QSlider(i), x);
                 }
                 // the action runs when the button comes up over the same thing (press effect meanwhile)
+                Some(Hit::PageEdge(sx, sy)) => {
+                    let g = a.panel.as_ref().map(|p| p.glass_rect).unwrap_or_default();
+                    a.m.mark("page size");
+                    a.m.rsz = Some((sx, sy, (x, y), (g.w, g.h)));
+                    unsafe {
+                        SetCapture(h);
+                    }
+                }
+                Some(Hit::GEdge(gi, ii)) => {
+                    let r = a.panel.as_ref().and_then(|p| p.hits.iter().find(|(_, x)| *x == Hit::GItem(gi, ii)).map(|x| x.0)).unwrap_or_default();
+                    let cw = (a.m.start_cols.1.w / a.m.cols_now.max(1) as f32).max(20.0);
+                    if let Some(name) = a.grp_folder(gi, ii) {
+                        a.m.mark("folder width");
+                        a.m.fsz = Some((name, x, (r.w / cw).round().max(1.0), cw));
+                    }
+                    unsafe {
+                        SetCapture(h);
+                    }
+                }
                 Some(hit) => {
                     a.start_carry(hit, x, y);
                     a.start_secdrag(hit, x, y);
@@ -6845,6 +7396,13 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 if let Some(f) = a.focused_field() {
                     f.end_drag();
                 }
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                return;
+            }
+            if a.m.rsz.is_some() || a.m.fsz.is_some() {
+                a.pull_end();
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -6900,6 +7458,13 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let (x, y) = panel_xy(a, lp);
             let Some(p) = a.panel.as_ref() else { return };
             let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
+            // on Start: open it and keep the page for the next one
+            if p.kind == PanelKind::Start {
+                if let Some(id) = hit.and_then(|h| crate::startlay::hit_app(&a.m, h)) {
+                    a.start_app_as(&id, true, false);
+                }
+                return;
+            }
             // Middle-click on a preview thumbnail closes that window cleanly
             if let (PanelKind::Preview(i), Some(Hit::Thumb(k))) = (p.kind, hit) {
                 if let Some(hw) = a.bars.get(p.bar).and_then(|b| b.dock.get(i)).and_then(|d| d.windows.get(k).copied()) {
@@ -7028,6 +7593,24 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
         })
         .is_some(),
+        // Alt held on Start: the first nine apps show their number, Alt + 1 to 9 opens one
+        WM_SYSKEYDOWN | WM_SYSKEYUP | WM_KEYUP if wp.0 as u16 == VK_MENU.0 && with_app(|a| a.kind() == Some(PanelKind::Start)).unwrap_or(false) => with_app(|a| {
+            let on = m == WM_SYSKEYDOWN && a.m.start_view == StartView::Home && a.m.renaming.is_none();
+            if a.m.alt_on != on {
+                a.m.alt_on = on;
+                start_anim();
+                a.paint_panel();
+            }
+        })
+        .is_some(),
+        WM_SYSKEYDOWN if (0x31..=0x39).contains(&wp.0) && with_app(|a| a.kind() == Some(PanelKind::Start) && a.m.start_view == StartView::Home).unwrap_or(false) => with_app(|a| {
+            let i = crate::startlay::alt_order(&a.m, &a.m.start_nav).get(wp.0 - 0x31).copied();
+            if let Some(id) = i.and_then(|i| a.m.start_nav.get(i).map(|x| x.1)).and_then(|h| crate::startlay::hit_app(&a.m, h)) {
+                a.m.alt_on = false;
+                a.start_app_as(&id, false, false);
+            }
+        })
+        .is_some(),
         WM_SYSKEYDOWN if VIRTUAL_KEY(wp.0 as u16) == VK_RETURN => with_app(|a| {
             // Alt+Enter: search the web for what is typed
             if a.searching() && !a.m.query.text.trim().is_empty() {
@@ -7097,6 +7680,8 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     VK_ESCAPE => {
                         a.m.renaming = None;
                         a.m.rename_key = None;
+                        a.m.look_of = None;
+                        start_anim();
                     }
                     VK_BACK => return,
                     _ => {
@@ -7113,6 +7698,32 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             if kind == Some(PanelKind::Settings) && matches!(k, VK_UP | VK_DOWN) {
                 let to = if k == VK_UP { a.m.set_sec.saturating_sub(1) } else { a.m.set_sec + 1 };
                 a.settings_section(to);
+                return;
+            }
+            // nothing typed: Ctrl+Z and Ctrl+Y are Start's own steps, F2 renames what is picked
+            if home && ctrl && matches!(k, VK_Z | VK_Y) {
+                a.start_undo(k == VK_Z && !shift);
+                return;
+            }
+            if home && k == VK_F2 {
+                match a.m.start_nav.get(a.m.sel).map(|x| x.1).filter(|_| a.m.sel_on) {
+                    None if a.m.open_folder.is_some() => a.panel_click(Hit::FTitle, 0.0),
+                    None => {}
+                    Some(h) => match crate::startlay::hit_app(&a.m, h) {
+                        Some(id) => {
+                            a.m.ctx_last = None;
+                            a.look_open(&id);
+                        }
+                        None => {
+                            if let Hit::GItem(gi, ii) | Hit::GMore(gi, ii) = h {
+                                if let Some(n) = a.grp_folder(gi, ii) {
+                                    a.do_act(CtxAct::RenameFolder(n));
+                                }
+                            }
+                        }
+                    },
+                }
+                a.paint_panel();
                 return;
             }
             // the search text is a real text box: caret keys, selection, clipboard, undo. Up and Down still move
@@ -7147,7 +7758,15 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 if home {
                     a.m.letters = false;
                     let items: Vec<(R, u8)> = a.m.start_nav.iter().map(|(r, _, c)| (*r, *c)).collect();
-                    a.m.sel = crate::startlay::nav_step(&items, a.m.sel, dir, a.m.start_cols);
+                    // the first arrow shows where it starts: the pointer's place, or the first app of the sections
+                    if a.m.sel_on {
+                        a.m.sel = crate::startlay::nav_step(&items, a.m.sel, dir, a.m.start_cols);
+                    } else {
+                        a.m.sel_on = true;
+                        if a.m.hover.is_none() || a.m.sel >= items.len() {
+                            a.m.sel = items.iter().position(|x| x.1 != 0).unwrap_or(0);
+                        }
+                    }
                     a.scroll_to_sel();
                 } else if searching && matches!(dir, Nav::Up | Nav::Down) {
                     let n = if !a.m.query.text.trim().is_empty() { flat_hits(&a.m).len().max(1) } else if kind == Some(PanelKind::Launcher) { 1 } else { a.m.recent.len().min(RECENT_N) };
@@ -7161,11 +7780,17 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 VK_ESCAPE => {
                     if a.m.ctx.is_some() {
                         a.m.ctx = None;
+                    } else if a.m.look_of.is_some() {
+                        a.m.look_of = None;
+                        start_anim();
                     } else if home && a.m.open_folder.is_some() {
                         a.hide_folder();
                         return;
                     } else if home && a.m.letters {
                         a.m.letters = false;
+                    } else if home && a.m.all_wide && !a.m.cfg.st.opens_all {
+                        a.m.all_wide = false;
+                        start_anim();
                     } else if home && a.m.start_edit {
                         a.set_edit(false);
                         return;
@@ -7193,6 +7818,18 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                         return;
                     }
                     if matches!(kind, Some(PanelKind::Start | PanelKind::Launcher)) {
+                        // Ctrl+Shift+Enter (on the home view Shift+Enter too): as administrator
+                        if shift && (ctrl || !searching) {
+                            let id = if searching {
+                                flat_hits(&a.m).get(a.m.sel).filter(|h| h.kind == "app").map(|h| h.target.clone())
+                            } else {
+                                a.m.start_nav.get(a.m.sel).filter(|_| a.m.sel_on).and_then(|x| crate::startlay::hit_app(&a.m, x.1))
+                            };
+                            if let Some(id) = id {
+                                a.start_app_as(&id, false, true);
+                            }
+                            return;
+                        }
                         // Shift+Enter: AI search for the typed text
                         if shift && searching && !a.m.query.text.trim().is_empty() {
                             a.ask_ai();
@@ -7208,6 +7845,29 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                         a.m.query.set(&done);
                         a.query_changed(&before, false);
                     }
+                }
+                // from part to part: the sections, All apps, the footer
+                VK_TAB if home => {
+                    let mut parts: Vec<u8> = vec![];
+                    for x in &a.m.start_nav {
+                        if !parts.contains(&x.2) {
+                            parts.push(x.2);
+                        }
+                    }
+                    parts.sort_by_key(|c| [3u8, 1, 0, 2, 4].iter().position(|x| x == c));
+                    let n = parts.len().max(1);
+                    let now = a.m.start_nav.get(a.m.sel).filter(|_| a.m.sel_on).and_then(|x| parts.iter().position(|c| *c == x.2));
+                    let to = match now {
+                        Some(i) if shift => (i + n - 1) % n,
+                        Some(i) => (i + 1) % n,
+                        None => 0,
+                    };
+                    if let Some(c) = parts.get(to).copied() {
+                        a.m.sel = a.m.start_nav.iter().position(|x| x.2 == c).unwrap_or(0);
+                        a.m.sel_on = true;
+                        a.scroll_to_sel();
+                    }
+                    a.paint_panel();
                 }
                 VK_TAB if searching => {
                     let n = SCOPES.len();
@@ -7225,6 +7885,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 // the menu key (or Shift+F10): the selected thing's menu
                 VK_APPS | VK_F10 if start && !searching && (k == VK_APPS || shift) => {
+                    a.m.sel_on = true;
                     let hit = a.m.start_nav.get(a.m.sel).map(|x| x.1);
                     let at = a.panel.as_ref().and_then(|p| p.sel_rect).map(|r| R::new(r.x + 12.0, r.cy(), 0.0, 0.0)).unwrap_or_default();
                     a.m.ctx = hit.and_then(|hh| a.ctx_for(hh, at));
@@ -7824,14 +8485,28 @@ fn selftest_steps() -> Vec<Step> {
         Char('n'),
         Key(VK_RETURN),
         Expect("group renamed", |_, a| a.0.last().is_some_and(|g| g.0 == "Main")),
-        // a folder's size from its menu (Small, Medium, Large)
+        // a folder's width from its menu (the first row's choices: Auto, Small, 2, 3, 4, 5 cells)
         Snap,
         RClick(|h| st_fold(h, 0)),
-        Click(|h| matches!(h, Hit::Ctx(2))),
-        Expect("folder made large", |b, a| st_size(b, a) == Some(2)),
-        RClick(|h| st_fold(h, 0)),
-        Click(|h| matches!(h, Hit::Ctx(0))),
-        Expect("folder small again", |b, a| st_size(b, a) == Some(0)),
+        Click(|h| matches!(h, Hit::CtxChip(0, 3))),
+        Expect("folder made three wide", |b, a| st_size(b, a) == Some(2)),
+        Click(|h| matches!(h, Hit::CtxChip(0, 1))),
+        Expect("folder small", |b, a| st_size(b, a) == Some(0)),
+        Key(VK_ESCAPE),
+        // one step back and forward again
+        Key(VK_ESCAPE),
+        Open(PanelKind::Start),
+        Click(|h| matches!(h, Hit::EditBtn)),
+        Click(|h| matches!(h, Hit::EUndo)),
+        Expect("undone", |b, a| st_size(b, a) == Some(2)),
+        Click(|h| matches!(h, Hit::ERedo)),
+        Expect("done again", |b, a| st_size(b, a) == Some(0)),
+        Click(|h| matches!(h, Hit::EditBtn)),
+        // all apps over the page and back
+        Click(|h| matches!(h, Hit::ListWide)),
+        Check("all apps over the page"),
+        Click(|h| matches!(h, Hit::ListWide)),
+        WheelAt(|h| matches!(h, Hit::GTitle(_)), -4800),
         // edit mode: Frequent and Recently added (hidden at first) shown and hidden, All apps to the other side,
         // reset
         Click(|h| matches!(h, Hit::EditBtn)),
@@ -7848,7 +8523,7 @@ fn selftest_steps() -> Vec<Step> {
         Release,
         Check("all apps at the right"),
         Click(|h| matches!(h, Hit::EditReset)),
-        Expect("layout reset", |_, a| a.2.iter().all(|k| k == SEC_PINNED)),
+        Expect("layout reset", |_, a| a.2.iter().all(|k| k == SEC_PINNED || k == SEC_FAVS)),
         Click(|h| matches!(h, Hit::EditBtn)),
         Check("edit mode off"),
         // drags (the right column at its end: the last group and the room below it show). The items make room as
@@ -7928,7 +8603,7 @@ fn selftest_steps() -> Vec<Step> {
         DragRest(|g| g.last().map(|x| (x.gi, 0)), 40),
         Release,
         Expect("pinned from All apps", |b, a| st_placed(b, a, true)),
-        // 9. a folder's menu: renamed (it opens with its name as a text box), ungrouped; then Sort into folders
+        // 9. a folder's menu (three rows of choices, a line, then its actions): renamed (it opens with its name as a text box), ungrouped; then Sort into folders
         RClick(|h| st_fold(h, 0)),
         Click(|h| matches!(h, Hit::Ctx(4))),
         Check("folder rename from its menu"),
@@ -7938,10 +8613,10 @@ fn selftest_steps() -> Vec<Step> {
         Key(VK_ESCAPE),
         Snap,
         RClick(|h| st_fold(h, 0)),
-        Click(|h| matches!(h, Hit::Ctx(5))),
+        Click(|h| matches!(h, Hit::Ctx(7) | Hit::Ctx(8))),
         Expect("ungrouped", |b, a| a.1.len() + 1 == b.1.len()),
         RClick(|h| st_title(h)),
-        Click(|h| matches!(h, Hit::Ctx(1))),
+        Click(|h| matches!(h, Hit::Ctx(4))),
         Expect("sorted into folders", |_, a| a.0.iter().all(|g| g.1.iter().all(|x| x.starts_with(FOLDER)))),
         Check("after the drags"),
         Char('n'),
@@ -8003,6 +8678,8 @@ fn selftest_steps() -> Vec<Step> {
         Check("right after quick flips"),
         Check("quick flips settled"),
         // the keys move through the sections; the Status page (meter, VPN tiles) and the AI page
+        Key(VK_DOWN),
+        Check("settings start"),
         Key(VK_DOWN),
         Check("settings status"),
         Key(VK_DOWN),
@@ -8376,7 +9053,7 @@ impl App {
                     self.m.cfg.groups().iter().map(|g| format!("{}: {}", g.0, g.1.join(", "))).collect::<Vec<_>>(),
                     self.m.qpage,
                     p.map(|p| p.hits.iter().filter(|(_, h)| matches!(h, Hit::BestAct(_))).count()).unwrap_or(0),
-                    self.m.cfg.start_folders.iter().map(|f| format!("{} ({}) {}", f.0, crate::model::SIZE_NAMES[self.m.cfg.fsize(&f.0) as usize], f.1.len())).collect::<Vec<_>>(),
+                    self.m.cfg.start_folders.iter().map(|f| format!("{} ({}) {}", f.0, match self.m.cfg.fsize(&f.0) { AUTO => "auto".to_string(), k => k.to_string() }, f.1.len())).collect::<Vec<_>>(),
                     self.m.qtpage + 1,
                     self.m.qgrid.pages,
                     self.m.qdrag.as_ref().map(|d| (d.name.clone(), d.to)),

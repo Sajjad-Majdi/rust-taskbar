@@ -188,9 +188,25 @@ pub enum Hit {
     FOut,
     /// the open folder's own glass (a click there does nothing)
     FCard,
-    /// the pencil (edit mode on and off) and Reset layout
+    /// the pencil (edit mode on and off) and Reset
     EditBtn,
     EditReset,
+    /// Start (0.4.20): the right edge of a folder's card (pulled: wider or narrower), the page's own edges (sides
+    /// -1 / 0 / 1), All apps over the whole page and back, the message's Undo, undo and redo in edit mode
+    GEdge(usize, usize),
+    PageEdge(i8, i8),
+    ListWide,
+    ToastUndo,
+    EUndo,
+    ERedo,
+    /// chip k in row i of an in-page menu (a folder's width, a colour, an order)
+    CtxChip(usize, usize),
+    /// the card with an app's own name and icon: its glass, the picture, back to the app's own
+    /// beside the letters of the letter grid (a click closes it)
+    ListOut,
+    LookCard,
+    LookPic,
+    LookReset,
     // quick panel
     QTile(usize),
     /// a Quick Settings tile page's dot
@@ -1088,6 +1104,51 @@ impl IconCache {
     }
 }
 
+impl IconCache {
+    /// The soft shadow of an icon as a picture of its own (made once): (picture, how far it reaches past the icon).
+    /// Drawing it costs one bitmap; the live shadow effect for a hundred icons would not.
+    pub fn shadow(&mut self, cv: &Canvas, m: &mut Model, key: &str, size: u32, s: f32) -> Option<(ID2D1Bitmap, f32)> {
+        let pad = (5.0 * s).round().max(3.0) as usize;
+        let k = format!("sh{size}|{key}");
+        if let Some(b) = self.0.get(&k) {
+            return b.clone().map(|b| (b, pad as f32));
+        }
+        let img = m.icon(key, size)?;
+        let (sw, sh, n) = (img.w as usize, img.h as usize, size as usize);
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let w = n + 2 * pad;
+        let mut a = vec![0f32; w * w];
+        for y in 0..n {
+            for x in 0..n {
+                a[(y + pad) * w + x + pad] = img.px[((y * sh / n) * sw + x * sw / n) * 4 + 3] as f32;
+            }
+        }
+        // three box blurs make a soft round one
+        let rad = ((1.3 * s).round() as usize).max(1);
+        for _ in 0..3 {
+            for dir in 0..2 {
+                let b = a.clone();
+                for i in 0..w {
+                    for j in 0..w {
+                        let (mut sum, mut c) = (0.0, 0.0);
+                        for d in j.saturating_sub(rad)..=(j + rad).min(w - 1) {
+                            sum += if dir == 0 { b[i * w + d] } else { b[d * w + i] };
+                            c += 1.0;
+                        }
+                        a[if dir == 0 { i * w + j } else { j * w + i }] = sum / c;
+                    }
+                }
+            }
+        }
+        let px: Vec<u8> = a.iter().flat_map(|v| [24u8, 10, 4, *v as u8]).collect();
+        let b = cv.make_bitmap(w as u32, w as u32, &px);
+        self.0.insert(k, b.clone());
+        b.map(|b| (b, pad as f32))
+    }
+}
+
 fn start_logo(cv: &Canvas, t: &Theme, c: R, s: f32) {
     let q = 10.5 * s;
     let gap = 2.5 * s;
@@ -1683,7 +1744,7 @@ pub fn result_groups(m: &Model) -> Vec<(&'static str, Vec<rtbcore::search::Hit>)
 /// or double-click waiting in `ptr` lands on the character under it here, where the text is measured. A secret box
 /// shows one bullet per UTF-16 unit, so caret, selection and clicks are the same numbers on the bullets.
 #[allow(clippy::too_many_arguments)]
-pub fn field_body(cv: &Canvas, t: &Theme, fld: &mut crate::field::Field, ptr: Option<(f32, bool, u8)>, view: R, size: f32, weight: u32, c: C, secret: bool, focused: bool, caret: bool, s: f32) {
+pub fn field_body(cv: &Canvas, t: &Theme, fld: &mut crate::field::Field, ptr: Option<(f32, bool, u8)>, view: R, size: f32, weight: u32, c: C, secret: bool, focused: bool, caret: f32, s: f32) {
     let shown = if secret { fld.masked() } else { fld.text.clone() };
     // Persian text reads right to left: while it fits it sits at the box's right side (the layout is never mirrored)
     let rtl = !secret && is_rtl_text(&shown);
@@ -1707,10 +1768,10 @@ pub fn field_body(cv: &Canvas, t: &Theme, fld: &mut crate::field::Field, ptr: Op
     let x0 = start_x(tw, fld.scroll);
     let sel = if focused { fld.sel_range() } else { (0, 0) };
     cv.field_text(&shown, x0, view, size, weight, c, sel, t.accent.a(if t.dark { 0.42 } else { 0.30 }));
-    if focused && caret {
+    if focused && caret > 0.01 {
         let x = (x0 + cx).clamp(view.x - 1.0, view.r() + 1.0).round();
         let h = (size * 1.3).round();
-        cv.fill(R::new(x, (view.cy() - h / 2.0).round(), (1.0 * s).round().max(1.0), h), t.accent);
+        cv.fill(R::new(x, (view.cy() - h / 2.0).round(), (1.0 * s).round().max(1.0), h), t.accent.a(caret));
     }
 }
 
@@ -1720,7 +1781,7 @@ pub fn field_body(cv: &Canvas, t: &Theme, fld: &mut crate::field::Field, ptr: Op
 pub fn edit_text(cv: &Canvas, t: &Theme, m: &mut Model, which: EditField, view: R, size: f32, stored: &str, placeholder: &str, s: f32) {
     let focused = matches!(&m.edit, Some((f, _)) if *f == which);
     let ptr = if focused { m.fptr.take() } else { None };
-    let caret = m.caret;
+    let caret = m.caret_k();
     match m.edit.as_mut() {
         Some((f, fld)) if *f == which => {
             if fld.text.is_empty() {
@@ -1788,7 +1849,7 @@ pub fn hit_detail(m: &Model, h: &rtbcore::search::Hit) -> String {
 
 pub fn draw_hit_icon(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, h: &rtbcore::search::Hit, r: R, px: u32, gsize: f32) {
     let key = match h.kind {
-        "app" => Some(format!("app:{}", h.target)),
+        "app" => Some(m.app_key(&h.target)),
         "file" => Some(format!("file:{}", h.target)),
         "window" => Some(format!("hwnd:{}", h.target)),
         _ => None,

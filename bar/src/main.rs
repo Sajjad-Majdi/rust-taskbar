@@ -15,6 +15,7 @@ mod gfx;
 mod live;
 mod model;
 mod pages;
+mod startcfg;
 mod startlay;
 mod qpages;
 mod setpage;

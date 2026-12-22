@@ -226,6 +226,35 @@ impl<'a> Canvas<'a> {
         old
     }
 
+    /// What is drawn at (fx, fy) and beside it goes to (x, y), `kx` / `ky` times as big (a card that grows out of a
+    /// tile takes its content along); give the returned value to `set_transform` after.
+    pub fn push_scale(&self, x: f32, y: f32, kx: f32, ky: f32, fx: f32, fy: f32) -> Matrix3x2 {
+        let mut old = Matrix3x2::default();
+        let m = Matrix3x2 { M11: kx, M12: 0.0, M21: 0.0, M22: ky, M31: x - fx * kx, M32: y - fy * ky };
+        unsafe {
+            self.dc.GetTransform(&mut old);
+            self.dc.SetTransform(&(m * old));
+        }
+        old
+    }
+
+    /// The arc of one corner of a rounded shape (sx, sy: -1 left / upper, 1 right / lower).
+    pub fn corner(&self, r: R, rad: f32, sx: i8, sy: i8, c: C, w: f32) {
+        let cx = if sx < 0 { r.x + rad } else { r.r() - rad };
+        let cy = if sy < 0 { r.y + rad } else { r.b() - rad };
+        let a0: f32 = match (sx < 0, sy < 0) {
+            (true, true) => 180.0,
+            (false, true) => 270.0,
+            (false, false) => 0.0,
+            (true, false) => 90.0,
+        };
+        let pts: Vec<(f32, f32)> = (0..=12).map(|i| {
+            let a = (a0 + 7.5 * i as f32).to_radians();
+            (cx + rad * a.cos(), cy + rad * a.sin())
+        }).collect();
+        self.polyline(&pts, c, w);
+    }
+
     pub fn set_transform(&self, m: Matrix3x2) {
         unsafe { self.dc.SetTransform(&m) };
     }
@@ -524,6 +553,39 @@ impl<'a> Canvas<'a> {
             };
             let rt: &ID2D1RenderTarget = &self.dc;
             rt.PushLayer(&params, None);
+        }
+        true
+    }
+
+    /// Draw what follows only in `r`, melting away over `top` pixels at its upper edge and `bottom` at its lower one
+    /// (a scrolled list that goes on); undo with pop_layer. False: nothing to undo.
+    pub fn push_fade(&self, r: R, top: f32, bottom: f32) -> bool {
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return false;
+        }
+        unsafe {
+            let a = |v: f32| D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: v };
+            let st = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: a(if top > 0.0 { 0.0 } else { 1.0 }) },
+                D2D1_GRADIENT_STOP { position: (top / r.h).clamp(0.0, 0.5), color: a(1.0) },
+                D2D1_GRADIENT_STOP { position: 1.0 - (bottom / r.h).clamp(0.0, 0.5), color: a(1.0) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: a(if bottom > 0.0 { 0.0 } else { 1.0 }) },
+            ];
+            let Ok(coll) = self.dc.CreateGradientStopCollection(&st, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT) else { return false };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: 0.0, Y: r.y }, endPoint: Vector2 { X: 0.0, Y: r.b() } };
+            let Ok(br) = self.dc.CreateLinearGradientBrush(&props, None, &coll) else { return false };
+            let mut params = D2D1_LAYER_PARAMETERS {
+                contentBounds: r.d2(),
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(Some(br.cast().unwrap())),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            let rt: &ID2D1RenderTarget = &self.dc;
+            rt.PushLayer(&params, None);
+            std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
         }
         true
     }

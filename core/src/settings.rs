@@ -1105,7 +1105,7 @@ fn enable_shutdown_privilege() {
 /// lock | sleep | restart | shutdown | signout
 pub fn power_action(what: &str, mode: Mode) -> Res<Value> {
     use windows::Win32::System::Shutdown::*;
-    if !["lock", "sleep", "restart", "shutdown", "signout"].contains(&what) {
+    if !["lock", "sleep", "hibernate", "switch", "restart", "shutdown", "signout"].contains(&what) {
         return Err("unknown power action".into());
     }
     if mode == Mode::DryRun {
@@ -1114,6 +1114,14 @@ pub fn power_action(what: &str, mode: Mode) -> Res<Value> {
     unsafe {
         match what {
             "lock" => LockWorkStation().map_err(|e| e.message())?,
+            // back to the sign-in screen, this session stays: what Windows' own Switch user does
+            "switch" => windows::Win32::System::RemoteDesktop::WTSDisconnectSession(None, windows::Win32::System::RemoteDesktop::WTS_CURRENT_SESSION, false).map_err(|e| e.message())?,
+            "hibernate" => {
+                enable_shutdown_privilege();
+                if !windows::Win32::System::Power::SetSuspendState(true, false, false) {
+                    return Err("hibernate failed".into());
+                }
+            }
             "sleep" => {
                 enable_shutdown_privilege();
                 if !windows::Win32::System::Power::SetSuspendState(false, false, false) {
@@ -1132,6 +1140,52 @@ pub fn power_action(what: &str, mode: Mode) -> Res<Value> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+
+/// Does Windows wait for a restart to finish updates, and can this PC hibernate? Read only.
+pub fn power_state() -> (bool, bool) {
+    use windows::Win32::System::Registry::*;
+    let k = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired");
+    let mut h = HKEY::default();
+    let due = unsafe {
+        let ok = RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(k.as_ptr()), Some(0), KEY_READ, &mut h).is_ok();
+        if ok {
+            let _ = RegCloseKey(h);
+        }
+        ok
+    };
+    (due, reg_dword(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Power", "HibernateEnabled") == Some(1))
+}
+
+/// The user's account picture (a file Windows keeps), if he has one.
+pub fn account_picture() -> Option<String> {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    let me = std::env::var("USERPROFILE").ok()?.to_lowercase();
+    let dir = std::path::Path::new(&std::env::var("PUBLIC").ok()?).join("AccountPictures");
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let sid = e.file_name().to_string_lossy().into_owned();
+        let home = reg_string(HKEY_LOCAL_MACHINE, &format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}"), "ProfileImagePath");
+        if home.is_none_or(|h| h.to_lowercase() != me) {
+            continue;
+        }
+        let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\{sid}");
+        for n in ["Image192", "Image208", "Image96", "Image240", "Image64"] {
+            if let Some(p) = reg_string(HKEY_LOCAL_MACHINE, &key, n).filter(|p| std::path::Path::new(p).is_file()) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Windows' "Animation effects" switch.
+pub fn animations_on() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let mut on = windows::core::BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    on.as_bool()
+}
 
 /// Everything the status island and quick panel show, read-only. Call with COM initialised.
 pub fn probe() -> Value {

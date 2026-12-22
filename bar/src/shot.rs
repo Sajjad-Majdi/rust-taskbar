@@ -142,6 +142,25 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "norecent" => m.new_apps.clear(),
             // the All apps column at the right
             "allright" => m.cfg.start_all_right = n > 0.0,
+            // Start's sections all on, a few apps pinned
+            "showall" => {
+                m.cfg.start_hidden.clear();
+                m.cfg.st.favs = m.cfg.start_folders.iter().filter_map(|f| f.1.first().cloned()).take(n.max(1.0) as usize).collect();
+            }
+            // Start's choices: icons, density, names, columns, field at the bottom, list over the page, page size
+            "icons" => m.cfg.st.icon = n as u8,
+            "dense" => m.cfg.st.dense = n as u8,
+            "names" => m.cfg.st.names = n > 0.0,
+            "cols" => m.cfg.st.cols = n as u8,
+            "low" => m.cfg.st.field_low = n > 0.0,
+            "allwide" => m.all_wide = n > 0.0,
+            "page" => (m.cfg.st.w, m.cfg.st.h) = PAGE_STEPS[(n as usize).min(2)],
+            "wide" => m.cfg.st.wide = vec![SEC_FAVS.to_string()],
+            // a colour for the first folders and the first group
+            "colours" => {
+                let f: Vec<String> = m.cfg.start_folders.iter().map(|f| format!("{FOLDER}{}", f.0)).take(n as usize).collect();
+                m.cfg.st.colour = f.into_iter().enumerate().map(|(i, x)| (x, i as u8 % 8 + 1)).collect();
+            }
             // one more bar pin by its path (a folder shows its name under it)
             "pinpath" => m.cfg.pins.insert(1.min(m.cfg.pins.len()), format!("{PATH_PIN}{v}")),
             "strength" => m.cfg.strength = n as u8,
@@ -341,11 +360,16 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "launcher" | "search" => {
                 let _ = draw_launcher(&cv, &t, &mut m, &mut icons, w as f32, h as f32, s, if lay.edge[APPS] == Edge::Bottom { lay.apps_isl.y } else { h as f32 }, Some(&blurred));
             }
-            "start" | "start-letters" | "start-power" | "start-menu" | "start-folder" | "start-folder-rename" | "start-search" | "start-search-centre" | "start-edit" | "start-drag" | "start-drag-merge" | "start-drag-new" => {
+            "start" | "start-app-menu" | "start-look" | "start-toast" | "start-letters" | "start-power" | "start-menu" | "start-folder" | "start-folder-rename" | "start-search" | "start-search-centre" | "start-edit" | "start-drag" | "start-drag-merge" | "start-drag-new" => {
                 // the Start page: groups of folders and apps beside All apps. start-folder = a small folder open over
                 // the page (start-folder-rename: its name being typed); start-menu = a folder's menu (its sizes);
                 // start-edit = edit mode; start-drag = an app carried into a group (the group makes room),
                 // start-drag-merge = resting on a folder (it joins it), start-drag-new = below the last group
+                (m.restart_due, m.can_hibernate) = settings::power_state();
+                m.face = settings::account_picture();
+                if o.panel == "start-toast" {
+                    m.toast = Some(("Codex is in Programming".into(), std::time::Instant::now(), true));
+                }
                 if o.panel == "start-letters" {
                     m.letters = true;
                 }
@@ -361,7 +385,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 }
                 if o.panel.starts_with("start-folder") {
                     // a small folder with a few apps (else the first folder)
-                    let pick = m.cfg.start_folders.iter().filter(|f| m.cfg.fsize(&f.0) == 0 && f.1.len() >= 4 && f.1.len() <= 15).map(|f| f.0.clone()).next().or_else(|| m.cfg.start_folders.first().map(|f| f.0.clone()));
+                    let pick = m.cfg.start_folders.iter().filter(|f| f.1.len() >= 4 && f.1.len() <= 15).map(|f| f.0.clone()).next().or_else(|| m.cfg.start_folders.first().map(|f| f.0.clone()));
                     m.open_folder = pick.clone();
                     if o.panel == "start-folder-rename" {
                         if let Some(n) = pick {
@@ -377,12 +401,13 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                     m.sec_target = 1e6;
                     m.sec_scroll = 1e6;
                 }
+                let t = crate::pages::start_theme(&m);
                 // first draw lays the page out; the menus and drags anchor to what it drew
                 let l = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));
                 let anchor = |h: Hit| l.hits.iter().find(|(_, x)| *x == h).map(|(r, _)| *r).unwrap_or_default();
                 if o.panel == "start-power" {
                     let r = anchor(Hit::Foot(crate::pages::FOOT_POWER));
-                    m.ctx = Some(Ctx { rows: crate::live::power_rows(), anchor: r, armed: Some(4) });
+                    m.ctx = Some(Ctx { rows: crate::live::power_rows(&m), anchor: r, armed: Some(4) });
                     m.hover = Some(Hit::Ctx(0));
                 } else if o.panel == "start-menu" {
                     // the first folder of the first group: its menu (its size ticked)
@@ -390,15 +415,31 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                     if let Some((gi, ii, item)) = at {
                         let name = item.trim_start_matches(FOLDER).to_string();
                         let r = anchor(Hit::GItem(gi, ii));
-                        let now = m.cfg.fsize(&name) as usize;
-                        let mut rows: Vec<(String, u32, CtxAct)> = ["Small", "Medium", "Large"].iter().enumerate().map(|(k, l)| (l.to_string(), if now == k { g::CHECK } else { 0xECA5 }, CtxAct::FolderSize(name.clone(), k as u8))).collect();
-                        rows.push((String::new(), 0, CtxAct::Separator));
-                        rows.push(("Rename".into(), 0xE8AC, CtxAct::RenameFolder(name.clone())));
-                        rows.push(("Ungroup (apps stay on Start)".into(), 0xE8C6, CtxAct::Ungroup(name.clone())));
-                        rows.push((String::new(), 0, CtxAct::Separator));
-                        rows.push(("Sort into folders".into(), 0xE8CB, CtxAct::SortFolders));
+                        let now = m.cfg.fsize(&name);
+                        let mut sizes = vec![("Auto".to_string(), now == AUTO, CtxAct::FolderSize(name.clone(), AUTO)), ("Small".to_string(), now == 0, CtxAct::FolderSize(name.clone(), 0))];
+                        sizes.extend((1..=4u8).map(|k| ((k + 1).to_string(), now == k, CtxAct::FolderSize(name.clone(), k))));
+                        let rows: Vec<(String, u32, CtxAct)> = vec![
+                            ("Width".into(), 0, CtxAct::Chips(sizes)),
+                            ("Colour".into(), 0, CtxAct::Chips((0..=8u8).map(|k| (String::new(), k == 0, CtxAct::Colour(item.clone(), k))).collect())),
+                            ("Order".into(), 0, CtxAct::Chips(["Use", "Name", "Own"].iter().enumerate().map(|(k, l)| (l.to_string(), k == 0, CtxAct::Order(k as u8))).collect())),
+                            (String::new(), 0, CtxAct::Separator),
+                            ("Rename".into(), 0xE8AC, CtxAct::RenameFolder(name.clone())),
+                            ("Move to a new group".into(), g::ADD, CtxAct::NewGroup(item.clone())),
+                            (String::new(), 0, CtxAct::Separator),
+                            ("Take the folder apart".into(), 0xE8C6, CtxAct::Ungroup(name.clone())),
+                        ];
                         m.ctx = Some(Ctx { rows, anchor: R::new(r.x + 40.0 * s, r.y + 40.0 * s, 0.0, 0.0), armed: None });
-                        m.hover = Some(Hit::Ctx(2));
+                        m.hover = Some(Hit::Ctx(4));
+                    }
+                } else if o.panel == "start-look" {
+                    let x = m.start_nav.iter().find(|x| x.2 == 1 && crate::startlay::hit_app(&m, x.1).is_some()).cloned();
+                    if let Some((r, h, _)) = x {
+                        let id = crate::startlay::hit_app(&m, h).unwrap_or_default();
+                        let mut f = crate::field::Field::new(&m.app_label(&id));
+                        f.select_all();
+                        m.look_of = Some((id.clone(), r));
+                        m.rename_key = Some(format!("app:{id}"));
+                        m.renaming = Some(f);
                     }
                 }
                 if let Some(kind) = o.panel.strip_prefix("start-drag") {
@@ -408,7 +449,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                     let now = std::time::Instant::now();
                     let since = now.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(now);
                     let cell = m.start_grps.iter().flat_map(|g| g.rest.iter()).find(|(k, _)| !k.starts_with(FOLDER)).map(|(_, r)| (r.w, r.h)).unwrap_or((100.0 * s, 100.0 * s));
-                    let mut d = SDrag { id: app.0, name: app.1, src: None, span: 1, x0: 0.0, y0: 0.0, x: 0.0, y: 0.0, grab: (cell.0 * 0.5, cell.1 * 0.45), size: cell, moved: true, over: None, at: DropAt::None, since, bar_at: None };
+                    let mut d = SDrag { id: app.0, name: app.1, src: None, x0: 0.0, y0: 0.0, x: 0.0, y: 0.0, grab: (cell.0 * 0.5, cell.1 * 0.45), size: cell, moved: true, over: None, at: DropAt::None, since, bar_at: None };
                     if let Some(g) = g0 {
                         let rects: Vec<R> = g.rest.iter().map(|x| x.1).collect();
                         match kind {
@@ -449,10 +490,18 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                     }
                     (d.x0, d.y0) = (d.x - 60.0 * s, d.y + 30.0 * s);
                     m.sdrag = Some(d);
+                }
+                if m.start_view == StartView::Search {
+                    // the rows have come in
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    cv.bitmap(&back_bmp, R::new(0.0, 0.0, w as f32, h as f32), 1.0);
+                    draw_bar(&cv, &t, &mut m, &mut icons, &dock, &lay, s, Some(&blurred), Some(Hit::Start));
+                    let _ = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));
+                }
+                if m.ctx.is_some() || m.sdrag.is_some() || m.look_of.is_some() {
                     // every mark at its full size (the first draw fixed the resting values)
                     m.fx = Fx::default();
-                }
-                if m.ctx.is_some() || m.sdrag.is_some() {
+                    m.fxh.replace(Fx::default());
                     cv.bitmap(&back_bmp, R::new(0.0, 0.0, w as f32, h as f32), 1.0);
                     draw_bar(&cv, &t, &mut m, &mut icons, &dock, &lay, s, Some(&blurred), Some(Hit::Start));
                     let _ = draw_start(&cv, &t, &mut m, &mut icons, w as f32, s, lay.apps_isl, Some(&blurred));

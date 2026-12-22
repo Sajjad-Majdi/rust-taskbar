@@ -11,9 +11,9 @@ use windows::Win32::Graphics::Direct2D::ID2D1Image;
 
 /// The sections, top to bottom: icon, name.
 /// (0.4.17: the Auto-hide section is gone; its one remaining choice, what a maximized app does, is in Layout)
-pub const SECTIONS: [(u32, &str); 4] = [(0xE771, "Appearance"), (0xE8A1, "Layout"), (0xE9D9, "Status"), (g::SPARKLE, "AI")];
+pub const SECTIONS: [(u32, &str); 5] = [(0xE771, "Appearance"), (0xE8A1, "Layout"), (0xE80A, "Start"), (0xE9D9, "Status"), (g::SPARKLE, "AI")];
 /// The AI section (an AI wallpaper error opens Settings there).
-pub const SEC_AI: u8 = 3;
+pub const SEC_AI: u8 = 4;
 
 /// The window at 100 %: width and height (the same for every section), the list's width, the padding.
 const WIN_W: f32 = 800.0;
@@ -45,6 +45,8 @@ enum Row {
     /// slider index, icon, label, value 0..100, the text for 0
     Slider(usize, u32, &'static str, u8, &'static str),
     Accent,
+    /// Start's own accent: like the bar, or one of the colours
+    StartAccent,
     /// text box (0 the Gemini key), icon, label, the text shown while it is empty
     Field(u8, u32, &'static str, &'static str),
     /// icon, label, a dim detail after it, buttons (text, what a click does, accent coloured)
@@ -147,7 +149,8 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
         }
         // the live meter; VPN tiles are not set here: each VPN app found shows its own tile in Quick Settings and
         // is moved between its pages by dragging there (Sajjad 2026-11-29)
-        2 => vec![Group {
+        2 => start_page(m),
+        3 => vec![Group {
             name: None,
             rows: vec![
                 Row::Switch(0xE8CE, "Internet speed", c.meter, Hit::SetOpt(2, 0), "2"),
@@ -170,7 +173,73 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
     }
 }
 
-/// The window; also the two slider tracks (colour strength, transparency) for dragging. `backdrop`: the screen
+/// Everything about the Start page (the quick choices are on the page itself: its pencil, its edges, a right click).
+fn start_page(m: &Model) -> Vec<Group> {
+    let c = &m.cfg;
+    let st = &c.st;
+    let seg = |gl: u32, name: &str, o: u8, items: &[&'static str], cur: usize| Row::Seg(gl, name.into(), items.iter().enumerate().map(|(k, t)| (0, *t, Hit::SetOpt(o, k as u8))).collect(), cur, format!("st{o}"));
+    let hid = |k: &str| c.start_hidden.iter().any(|x| x == k);
+    let mut look = vec![Row::StartAccent, Row::Switch(0xE790, "Own colour and transparency", st.transp.is_some() || st.tint.is_some(), Hit::SetOpt(59, 0), "st59")];
+    if st.transp.is_some() || st.tint.is_some() {
+        look.push(Row::Slider(2, 0xE7E6, "Colour strength", st.tint.unwrap_or(c.strength), "Grey"));
+        look.push(Row::Slider(3, 0xE81E, "Transparency", st.transp.unwrap_or(c.transp), "Solid"));
+    }
+    look.push(seg(0xE71A, "Corners", 61, &["Small", "Medium", "Round", "Full"], [8, 16, 24, 32].iter().position(|r| *r == st.radius).unwrap_or(9)));
+    let mut back = vec![];
+    if !st.hide.is_empty() {
+        let n = st.hide.len();
+        back.push(Row::Buttons(0xED1A, "Hidden apps".into(), n.to_string(), vec![("Show again", Hit::SetOpt(64, 0), false)]));
+    }
+    let mut btns = vec![("Default look", Hit::SetOpt(65, 0), false)];
+    if m.steps.can().0 {
+        btns.insert(0, ("Undo", Hit::EUndo, true));
+    }
+    back.push(Row::Buttons(g::RESTART, "Reset".into(), String::new(), btns));
+    vec![
+        Group {
+            name: Some("Page"),
+            rows: vec![
+                Row::Buttons(0xE70F, "Customise on the page".into(), String::new(), vec![("Open", Hit::SetOpt(67, 0), true)]),
+                seg(0xE740, "Size", 62, &["Small", "Normal", "Large"], page_step(st).unwrap_or(9) as usize),
+                seg(g::SEARCH, "Search field", 55, &["Top", "Bottom"], st.field_low as usize),
+                seg(g::APPS, "Opens with", 57, &["Sections", "All apps"], st.opens_all as usize),
+            ],
+        },
+        Group {
+            name: Some("Icons"),
+            rows: vec![
+                seg(0xE8B9, "Icon size", 50, &["Small", "Normal", "Large"], st.icon as usize),
+                seg(0xE8C4, "Density", 51, &["Compact", "Normal", "Roomy"], st.dense as usize),
+                Row::Switch(0xE8D2, "Names", st.names, Hit::SetOpt(52, 0), "st52"),
+                Row::Seg(0xF0E2, "Columns".into(), vec![(0, "Auto", Hit::SetOpt(53, 0)), (0, "6", Hit::SetOpt(53, 6)), (0, "8", Hit::SetOpt(53, 8)), (0, "10", Hit::SetOpt(53, 10))], [0, 6, 8, 10].iter().position(|x| *x == st.cols).unwrap_or(9), "st53".into()),
+                seg(0xE8CB, "Order in folders", 54, &["Use", "Name", "Own"], st.sort as usize),
+            ],
+        },
+        Group {
+            name: Some("Sections"),
+            rows: vec![
+                seg(0xE8FD, "All apps", 63, &["Left", "Right", "Off"], if hid(SEC_ALL) { 2 } else { c.start_all_right as usize }),
+                Row::Switch(g::PIN, "Pinned", !hid(SEC_FAVS), Hit::SetOpt(66, 0), "st660"),
+                Row::Switch(0xE735, "Frequent", !hid(SEC_FREQ), Hit::SetOpt(66, 1), "st661"),
+                Row::Switch(0xE896, "Recently added", !hid(SEC_RECENT), Hit::SetOpt(66, 2), "st662"),
+                Row::Switch(0xF168, "Groups", !hid(SEC_PINNED), Hit::SetOpt(66, 3), "st663"),
+            ],
+        },
+        Group {
+            name: Some("Search looks through"),
+            rows: vec![
+                Row::Switch(g::DOC, "Files", st.look_in[0], Hit::SetOpt(56, 0), "st560"),
+                Row::Switch(g::SETTINGS, "Windows settings", st.look_in[1], Hit::SetOpt(56, 1), "st561"),
+                Row::Switch(g::WINDOW, "Open windows", st.look_in[2], Hit::SetOpt(56, 2), "st562"),
+                Row::Switch(g::SPARKLE, "AI", st.look_in[3], Hit::SetOpt(56, 3), "st563"),
+            ],
+        },
+        Group { name: Some("Look"), rows: look },
+        Group { name: Some("Back"), rows: back },
+    ]
+}
+
+/// The window; also the slider tracks (colour strength, transparency) for dragging. `backdrop`: the screen
 /// behind, blurred (screenshots; the live window gets Windows' own blur behind it).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_settings(cv: &Canvas, t: &Theme, m: &mut Model, w: f32, h: f32, s: f32, hover: Option<Hit>, backdrop: Option<&ID2D1Image>) -> (R, Vec<(R, Hit)>, Vec<R>) {
@@ -181,7 +250,7 @@ pub fn draw_settings(cv: &Canvas, t: &Theme, m: &mut Model, w: f32, h: f32, s: f
     glass(cv, t, panel, 24.0 * s, s, backdrop, true, m.cfg.blur);
     let sec = m.set_sec.min(SECTIONS.len() as u8 - 1);
     let mut hits: Vec<(R, Hit)> = vec![];
-    let mut sliders = vec![R::default(); 2];
+    let mut sliders = vec![R::default(); 4];
     nav(cv, t, m, panel, sec, s, hover, &mut hits);
     onoff(cv, t, m, panel, s, hover, &mut hits);
     let mut page_hits = vec![];
@@ -449,24 +518,28 @@ fn draw_row(cv: &Canvas, t: &Theme, m: &mut Model, row: &Row, rr: R, card: R, s:
             hits.push((R::new(track.x - 10.0 * s, rr.y + 8.0 * s, track.w + 20.0 * s, rr.h - 16.0 * s), Hit::QSlider(*i)));
             sliders[*i] = track;
         }
-        Row::Accent => {
+        Row::Accent | Row::StartAccent => {
+            // Start's own: the first one is the bar's accent
+            let own = matches!(row, Row::StartAccent);
             let d = 22.0 * s;
             let step = d + 10.0 * s;
             let n = ACCENTS.len() + 1;
             let x0 = rr.r() - n as f32 * step + 10.0 * s;
             label(cv, t, rr, 0xE790, "Accent colour", "", x0 - 10.0 * s, s);
-            let win = m.status.accent.unwrap_or(0x4CC2FF);
+            let win = if own { m.accent() } else { m.status.accent.unwrap_or(0x4CC2FF) };
+            let chosen = if own { m.cfg.st.accent } else { m.cfg.accent };
+            let (opt, ks) = if own { (58, "sta") } else { (1, "seta") };
             for (k, col) in std::iter::once(win).chain(ACCENTS.iter().copied()).enumerate() {
                 let r = R::new(x0 + k as f32 * step, (rr.cy() - d / 2.0).round(), d, d);
-                let cur = if k == 0 { m.cfg.accent.is_none() } else { m.cfg.accent == Some(col) };
-                let hh = Hit::SetOpt(1, k as u8);
+                let cur = if k == 0 { chosen.is_none() } else { chosen == Some(col) };
+                let hh = Hit::SetOpt(opt, k as u8);
                 cv.circle(r.cx(), r.cy(), d / 2.0, C::hex(col), true, 0.0);
                 if k == 0 {
                     // Windows' own accent: a small Windows mark on it
-                    cv.glyph(0xE770, r, 10.0 * s, C::hex(0xFFFFFF).a(0.9));
+                    cv.glyph(if own { 0xE90F } else { 0xE770 }, r, 10.0 * s, C::hex(0xFFFFFF).a(0.9));
                 }
-                let ck = m.fx.get(&format!("seta:{k}"), if cur { 1.0 } else { 0.0 }, GLIDE_S);
-                let hk = m.fx.get(&format!("setah:{k}"), if hov(hh) && !cur { 1.0 } else { 0.0 }, 0.1);
+                let ck = m.fx.get(&format!("{ks}:{k}"), if cur { 1.0 } else { 0.0 }, GLIDE_S);
+                let hk = m.fx.get(&format!("{ks}h:{k}"), if hov(hh) && !cur { 1.0 } else { 0.0 }, 0.1);
                 if ck > 0.001 {
                     cv.circle(r.cx(), r.cy(), d / 2.0 + (1.5 + 2.0 * ck) * s, t.text.a(ck), false, 2.0 * s);
                 }
@@ -553,7 +626,7 @@ mod tests {
             }
         }
         // no VPN rows: the Status page is the live meter only
-        assert_eq!(page(&m, 2).len(), 1);
+        assert_eq!(page(&m, 3).len(), 1);
         // signed out: one Account row with both sign-in buttons
         let rows = &page(&m, SEC_AI)[0].rows;
         assert!(rows.len() == 1 && matches!(&rows[0], Row::Buttons(_, l, _, b) if b.len() == 2 && l == "Account" && b[0].1 == Hit::SetBtn(1) && b[1].1 == Hit::SetBtn(2)));
