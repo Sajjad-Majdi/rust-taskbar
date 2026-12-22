@@ -20,7 +20,6 @@ fn main() {
     let n: Vec<&str> = v.split('.').collect();
     let rc = format!(
         "1 ICON \"app.ico\"
-1 24 \"app.manifest\"
 1 VERSIONINFO
 FILEVERSION {0},{1},{2},0
 PRODUCTVERSION {0},{1},{2},0
@@ -52,4 +51,15 @@ END
         return;
     }
     println!("cargo:rustc-link-arg-bins={}", stage.join("app_res.o").display());
+    // the manifest: gcc links a default-manifest.o of its own into every exe (two of them clash in the linker), so
+    // ours takes that name in a folder gcc looks into first (-B)
+    let own = stage.join("manifest");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(stage.join("manifest.rc"), "1 24 \"app.manifest\"\n").unwrap();
+    let ok = Command::new("windres").current_dir(&stage).args(["-O", "coff", "-i", "manifest.rc", "-o", "manifest/default-manifest.o"]).status().map(|s| s.success()).unwrap_or(false);
+    if ok {
+        println!("cargo:rustc-link-arg-bins=-B{}", own.display());
+    } else {
+        println!("cargo:warning=windres failed: RustTaskbar.exe built without its own manifest");
+    }
 }
