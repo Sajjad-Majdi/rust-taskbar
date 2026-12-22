@@ -40,6 +40,7 @@ pub fn page_title(p: QPage) -> &'static str {
         QPage::Sound => "Sound",
         QPage::Project => "Project",
         QPage::A11y => "Accessibility",
+        QPage::Vpn => "VPN",
         QPage::Background => "Background",
         QPage::AiWall => "Create with AI",
         QPage::None => "",
@@ -53,6 +54,7 @@ pub fn page_link(p: QPage) -> (&'static str, &'static str) {
         QPage::Sound => ("More volume settings", "ms-settings:apps-volume"),
         QPage::Project => ("Display settings", "ms-settings:display"),
         QPage::A11y => ("More accessibility settings", "ms-settings:easeofaccess"),
+        QPage::Vpn => ("More VPN settings", "ms-settings:network-vpn"),
         QPage::Background | QPage::AiWall => ("More background settings", "ms-settings:personalization-background"),
         QPage::None => ("", ""),
     }
@@ -63,9 +65,9 @@ pub fn wifi_rows(m: &Model) -> Vec<rtbcore::wlan::Network> {
     m.qdata.wifi.as_ref().map(|w| w.networks.iter().take(9).cloned().collect()).unwrap_or_default()
 }
 
-/// The Bluetooth rows: paired devices, then the nearby ones found by "Add device".
+/// The Bluetooth rows: paired devices, then the nearby ones found by "Add device" (all rows shown so nearby isn't clipped).
 pub fn bt_rows(m: &Model) -> Vec<rtbcore::bt::BtDevice> {
-    m.qdata.bt.clone().unwrap_or_default().into_iter().take(10).collect()
+    m.qdata.bt.clone().unwrap_or_default()
 }
 
 fn button(cv: &Canvas, t: &Theme, m: &Model, r: R, label: &str, primary: bool, hit: Hit, s: f32) {
@@ -87,13 +89,14 @@ fn field(cv: &Canvas, t: &Theme, m: &mut Model, r: R, which: EditField, placehol
     let stored = match which {
         EditField::WifiPass => m.qpass.clone(),
         EditField::WifiSsid => m.qssid.clone(),
+        EditField::BtPin => m.qbt_pin.clone(),
         _ => String::new(),
     };
     let editing = matches!(&m.edit, Some((f, _)) if *f == which);
     let fk = m.fx.get(&format!("qf:{which:?}"), if editing { 1.0 } else { 0.0 }, 0.15);
     cv.fill_round(r, 8.0 * s, t.field);
     cv.stroke_round(r, 8.0 * s, t.field_border.mix(t.accent.a(0.8), fk), 1.0);
-    let shown = if secret { "\u{2022}".repeat(stored.encode_utf16().count().min(64)) } else { stored };
+    let shown = if secret { "\u{2022}".repeat(stored.encode_utf16().count()) } else { stored };
     let tr = R::new(r.x + 10.0 * s, r.y, r.w - 20.0 * s, r.h);
     crate::ui::edit_text(cv, t, m, which, tr, 12.5 * s, &shown, placeholder, s);
 }
@@ -160,7 +163,9 @@ fn body_h(cv: &Canvas, m: &Model, s: f32) -> f32 {
             }
             let mut h = 0.0;
             for d in bt_rows(m) {
-                h += row + if m.qopen.as_deref() == Some(d.id.as_str()) { 46.0 * s + msg_h(m, &d.id, s) } else { 0.0 };
+                let open = m.qopen.as_deref() == Some(d.id.as_str());
+                let pin_extra = if open && !d.paired && m.qbt_pin_for.as_deref() == Some(d.id.as_str()) { 40.0 * s } else { 0.0 };
+                h += row + if open { 46.0 * s + pin_extra + msg_h(m, &d.id, s) } else { 0.0 };
             }
             h + row + if m.qdata.bt.is_none() { row } else { 0.0 }
         }
@@ -170,6 +175,7 @@ fn body_h(cv: &Canvas, m: &Model, s: f32) -> f32 {
         }
         QPage::Project => (PROJECT.len() + 1) as f32 * row,
         QPage::A11y => A11Y.len() as f32 * row,
+        QPage::Vpn => m.status.ras_vpns.len().max(1) as f32 * row,
         QPage::Background => crate::ui::bg_page_h(m, (PAGE_W - 28.0) * s, s),
         QPage::AiWall => crate::ui::ai_page_h((PAGE_W - 28.0) * s, s),
         QPage::None => 0.0,
@@ -242,7 +248,7 @@ pub fn draw_qpage(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     cv.clip(body_r);
     let head_hits = hits.len();
     y -= m.qscroll;
-    if !m.qdata.loaded && !matches!(m.qpage, QPage::Background | QPage::AiWall | QPage::Wifi | QPage::Bt) {
+    if !m.qdata.loaded && !matches!(m.qpage, QPage::Background | QPage::AiWall | QPage::Wifi | QPage::Bt | QPage::Vpn) {
         // (Wi-Fi and Bluetooth say "Looking for …" themselves: two lines on top of each other before)
         cv.text("Loading…", R::new(ix + 10.0 * s, y, iw, row), 13.0 * s, 400, Align::Left, t.text2);
     }
@@ -286,15 +292,16 @@ pub fn draw_qpage(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
                 y += row;
             }
         }
+        QPage::Vpn => crate::qextra::draw_ras_vpn_page(cv, t, m, ix, iw, &mut y, &mut hits, s),
         QPage::Background => crate::ui::draw_bg_page(cv, t, m, icons, ix, iw, &mut y, &mut hits, s),
         QPage::AiWall => crate::ui::draw_ai_page(cv, t, m, icons, ix, iw, &mut y, &mut hits, s),
         QPage::None => {}
     }
     cv.unclip();
-    // what scrolled out of sight cannot be clicked
+    // what scrolled out of sight cannot be clicked (check rect overlap, not just center, so tall cards stay clickable)
     let mut k = head_hits;
     while k < hits.len() {
-        if hits[k].0.cy() < body_r.y || hits[k].0.cy() > body_r.b() {
+        if hits[k].0.b() <= body_r.y || hits[k].0.y >= body_r.b() {
             hits.remove(k);
         } else {
             let r = hits[k].0;
@@ -453,7 +460,7 @@ fn hidden_row(cv: &Canvas, t: &Theme, m: &mut Model, ix: f32, iw: f32, y: &mut f
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_bt(cv: &Canvas, t: &Theme, m: &Model, ix: f32, iw: f32, y: &mut f32, hits: &mut Vec<(R, Hit)>, s: f32) {
+fn draw_bt(cv: &Canvas, t: &Theme, m: &mut Model, ix: f32, iw: f32, y: &mut f32, hits: &mut Vec<(R, Hit)>, s: f32) {
     let row = ROW * s;
     if m.status.bt_radio != Some(true) {
         cv.glyph(g::BLUETOOTH, R::new(ix, *y + 10.0 * s, iw, 30.0 * s), 20.0 * s, t.text3);
@@ -468,7 +475,8 @@ fn draw_bt(cv: &Canvas, t: &Theme, m: &Model, ix: f32, iw: f32, y: &mut f32, hit
     let rows = bt_rows(m);
     for (i, d) in rows.iter().enumerate() {
         let open = m.qopen.as_deref() == Some(d.id.as_str());
-        let h = row + if open { 46.0 * s + msg_h(m, &d.id, s) } else { 0.0 };
+        let needs_pin = open && !d.paired && m.qbt_pin_for.as_deref() == Some(d.id.as_str());
+        let h = row + if open { (if needs_pin { 86.0 } else { 46.0 }) * s + msg_h(m, &d.id, s) } else { 0.0 };
         let r = R::new(ix, *y, iw, h - 4.0 * s);
         row_plate(cv, t, m, r, Hit::QRow(i), open, s);
         let gl = match d.kind.as_str() {
@@ -509,22 +517,31 @@ fn draw_bt(cv: &Canvas, t: &Theme, m: &Model, ix: f32, iw: f32, y: &mut f32, hit
                 }
                 hits.push((b, Hit::QBtn(i, 3)));
                 bx -= bw + 8.0 * s;
-                if d.kind == "audio" {
-                    let b = R::new(bx, yy, bw, 32.0 * s);
-                    if d.connected {
+                if d.connected {
+                    if d.kind == "audio" {
+                        let b = R::new(bx, yy, bw, 32.0 * s);
                         button(cv, t, m, b, "Disconnect", false, Hit::QBtn(i, 0), s);
                         hits.push((b, Hit::QBtn(i, 0)));
-                    } else {
-                        button(cv, t, m, b, "Connect", true, Hit::QBtn(i, 2), s);
-                        hits.push((b, Hit::QBtn(i, 2)));
                     }
+                } else {
+                    let b = R::new(bx, yy, bw, 32.0 * s);
+                    button(cv, t, m, b, "Connect", true, Hit::QBtn(i, 2), s);
+                    hits.push((b, Hit::QBtn(i, 2)));
                 }
+            } else if needs_pin {
+                let fr = R::new(r.x + 12.0 * s, yy, r.w - 24.0 * s, 32.0 * s);
+                field(cv, t, m, fr, EditField::BtPin, "Enter pairing PIN", false, s);
+                hits.push((fr, Hit::QField(2)));
+                let b = R::new(bx, yy + 38.0 * s, bw, 32.0 * s);
+                button(cv, t, m, b, "Pair", true, Hit::QBtn(i, 5), s);
+                hits.push((b, Hit::QBtn(i, 5)));
             } else {
                 let b = R::new(bx, yy, bw, 32.0 * s);
                 button(cv, t, m, b, "Pair", true, Hit::QBtn(i, 4), s);
                 hits.push((b, Hit::QBtn(i, 4)));
             }
-            msg_line(cv, t, m, &d.id, R::new(r.x + 46.0 * s, yy + 38.0 * s, r.w - 56.0 * s, 24.0 * s), s);
+            let msg_y = if needs_pin { yy + 76.0 * s } else { yy + 38.0 * s };
+            msg_line(cv, t, m, &d.id, R::new(r.x + 46.0 * s, msg_y, r.w - 56.0 * s, 24.0 * s), s);
         }
         *y += h;
     }
@@ -574,11 +591,28 @@ fn draw_sound(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: 
         hits.push((R::new(tr.x - 8.0 * s, y, tr.w + 16.0 * s, 32.0 * s), Hit::QSlider(idx)));
         sliders.push(tr);
     };
-    cv.glyph(if m.status.muted { g::MUTE } else { g::VOL[3] }, R::new(ix + 6.0 * s, *y, 24.0 * s, 32.0 * s), 14.0 * s, t.text);
+    let mr = R::new(ix + 2.0 * s, *y + 2.0 * s, 28.0 * s, 28.0 * s);
+    if m.hover == Some(Hit::QMute) || m.pressed == Some(Hit::QMute) {
+        cv.fill_round(mr, 8.0 * s, t.hover);
+    }
+    cv.glyph(if m.status.muted { g::MUTE } else { g::VOL[3] }, R::new(ix + 6.0 * s, *y, 24.0 * s, 32.0 * s), 14.0 * s, if m.status.muted { t.danger } else { t.text });
+    hits.push((mr, Hit::QMute));
     slider(hits, sliders, *y, ix + 40.0 * s, iw - 84.0 * s, m.status.volume, 0);
     cv.text(&m.status.volume.to_string(), R::new(ix + iw - 40.0 * s, *y, 36.0 * s, 32.0 * s), 12.5 * s, 500, Align::Right, t.text2);
     *y += 44.0 * s;
     head(*y, "Input");
+    if let Some(mic_muted) = m.status.mic_muted {
+        let mb = R::new(ix + iw - 88.0 * s, *y + 1.0 * s, 88.0 * s, 24.0 * s);
+        if mic_muted {
+            cv.fill_round(mb, 8.0 * s, t.danger.a(0.18));
+        } else if m.hover == Some(Hit::QMicMute) || m.pressed == Some(Hit::QMicMute) {
+            cv.fill_round(mb, 8.0 * s, t.hover);
+        }
+        let col = if mic_muted { t.danger } else { t.text2 };
+        cv.glyph(if mic_muted { 0xEC54 } else { 0xE720 }, R::new(mb.x + 6.0 * s, mb.y, 16.0 * s, mb.h), 12.0 * s, col);
+        cv.text(if mic_muted { "Muted" } else { "Mute mic" }, R::new(mb.x + 24.0 * s, mb.y, mb.w - 28.0 * s, mb.h), 11.5 * s, 500, Align::Left, col);
+        hits.push((mb, Hit::QMicMute));
+    }
     *y += 30.0 * s;
     if d.inputs.is_empty() {
         cv.text("No microphone", R::new(ix + 10.0 * s, *y, iw, 40.0 * s), 12.5 * s, 400, Align::Left, t.text3);

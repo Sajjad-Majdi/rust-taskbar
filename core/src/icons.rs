@@ -287,6 +287,36 @@ impl Image {
     }
 }
 
+/// Decode PNG/JPEG/BMP bytes in memory via WIC into an RGBA/BGRA `Image`, scaled to fit `max_side`.
+pub fn decode_bytes(bytes: &[u8], max_side: u32) -> Option<Image> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::*;
+    if bytes.is_empty() || max_side == 0 {
+        return None;
+    }
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = f.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let scale = (max_side as f64 / w.max(h) as f64).min(1.0);
+        let (tw, th) = ((w as f64 * scale).round().max(1.0) as u32, (h as f64 * scale).round().max(1.0) as u32);
+        let scaler = f.CreateBitmapScaler().ok()?;
+        scaler.Initialize(&frame, tw, th, WICBitmapInterpolationModeFant).ok()?;
+        let conv = f.CreateFormatConverter().ok()?;
+        conv.Initialize(&scaler, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut px = vec![0u8; (tw * th * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), tw * 4, &mut px).ok()?;
+        Some(Image { w: tw, h: th, px })
+    }
+}
+
 /// Save as PNG with WIC (for probes and screenshots).
 pub fn save_png(img: &Image, path: &str) -> Res<()> {
     use windows::Win32::Graphics::Imaging::*;

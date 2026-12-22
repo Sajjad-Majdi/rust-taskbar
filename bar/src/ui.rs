@@ -216,7 +216,17 @@ pub enum Hit {
     /// a Quick Settings tile page's dot
     QDot(usize),
     QSlider(usize),
+    /// click on the master speaker icon to mute/unmute
+    QMute,
+    /// click on the microphone mute icon
+    QMicMute,
+    /// 3-way power mode selector (0 efficiency, 1 balanced, 2 performance)
+    QPowerMode(u8),
     QMedia(usize),
+    /// click/drag on the media card timeline bar to seek
+    QMediaSeek,
+    /// switch active media player (-1 prev, +1 next)
+    QMediaSwitch(i8),
     QPower,
     QSettings,
     /// background: picture (0) or slideshow (1); a recent picture; pick a file or folder; next picture; fit
@@ -265,6 +275,8 @@ pub enum Hit {
     CalDay(u8),
     CalToday,
     CalLink(u8),
+    /// toggle Do Not Disturb directly from the Calendar page
+    CalDnd,
     /// right-click menu row
     Menu(usize),
     /// settings page: (option, value)
@@ -496,7 +508,8 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     };
     // status island width from its parts
     let (l1, l2) = clock_lines(m);
-    let clock_w = cv.measure(&l1, 12.5 * s, 600).max(cv.measure(&l2, 11.0 * s, 400)) + 22.0 * s;
+    let dnd_w = if m.status.dnd == Some(true) { 20.0 * s } else { 0.0 };
+    let clock_w = cv.measure(&l1, 12.5 * s, 600).max(cv.measure(&l2, 11.0 * s, 400)) + 22.0 * s + dnd_w;
     let meter_w = meter_width(m, s);
     let tray_w = 34.0 * s;
     let pinned_tray = m.pinned_tray_indices();
@@ -990,8 +1003,10 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
 /// and the tray overflow popup).
 pub fn draw_tray_icon_bitmap(cv: &Canvas, m: &Model, icons: &mut IconCache, ic: &rtbcore::tray::TrayIcon, r: R, isz: f32, press_k: f32) {
     let key = format!("trayicon:{}:{}:{}", ic.owner, ic.uid, ic.rev);
-    let k = format!("{}|{key}", isz as u32);
+    let k = format!("{}|{}|{key}", isz as u32, m.dark() as u8);
     if !icons.0.contains_key(&k) {
+        let prefix = format!("|trayicon:{}:{}:", ic.owner, ic.uid);
+        icons.0.retain(|ek, _| !ek.contains(&prefix));
         let light = !m.dark();
         let own = (ic.icon != 0)
             .then(|| rtbcore::icons::hicon_to_image(windows::Win32::UI::WindowsAndMessaging::HICON(ic.icon as *mut _), isz as u32))
@@ -1014,11 +1029,25 @@ pub fn attention_alpha(_m: &Model) -> f32 {
 
 /// Draw an ITaskbarList3 overlay icon badge in the lower-right corner of `ir`.
 pub(crate) fn draw_overlay_badge(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, wb: &rtbcore::tray::WinBadge, ir: R, s: f32) {
-    if wb.overlay_icon == 0 {
+    if wb.overlay_icon == 0 && wb.overlay_rgba.is_none() {
         return;
     }
     let bsz = (14.0 * s).round().clamp(11.0, (ir.w * 0.52).max(11.0));
     let br = R::new((ir.r() - bsz + 2.0 * s).round(), (ir.b() - bsz + 2.0 * s).round(), bsz, bsz);
+    if let Some(img) = wb.overlay_rgba.as_ref() {
+        let k = format!("overlay_rgba:{}:{}", wb.hwnd, wb.overlay_rev);
+        if !icons.0.contains_key(&k) {
+            let prefix = format!("overlay_rgba:{}:", wb.hwnd);
+            icons.0.retain(|ek, _| !ek.starts_with(&prefix));
+            let b = cv.make_bitmap(img.w, img.h, &img.px);
+            icons.0.insert(k.clone(), b);
+        }
+        if let Some(Some(b)) = icons.0.get(&k) {
+            cv.circle(br.cx(), br.cy(), bsz / 2.0 + 1.0, t.solid.a(0.65), true, 0.0);
+            cv.bitmap(b, br, 1.0);
+        }
+        return;
+    }
     let key = format!("overlay:{}:{}", wb.overlay_icon, wb.overlay_rev);
     if let Some(b) = icons.get(cv, m, &key, bsz as u32) {
         cv.circle(br.cx(), br.cy(), bsz / 2.0 + 1.0, t.solid.a(0.65), true, 0.0);
@@ -1631,7 +1660,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 let net_c = if st.online || !st.wifi_ssid.is_empty() { t.text } else { t.text3 };
                 // a VPN or the proxy is on: a small shield in the icon's own colour at its lower right corner, the
                 // icon cut away under it, like Windows (Sajjad 2026-11-29: not a big green circle)
-                let vpn = st.proxy_on || st.vpns.iter().any(|v| v.connected);
+                let vpn = st.proxy_on || st.vpns.iter().any(|v| v.connected) || st.ras_vpns.iter().any(|v| v.connected);
                 let vk = m.fxb.get(&format!("vpnmark:{}", m.bar_i), if vpn { 1.0 } else { 0.0 }, 0.2);
                 let gb = gbox(x);
                 if vk > 0.01 {
@@ -1661,9 +1690,15 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             }
             Hit::Clock => {
                 let (l1, l2) = clock_lines(m);
-                cv.text_mixed(&l1, R::new(r.x, r.cy() - 16.0 * s, r.w - 10.0 * s, 16.0 * s), 13.0 * s, 600, Align::Right, t.text);
+                let dnd_on = m.status.dnd == Some(true);
+                let dk = m.fxb.get(&format!("dndbar:{}", m.bar_i), if dnd_on { 1.0 } else { 0.0 }, 0.18);
+                let right_pad = 10.0 * s + if dnd_on { 20.0 * s } else { 0.0 };
+                cv.text_mixed(&l1, R::new(r.x, r.cy() - 16.0 * s, r.w - right_pad, 16.0 * s), 13.0 * s, 600, Align::Right, t.text);
                 // second line: the Persian date, 1405/09/07
-                cv.text_mixed(&l2, R::new(r.x, r.cy() + 1.0 * s, r.w - 10.0 * s, 15.0 * s), 11.5 * s, 400, Align::Right, t.text2);
+                cv.text_mixed(&l2, R::new(r.x, r.cy() + 1.0 * s, r.w - right_pad, 15.0 * s), 11.5 * s, 400, Align::Right, t.text2);
+                if dk > 0.01 {
+                    cv.glyph(0xE708, R::new(r.r() - 24.0 * s, r.cy() - 8.0 * s, 16.0 * s, 16.0 * s), 12.0 * s, t.accent.a(dk));
+                }
             }
             Hit::ShowDesktop => {
                 crate::showdesk::draw_strip(cv, t, r, false, hov(*h), lay.flat, s);
@@ -2033,14 +2068,21 @@ pub fn quick_tiles(m: &Model) -> Vec<Tile> {
         v.push(Tile { page: None, name: "Airplane mode", glyph: 0xE709, on: a, detail: onoff(a), link: false, enabled: true });
     }
     if let Some(e) = q.energy_saver {
-        // Windows has no switch for others: the tile opens its page
-        v.push(Tile { page: None, name: "Energy saver", glyph: 0xEBB5, on: e, detail: onoff(e), link: true, enabled: true });
+        v.push(Tile { page: None, name: "Energy saver", glyph: 0xEBB5, on: e, detail: onoff(e), link: !st.battery.present, enabled: true });
     }
     v.push(Tile { page: Some(QPage::A11y), name: "Accessibility", glyph: 0xE776, on: false, detail: "Magnifier, Narrator…".into(), link: false, enabled: true });
     if let Some(h) = q.hotspot {
         v.push(Tile { page: None, name: "Mobile hotspot", glyph: 0xE704, on: h, detail: onoff(h), link: false, enabled: true });
     }
-    v.push(Tile { page: None, name: "Night light", glyph: g::MOON, on: q.night_light == Some(true), detail: q.night_light.map(onoff).unwrap_or_else(|| "Settings".into()), link: true, enabled: true });
+    v.push(Tile { page: None, name: "Night light", glyph: g::MOON, on: q.night_light == Some(true), detail: q.night_light.map(onoff).unwrap_or_else(|| "Settings".into()), link: q.night_light.is_none(), enabled: true });
+    if let Some(dnd) = st.dnd {
+        v.push(Tile { page: None, name: "Do not disturb", glyph: 0xE708, on: dnd, detail: onoff(dnd), link: false, enabled: true });
+    }
+    if !st.ras_vpns.is_empty() {
+        let conn = st.ras_vpns.iter().find(|p| p.connected);
+        let detail = conn.map(|p| p.name.clone()).unwrap_or_else(|| if st.ras_vpns.len() == 1 { st.ras_vpns[0].name.clone() } else { format!("{} profiles", st.ras_vpns.len()) });
+        v.push(Tile { page: Some(QPage::Vpn), name: "VPN", glyph: g::VPN, on: conn.is_some(), detail, link: false, enabled: true });
+    }
     v.push(Tile { page: Some(QPage::Project), name: "Project", glyph: 0xEBC6, on: false, detail: match m.qdata.project.as_deref() { Some("duplicate") => "Duplicate".into(), Some("extend") => "Extend".into(), Some("second") => "Second screen".into(), _ => "PC screen only".into() }, link: false, enabled: true });
     v.push(Tile { page: None, name: "Cast", glyph: 0xEC15, on: false, detail: "Wireless display".into(), link: true, enabled: true });
     v.push(Tile { page: None, name: "Dark mode", glyph: g::COLOR, on: st.dark, detail: onoff(st.dark), link: false, enabled: true });
@@ -2539,7 +2581,7 @@ const QSLIDER: f32 = 38.0;
 pub const QTURN_S: f32 = 0.25;
 
 fn quick_top_h(m: &Model, s: f32) -> f32 {
-    if m.status.battery.present { 30.0 * s } else { 0.0 }
+    if m.status.battery.present || m.status.mic_muted.is_some() { 30.0 * s } else { 0.0 }
 }
 
 /// The tile grid of a quick panel at `panel` holding `n` tiles: one page shown, two rows of three.
@@ -2565,10 +2607,9 @@ pub fn quick_grid_at(m: &Model, panel: R, n: usize, s: f32) -> QGrid {
 
 /// Height of the quick panel's main page (its pages open at this size).
 fn quick_h(m: &Model, g: &QGrid, s: f32) -> f32 {
-    let has_media = m.status.media.as_ref().is_some_and(|t| !t.title.is_empty());
     let sliders = if m.status.brightness.is_some() { 2 } else { 1 };
     let dots = if g.pages > 1 { QDOTS_H * s } else { 0.0 };
-    QPAD * s + quick_top_h(m, s) + g.r.h + dots + 10.0 * s + sliders as f32 * QSLIDER * s + BG_ROW * s + if has_media { 82.0 * s } else { 0.0 } + QPAD * s
+    QPAD * s + quick_top_h(m, s) + g.r.h + dots + 10.0 * s + crate::qextra::power_mode_height(m, s) + sliders as f32 * QSLIDER * s + BG_ROW * s + crate::qextra::media_card_height(m, s) + QPAD * s
 }
 
 /// Where the quick panel sits and its size: the main page's. Its pages open in the same place at the same size.
@@ -2714,6 +2755,19 @@ fn quick_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pane
         let left = b.seconds_left.map(rtbcore::settings::format_duration).map(|d| format!(" · {d}")).unwrap_or_else(|| if b.on_ac { " · Plugged in".into() } else { String::new() });
         cv.text(&format!("{}%{left}", b.percent), R::new(ix + 30.0 * s, y, iw - 120.0 * s, 22.0 * s), 12.5 * s, 500, Align::Left, t.text);
     }
+    if let Some(mic_muted) = m.status.mic_muted {
+        let mr = R::new(ix + iw - 74.0 * s, y - 1.0 * s, 74.0 * s, 24.0 * s);
+        let mk = m.fx.get("qmic", if m.hover == Some(Hit::QMicMute) || m.pressed == Some(Hit::QMicMute) { 1.0 } else { 0.0 }, 0.12);
+        if mic_muted {
+            cv.fill_round(mr, 8.0 * s, t.danger.a(0.18 + 0.10 * mk));
+        } else if mk > 0.001 {
+            cv.fill_round(mr, 8.0 * s, t.hover.a(t.hover.3 * mk));
+        }
+        let col = if mic_muted { t.danger } else { t.text2 };
+        cv.glyph(if mic_muted { 0xEC54 } else { 0xE720 }, R::new(mr.x + 6.0 * s, mr.y, 18.0 * s, mr.h), 12.0 * s, col);
+        cv.text(if mic_muted { "Muted" } else { "Mic" }, R::new(mr.x + 26.0 * s, mr.y, mr.w - 30.0 * s, mr.h), 11.5 * s, 500, Align::Left, col);
+        hits.push((mr, Hit::QMicMute));
+    }
     let _ = y + top_h;
     // the tiles: pages of six that turn up and down (wheel, the dots, or a carried tile held at the edge)
     let n = tiles.len();
@@ -2788,12 +2842,21 @@ fn quick_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pane
     }
     y = gd.r.b() + if gd.pages > 1 { QDOTS_H * s } else { 0.0 } + 10.0 * s;
     m.qgrid = gd;
+    y = crate::qextra::draw_power_mode_row(cv, t, m, ix, iw, y, &mut hits, s);
     let mut srs = vec![];
     let knob: Vec<f32> = (0..2).map(|k| m.fx.get(&format!("qsl:{k}"), if m.hover == Some(Hit::QSlider(k)) || m.pressed == Some(Hit::QSlider(k)) { 1.0 } else { 0.0 }, 0.12)).collect();
     let sound_k = m.fx.get("qsm", if m.hover == Some(Hit::QSoundMore) { 1.0 } else { 0.0 }, 0.12);
-    let mut slider = |y: f32, gl: u32, v: u32, idx: usize| {
+    let mute_k = m.fx.get("qmt", if m.hover == Some(Hit::QMute) || m.pressed == Some(Hit::QMute) { 1.0 } else { 0.0 }, 0.12);
+    let mut slider = |y: f32, gl: u32, v: u32, idx: usize, mute_hit: bool, muted: bool| {
         let kr = 9.0 + 2.0 * knob[idx.min(1)];
-        cv.glyph(gl, R::new(ix, y, 24.0 * s, 32.0 * s), 15.0 * s, t.text);
+        let gr = R::new(ix - 2.0 * s, y + 2.0 * s, 28.0 * s, 28.0 * s);
+        if mute_hit {
+            if mute_k > 0.001 {
+                cv.fill_round(gr, 8.0 * s, t.hover.a(t.hover.3 * mute_k));
+            }
+            hits.push((gr, Hit::QMute));
+        }
+        cv.glyph(gl, R::new(ix, y, 24.0 * s, 32.0 * s), 15.0 * s, if muted { t.danger } else { t.text });
         let tr = R::new(ix + 36.0 * s, y + 14.0 * s, iw - 104.0 * s, 4.0 * s);
         cv.fill_round(tr, 2.0 * s, t.track);
         let fx = tr.w * (v.min(100) as f32 / 100.0);
@@ -2807,11 +2870,11 @@ fn quick_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pane
         srs.push(tr);
     };
     if let Some(bv) = m.status.brightness {
-        slider(y, g::SUN, bv, 0);
+        slider(y, g::SUN, bv, 0, false, false);
         y += QSLIDER * s;
     }
     let vol_glyph = if m.status.muted { g::MUTE } else { g::VOL[3] };
-    slider(y, vol_glyph, m.status.volume, 1);
+    slider(y, vol_glyph, m.status.volume, 1, true, m.status.muted);
     {
         // output device, mixer: the sound page
         let ar = R::new(ix + iw - 20.0 * s, y, 20.0 * s, 32.0 * s);
@@ -2823,37 +2886,9 @@ fn quick_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pane
     }
     y += QSLIDER * s;
     y = draw_bg_row(cv, t, m, icons, ix, iw, y, &mut hits, s);
-    if has_media {
-        let tr = m.status.media.clone().unwrap_or_default();
-        let r = R::new(ix, y + 4.0 * s, iw, 70.0 * s);
-        cv.fill_round(r, 14.0 * s, t.tile);
-        cv.stroke_round(r, 14.0 * s, t.tile_border, 1.0);
-        let art = R::new(r.x + 10.0 * s, r.y + 10.0 * s, 50.0 * s, 50.0 * s);
-        let app_icon = m.apps.iter().find(|a| a.id == tr.app || a.path.to_lowercase().ends_with(&tr.app.to_lowercase())).map(|a| format!("app:{}", a.id));
-        cv.fill_round(art, 10.0 * s, t.accent_soft);
-        if let Some(b) = app_icon.and_then(|k| icons.get(cv, m, &k, (32.0 * s) as u32)) {
-            cv.bitmap(&b, R::new(art.cx() - 16.0 * s, art.cy() - 16.0 * s, 32.0 * s, 32.0 * s), 1.0);
-        }
-        cv.text(&tr.title, R::new(art.r() + 12.0 * s, r.y + 14.0 * s, r.w - 190.0 * s, 20.0 * s), 13.0 * s, 600, Align::Left, t.text);
-        cv.text(&tr.artist, R::new(art.r() + 12.0 * s, r.y + 34.0 * s, r.w - 190.0 * s, 18.0 * s), 11.5 * s, 400, Align::Left, t.text2);
-        if tr.duration_s > 0.0 {
-            let pr = R::new(art.r() + 12.0 * s, r.y + 56.0 * s, r.w - 190.0 * s, 3.0 * s);
-            cv.fill_round(pr, 1.5 * s, t.track);
-            cv.fill_round(R::new(pr.x, pr.y, pr.w * (tr.position_s / tr.duration_s).clamp(0.0, 1.0) as f32, pr.h), 1.5 * s, t.accent);
-        }
-        let playing = tr.status == "playing";
-        for (i, gl) in [g::PREV, if playing { g::PAUSE } else { g::PLAY }, g::NEXT].iter().enumerate() {
-            let br = R::new(r.r() - 118.0 * s + i as f32 * 36.0 * s, r.cy() - 16.0 * s, 32.0 * s, 32.0 * s);
-            let hk = m.fx.get(&format!("qmd:{i}"), if m.hover == Some(Hit::QMedia(i)) || m.pressed == Some(Hit::QMedia(i)) { 1.0 } else { 0.0 }, 0.12);
-            if i == 1 {
-                cv.circle(br.cx(), br.cy(), (16.0 + 1.5 * hk) * s, t.accent, true, 0.0);
-            } else if hk > 0.001 {
-                cv.circle(br.cx(), br.cy(), 16.0 * s, t.hover.a(t.hover.3 * hk), true, 0.0);
-            }
-            cv.glyph(*gl, br, 13.0 * s, if i == 1 { t.on_accent } else { t.text });
-            hits.push((br, Hit::QMedia(i)));
-        }
-    }
+    let (_ny, sr) = crate::qextra::draw_media_card(cv, t, m, icons, ix, iw, y, &mut hits, s);
+    m.media_seek_r = sr;
+    let _ = has_media;
     QuickLayout { panel, hits, sliders: srs }
 }
 
@@ -2883,6 +2918,8 @@ pub enum MenuAct {
     PowerMenu,
     /// jump list item i of the dock menu's app
     OpenRecent(usize),
+    /// full jump list item (section, item) of the dock menu's app
+    OpenJump(usize, usize),
     TaskManager,
     ShowDesktop,
     BarSettings,
@@ -2996,8 +3033,33 @@ pub fn dock_menu(d: &DockItem, m: &Model) -> Vec<(String, u32, MenuAct)> {
     let app = d.app_id.as_ref().and_then(|id| m.apps.iter().find(|a| &a.id == id));
     let running = !d.windows.is_empty();
     let one = d.windows.len() == 1;
-    // the jump list's recent files first, under a small title, like Windows
-    if !m.jump.is_empty() {
+    // jump list sections (Pinned, custom categories, Frequent, Recent, Tasks), loaded asynchronously
+    if !m.jump_sections.is_empty() {
+        let mut shown_total = 0usize;
+        for (si, sec) in m.jump_sections.iter().enumerate() {
+            if sec.items.is_empty() || shown_total >= 12 {
+                continue;
+            }
+            v.push(row(&sec.title, 0, MenuAct::Head));
+            let glyph = if sec.title.eq_ignore_ascii_case("Pinned") {
+                g::PIN
+            } else if sec.title.eq_ignore_ascii_case("Tasks") {
+                0xE7AC
+            } else {
+                g::DOC
+            };
+            for (ii, it) in sec.items.iter().enumerate().take(5) {
+                if shown_total >= 12 {
+                    break;
+                }
+                v.push((it.title.clone(), glyph, MenuAct::OpenJump(si, ii)));
+                shown_total += 1;
+            }
+        }
+        if shown_total > 0 {
+            v.push(sep());
+        }
+    } else if !m.jump.is_empty() {
         v.push(row("Recent", 0, MenuAct::Head));
         for (i, (name, _)) in m.jump.iter().enumerate().take(5) {
             v.push((name.clone(), g::DOC, MenuAct::OpenRecent(i)));
@@ -3089,7 +3151,13 @@ pub fn tip_text(m: &Model, hit: Hit, dock: &[DockItem]) -> Option<String> {
             }
             v.join("\n")
         }
-        Hit::Clock => format!("{}\n{}", m.clock.gregorian_long, m.clock.jalali_long),
+        Hit::Clock => {
+            let mut s = format!("{}\n{}", m.clock.gregorian_long, m.clock.jalali_long);
+            if st.dnd == Some(true) {
+                s.push_str("\nDo not disturb: On");
+            }
+            s
+        }
         Hit::ShowDesktop => "Show desktop".into(),
         Hit::Meter => "Network, CPU and memory\nClick for Task Manager".into(),
         Hit::Tray => "Show hidden icons".into(),

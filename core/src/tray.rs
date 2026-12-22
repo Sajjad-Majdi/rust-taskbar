@@ -14,10 +14,32 @@ use crate::settings::Mode;
 use crate::util::*;
 use serde_json::{Value, json};
 use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{GUID, PCWSTR};
+
+/// Owns a copied Win32 HICON and destroys it safely on Drop (prevents UAF across clones/threads).
+#[derive(Debug)]
+pub struct OwnedIcon(pub isize);
+unsafe impl Send for OwnedIcon {}
+unsafe impl Sync for OwnedIcon {}
+impl Drop for OwnedIcon {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = DestroyIcon(HICON(self.0 as *mut _));
+            }
+        }
+    }
+}
+
+/// Internal message posted from taskbar.rs when Explorer restarts so the tray host reclaims Z-order and re-announces.
+const WM_TRAY_EXPLORER_RESTART: u32 = WM_APP + 101;
+const T_REANNOUNCE: usize = 1;
+static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub const TRAY_CLASS: &str = "Shell_TrayWnd";
 const SIGNATURE: u32 = 0x3475_3423;
@@ -82,8 +104,11 @@ pub struct WinBadge {
     pub hwnd: isize,
     pub progress_state: u32,
     pub progress_val: f32,
-    /// Our own copy (CopyIcon) of the overlay HICON, destroyed on replace/clear/stop.
+    /// Our own copy (CopyIcon) of the overlay HICON, reference-counted by `overlay_ref`.
     pub overlay_icon: isize,
+    pub overlay_ref: Option<Arc<OwnedIcon>>,
+    /// Pre-rasterized 32px RGBA overlay icon so UI/workers never touch a freed HICON.
+    pub overlay_rgba: Option<Arc<crate::icons::Image>>,
     pub overlay_rev: u32,
 }
 
@@ -93,8 +118,9 @@ pub struct TrayIcon {
     pub uid: u32,
     pub guid: Option<GUID>,
     pub callback: u32,
-    /// our own copy (CopyIcon), destroyed when the icon goes
+    /// our own copy (CopyIcon), kept alive by `icon_ref`
     pub icon: isize,
+    pub icon_ref: Option<Arc<OwnedIcon>>,
     /// a new number for every new icon (a freed handle can come back with another picture)
     pub rev: u32,
     pub tip: String,
@@ -129,12 +155,15 @@ impl TrayIcon {
     }
 }
 
+type RectProvider = Box<dyn Fn(isize, u32, Option<GUID>) -> Option<(i32, i32, i32, i32)>>;
+
 struct Host {
     icons: Vec<TrayIcon>,
     badges: std::collections::HashMap<isize, WinBadge>,
     forward: bool,
     hwnd: HWND,
     on_change: Box<dyn Fn()>,
+    rect_provider: Option<RectProvider>,
 }
 
 thread_local! {
@@ -152,6 +181,46 @@ pub fn parse(bytes: &[u8]) -> Option<TrayNotifyData> {
     (d.signature == SIGNATURE).then_some(d)
 }
 
+/// Wire format sent by Shell_NotifyIconGetRect via WM_COPYDATA (dwData == 3).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TrayIconRectQuery {
+    pub cb_size: u32,
+    pub message: u32, // 1 = top-left (left, top), 2 = bottom-right (right, bottom)
+    pub hwnd: u32,
+    pub uid: u32,
+    pub guid: GUID,
+}
+
+/// Parse a WM_COPYDATA payload for dwData == 3 (Shell_NotifyIconGetRect).
+/// Windows 10/11 shell32 wire format (40 bytes):
+/// `[0..4] signature (0x34753423), [4..8] message (1=TL, 2=BR), [8..12] cbSize (0x20), [12..16] reserved,
+///  [16..20] hwnd32, [20..24] uid, [24..40] guid (16 bytes)`.
+pub fn parse_rect_query(bytes: &[u8]) -> Option<(u32, isize, u32, Option<GUID>)> {
+    if bytes.len() < 40 {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_ne_bytes(bytes[o..o + 4].try_into().unwrap());
+    let sig = u32_at(0);
+    let msg = u32_at(4);
+    if sig != SIGNATURE || (msg != 1 && msg != 2) {
+        return None;
+    }
+    let hwnd = u32_at(16) as i32 as isize;
+    let uid = u32_at(20);
+    let mut g: GUID = unsafe { std::mem::zeroed() };
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().add(24), &mut g as *mut GUID as *mut u8, 16) };
+    let guid = (g != GUID::zeroed()).then_some(g);
+    Some((msg, hwnd, uid, guid))
+}
+
+/// Pack two 16-bit signed screen coordinates into LRESULT as Shell_NotifyIconGetRect expects.
+pub fn pack_point_lresult(a: i32, b: i32) -> isize {
+    let lo = (a as i16 as u16) as u32;
+    let hi = (b as i16 as u16) as u32;
+    ((hi << 16) | lo) as i32 as isize
+}
+
 /// Apply one tray message to the list. Returns whether it was accepted.
 fn apply(icons: &mut Vec<TrayIcon>, d: &TrayNotifyData) -> bool {
     let nid = &d.nid;
@@ -163,14 +232,11 @@ fn apply(icons: &mut Vec<TrayIcon>, d: &TrayNotifyData) -> bool {
             t.callback = nid.callback_message;
         }
         if nid.flags & NIF_ICON != 0 {
-            if t.icon != 0 {
-                unsafe {
-                    let _ = DestroyIcon(HICON(t.icon as *mut _));
-                }
-            }
             static REV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
             t.rev = REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            t.icon = if nid.hicon != 0 { unsafe { CopyIcon(HICON(nid.hicon as i32 as isize as *mut _)).map(|h| h.0 as isize).unwrap_or(0) } } else { 0 };
+            let copied = if nid.hicon != 0 { unsafe { CopyIcon(HICON(nid.hicon as i32 as isize as *mut _)).map(|h| h.0 as isize).unwrap_or(0) } } else { 0 };
+            t.icon = copied;
+            t.icon_ref = (copied != 0).then(|| Arc::new(OwnedIcon(copied)));
         }
         if nid.flags & NIF_TIP != 0 {
             t.tip = from_wide(&nid.tip);
@@ -181,12 +247,18 @@ fn apply(icons: &mut Vec<TrayIcon>, d: &TrayNotifyData) -> bool {
     };
     match d.message {
         NIM_ADD => {
-            if idx.is_some() {
-                return false; // Windows answers FALSE for a second add
+            if let Some(i) = idx {
+                // Allow a restarted app reusing the same NIF_GUID from a new window to replace a dead slot immediately.
+                let old_owner = icons[i].owner;
+                if old_owner != owner && !unsafe { IsWindow(Some(HWND(old_owner as *mut _))).as_bool() } {
+                    icons.remove(i);
+                } else {
+                    return false; // Windows answers FALSE for a second add
+                }
             }
             let mut pid = 0u32;
             unsafe { GetWindowThreadProcessId(HWND(owner as *mut _), Some(&mut pid)) };
-            let mut t = TrayIcon { owner, uid: nid.uid, guid, callback: 0, icon: 0, rev: 0, tip: String::new(), hidden: false, version: 0, pid, exe: process_path(pid) };
+            let mut t = TrayIcon { owner, uid: nid.uid, guid, callback: 0, icon: 0, icon_ref: None, rev: 0, tip: String::new(), hidden: false, version: 0, pid, exe: process_path(pid) };
             fill(&mut t);
             icons.push(t);
             true
@@ -200,12 +272,7 @@ fn apply(icons: &mut Vec<TrayIcon>, d: &TrayNotifyData) -> bool {
         },
         NIM_DELETE => match idx {
             Some(i) => {
-                let t = icons.remove(i);
-                if t.icon != 0 {
-                    unsafe {
-                        let _ = DestroyIcon(HICON(t.icon as *mut _));
-                    }
-                }
+                icons.remove(i);
                 true
             }
             None => false,
@@ -267,7 +334,7 @@ fn taskbar_created_msg() -> u32 {
 /// own messages are WM_COMMAND or WM_USER and above (ManagedShell passes on the same set), except our own
 /// TaskbarCreated broadcast which must never be echoed back to Explorer.
 pub fn for_explorer(m: u32) -> bool {
-    (m == WM_COMMAND || m >= WM_USER) && m != taskbar_created_msg()
+    (m == WM_COMMAND || m >= WM_USER) && m != taskbar_created_msg() && m != WM_TRAY_EXPLORER_RESTART
 }
 
 /// Hand a taskbar message on to Explorer's tray the way it came: posted stays posted, sent waits for the answer
@@ -340,7 +407,12 @@ unsafe fn forward_taskband(m: u32, wp: WPARAM, lp: LPARAM) {
     let tb = HWND(EXPLORER_TASKBAND.get() as *mut _);
     if !tb.is_invalid() && unsafe { IsWindow(Some(tb)).as_bool() } {
         unsafe {
-            let _ = PostMessageW(Some(tb), m, wp, lp);
+            if matches!(m, WM_TB_OVERLAY_ICON | WM_TB_OVERLAY_DESC) {
+                let mut r = 0usize;
+                let _ = SendMessageTimeoutW(tb, m, wp, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, 120, Some(&mut r));
+            } else {
+                let _ = PostMessageW(Some(tb), m, wp, lp);
+            }
         }
     }
 }
@@ -372,14 +444,16 @@ fn apply_taskband(m: u32, wp: WPARAM, lp: LPARAM) -> bool {
                 true
             }
             WM_TB_OVERLAY_ICON => {
-                if entry.overlay_icon != 0 {
-                    unsafe {
-                        let _ = DestroyIcon(HICON(entry.overlay_icon as *mut _));
-                    }
-                    entry.overlay_icon = 0;
-                }
+                entry.overlay_icon = 0;
+                entry.overlay_ref = None;
+                entry.overlay_rgba = None;
                 if lp.0 != 0 {
-                    entry.overlay_icon = unsafe { CopyIcon(HICON(lp.0 as *mut _)).map(|hi| hi.0 as isize).unwrap_or(0) };
+                    let copied = unsafe { CopyIcon(HICON(lp.0 as *mut _)).map(|hi| hi.0 as isize).unwrap_or(0) };
+                    entry.overlay_icon = copied;
+                    if copied != 0 {
+                        entry.overlay_ref = Some(Arc::new(OwnedIcon(copied)));
+                        entry.overlay_rgba = crate::icons::hicon_to_image(HICON(copied as *mut _), 32).map(Arc::new);
+                    }
                 }
                 static OREV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
                 entry.overlay_rev = OREV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -390,8 +464,45 @@ fn apply_taskband(m: u32, wp: WPARAM, lp: LPARAM) -> bool {
     })
 }
 
+/// Register a callback returning the screen rect `(left, top, right, bottom)` for a tray icon (used to answer
+/// `Shell_NotifyIconGetRect` so version-4 flyouts and menus open at our bar/overflow rather than Explorer's hidden tray).
+pub fn set_rect_provider(f: impl Fn(isize, u32, Option<GUID>) -> Option<(i32, i32, i32, i32)> + 'static) {
+    HOST.with(|x| {
+        if let Some(h) = x.borrow_mut().as_mut() {
+            h.rect_provider = Some(Box::new(f));
+        }
+    });
+}
+
+/// Called from `taskbar.rs` when Explorer restarts (`TaskbarCreated` from outside): wakes our tray host thread to
+/// reclaim top Z-order immediately and re-announce once Explorer settles.
+pub fn on_explorer_restart() {
+    let hw = HOST_HWND.load(Ordering::SeqCst);
+    if hw != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hw as *mut _)), WM_TRAY_EXPLORER_RESTART, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 unsafe extern "system" fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if m == WM_TRAY_EXPLORER_RESTART {
+            EXPLORER.set(0);
+            EXPLORER_TASKBAND.set(0);
+            keep_on_top();
+            SetTimer(Some(h), T_REANNOUNCE, 900, None);
+            return LRESULT(0);
+        }
+        if m == WM_TIMER && wp.0 == T_REANNOUNCE {
+            let _ = KillTimer(Some(h), T_REANNOUNCE);
+            keep_on_top();
+            let forward = HOST.with(|x| x.borrow().as_ref().is_some_and(|x| x.forward));
+            if forward {
+                let _ = announce(Mode::Apply);
+            }
+            return LRESULT(0);
+        }
         if matches!(m, WM_TB_PROGRESS_VAL | WM_TB_PROGRESS_STATE | WM_TB_OVERLAY_ICON | WM_TB_OVERLAY_DESC) {
             let changed = apply_taskband(m, wp, lp);
             if HOST.with(|x| x.borrow().as_ref().is_some_and(|x| x.forward)) {
@@ -409,6 +520,32 @@ unsafe extern "system" fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         if m == WM_COPYDATA && lp.0 != 0 {
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
+            // Shell_NotifyIconGetRect (dwData == 3): answer from our bar/overflow rect provider so v4 flyouts
+            // open at our taskbar instead of Explorer's hidden taskbar.
+            if cds.dwData == 3 && !cds.lpData.is_null() {
+                let bytes = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize);
+                if let Some((msg_kind, owner, uid, guid)) = parse_rect_query(bytes) {
+                    let rect = HOST.with(|x| {
+                        let b = x.borrow();
+                        let h = b.as_ref()?;
+                        let prov = h.rect_provider.as_ref()?;
+                        // Resolve GUID-only queries to the stored (owner, uid) when known.
+                        let (eff_owner, eff_uid, eff_guid) = if let Some(ic) = h.icons.iter().find(|i| i.same(owner, uid, guid)) {
+                            (ic.owner, ic.uid, ic.guid.or(guid))
+                        } else {
+                            (owner, uid, guid)
+                        };
+                        prov(eff_owner, eff_uid, eff_guid)
+                    });
+                    if let Some((left, top, right, bottom)) = rect {
+                        return LRESULT(match msg_kind {
+                            1 => pack_point_lresult(left, top),
+                            2 => pack_point_lresult((right - left).max(1), (bottom - top).max(1)),
+                            _ => 0,
+                        });
+                    }
+                }
+            }
             let forward = HOST.with(|x| x.borrow().as_ref().is_some_and(|x| x.forward));
             let mut fwd_result = None;
             if forward {
@@ -430,7 +567,7 @@ unsafe extern "system" fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
                     return LRESULT(ok as isize);
                 }
             }
-            // app bar (0) and icon-rect (3) queries: Explorer's answer when forwarding, else "no"
+            // app bar (0) and fallback icon-rect (3) queries: Explorer's answer when forwarding, else "no"
             return LRESULT(fwd_result.unwrap_or(0) as isize);
         }
         DefWindowProcW(h, m, wp, lp)
@@ -457,7 +594,8 @@ pub fn start(forward_to_explorer: bool, on_change: impl Fn() + 'static) -> Res<i
         let _ = SetPropW(h, TRAY_PROPS[2], Some(HANDLE(h.0)));
         // above Explorer's tray in Z order, so FindWindow("Shell_TrayWnd") finds this one first
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        HOST.with(|x| *x.borrow_mut() = Some(Host { icons: vec![], badges: std::collections::HashMap::new(), forward: forward_to_explorer, hwnd: h, on_change: Box::new(on_change) }));
+        HOST_HWND.store(h.0 as isize, Ordering::SeqCst);
+        HOST.with(|x| *x.borrow_mut() = Some(Host { icons: vec![], badges: std::collections::HashMap::new(), forward: forward_to_explorer, hwnd: h, on_change: Box::new(on_change), rect_provider: None }));
         if forward_to_explorer {
             copy_props(h);
         }
@@ -496,23 +634,16 @@ pub fn announce(mode: Mode) -> Res<Value> {
 }
 
 pub fn stop() {
+    HOST_HWND.store(0, Ordering::SeqCst);
     if let Some(h) = HOST.with(|x| x.borrow_mut().take()) {
         unsafe {
-            for t in h.icons {
-                if t.icon != 0 {
-                    let _ = DestroyIcon(HICON(t.icon as *mut _));
-                }
-            }
-            for (_, b) in h.badges {
-                if b.overlay_icon != 0 {
-                    let _ = DestroyIcon(HICON(b.overlay_icon as *mut _));
-                }
-            }
+            let _ = KillTimer(Some(h.hwnd), T_REANNOUNCE);
             for p in TRAY_PROPS {
                 let _ = RemovePropW(h.hwnd, p);
             }
             let _ = DestroyWindow(h.hwnd);
         }
+        EXPLORER.set(0);
         EXPLORER_TASKBAND.set(0);
     }
 }
@@ -525,12 +656,6 @@ pub fn badges() -> std::collections::HashMap<isize, WinBadge> {
         h.badges.retain(|&hw, wb| {
             let alive = unsafe { IsWindow(Some(HWND(hw as *mut _))).as_bool() };
             let empty = wb.progress_state == TBPF_NOPROGRESS && wb.overlay_icon == 0;
-            if (!alive || empty) && wb.overlay_icon != 0 {
-                unsafe {
-                    let _ = DestroyIcon(HICON(wb.overlay_icon as *mut _));
-                }
-                wb.overlay_icon = 0;
-            }
             alive && !empty
         });
         h.badges.clone()
@@ -542,16 +667,8 @@ pub fn icons() -> Vec<TrayIcon> {
     HOST.with(|x| {
         let mut b = x.borrow_mut();
         let Some(h) = b.as_mut() else { return vec![] };
-        // an app that died without removing its icon: drop our copy of the icon too
-        h.icons.retain(|t| {
-            let alive = unsafe { IsWindow(Some(HWND(t.owner as *mut _))).as_bool() };
-            if !alive && t.icon != 0 {
-                unsafe {
-                    let _ = DestroyIcon(HICON(t.icon as *mut _));
-                }
-            }
-            alive
-        });
+        // an app that died without removing its icon: dropping removes our Arc<OwnedIcon> safely
+        h.icons.retain(|t| unsafe { IsWindow(Some(HWND(t.owner as *mut _))).as_bool() });
         h.icons.iter().filter(|t| !t.hidden).cloned().collect()
     })
 }
@@ -560,6 +677,7 @@ pub fn icons() -> Vec<TrayIcon> {
 pub enum Click {
     Left,
     Right,
+    Middle,
     Double,
 }
 
@@ -573,15 +691,16 @@ pub fn click(owner: isize, uid: u32, how: Click, x: i32, y: i32) -> Res<()> {
     const NIN_SELECT: u32 = WM_USER;
     let msgs: &[u32] = match how {
         Click::Left => &[WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT],
-        Click::Double => &[WM_LBUTTONDBLCLK],
+        Click::Double => &[WM_LBUTTONDBLCLK, WM_LBUTTONUP],
+        Click::Middle => &[WM_MBUTTONDOWN, WM_MBUTTONUP],
         Click::Right => &[WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU],
     };
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(t.pid);
         for &m in msgs {
             let (wp, lp) = if t.version >= 4 {
-                // v4: wParam = anchor point, lParam = LOWORD event, HIWORD icon id
-                (((y as u32 & 0xFFFF) << 16 | (x as u32 & 0xFFFF)) as usize, ((t.uid & 0xFFFF) << 16 | (m & 0xFFFF)) as isize)
+                // v4: wParam = anchor point (signed 16-bit screen x,y), lParam = LOWORD event, HIWORD icon id
+                ((((y as i16 as u16) as usize) << 16) | ((x as i16 as u16) as usize), ((t.uid & 0xFFFF) << 16 | (m & 0xFFFF)) as isize)
             } else {
                 if m == NIN_SELECT || m == WM_CONTEXTMENU {
                     continue; // old apps know only mouse messages
@@ -693,5 +812,90 @@ mod tests {
         })
         .join()
         .expect("itaskbarlist3 test thread panicked");
+    }
+    #[test]
+    fn get_rect_and_guid_reuse_and_middle_double_click() {
+        // Test GUID reuse from a new owner when previous owner window is dead.
+        let g = GUID::from_u128(0x11223344_5566_7788_99aa_bbccddeeff00);
+        let mut v = vec![];
+        let mut m1 = msg(NIM_ADD, 100, 1, NIF_GUID | NIF_TIP, "v1");
+        m1.nid.guid = g;
+        assert!(apply(&mut v, &m1));
+        let mut m2 = msg(NIM_ADD, 200, 1, NIF_GUID | NIF_TIP, "v2");
+        m2.nid.guid = g;
+        assert!(apply(&mut v, &m2));
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].owner, 200);
+        assert_eq!(v[0].tip, "v2");
+
+        // Test real Windows Shell_NotifyIconGetRect against our tray host on a hidden desktop!
+        std::thread::spawn(|| {
+            use windows::Win32::UI::Shell::*;
+            static SEEN_CLICKS: std::sync::Mutex<Vec<(usize, isize)>> = std::sync::Mutex::new(vec![]);
+            const CB2: u32 = WM_APP + 77;
+            unsafe extern "system" fn app_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+                if m == CB2 {
+                    SEEN_CLICKS.lock().unwrap().push((wp.0, lp.0));
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(h, m, wp, lp) }
+            }
+            let desk = std::sync::Arc::new(crate::testdesk::HiddenDesktop::create(&format!("rtb_rect_{}", std::process::id())).expect("hidden desktop"));
+            desk.enter().expect("enter hidden desktop");
+            let _ = start(false, || {});
+            set_rect_provider(|_owner, uid, _guid| {
+                if uid == 9 { Some((1400, 1030, 1426, 1070)) } else { None }
+            });
+            let d2 = desk.clone();
+            let got_rect = std::sync::Arc::new(std::sync::Mutex::new(None::<RECT>));
+            let gr2 = got_rect.clone();
+            let app_hw = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
+            let ah2 = app_hw.clone();
+            let step = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let s2 = step.clone();
+            let th = std::thread::spawn(move || unsafe {
+                d2.enter().unwrap();
+                let cls = windows::core::w!("RtbRectTestClient");
+                let wc = WNDCLASSW { lpfnWndProc: Some(app_proc), lpszClassName: cls, ..Default::default() };
+                RegisterClassW(&wc);
+                let h = CreateWindowExW(WINDOW_EX_STYLE(0), cls, cls, WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
+                ah2.store(h.0 as isize, Ordering::SeqCst);
+                let mut nid = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: h, uID: 9, uFlags: NIF_MESSAGE | NIF_TIP, uCallbackMessage: CB2, ..Default::default() };
+                let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                let ok2 = Shell_NotifyIconW(NIM_SETVERSION, &nid).as_bool();
+                assert!(ok && ok2);
+                let id = NOTIFYICONIDENTIFIER { cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32, hWnd: h, uID: 9, guidItem: GUID::zeroed() };
+                let r = Shell_NotifyIconGetRect(&id).expect("Shell_NotifyIconGetRect");
+                *gr2.lock().unwrap() = Some(r);
+                s2.store(1, Ordering::SeqCst);
+                let mut m = MSG::default();
+                while s2.load(Ordering::SeqCst) < 2 {
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                let _ = DestroyWindow(h);
+            });
+            assert!(crate::testdesk::pump_until(5000, || step.load(Ordering::SeqCst) >= 1));
+            let r = got_rect.lock().unwrap().expect("rect received");
+            assert_eq!((r.left, r.top, r.right, r.bottom), (1400, 1030, 1426, 1070));
+            let hw = app_hw.load(Ordering::SeqCst);
+            click(hw, 9, Click::Middle, 1413, 1050).unwrap();
+            click(hw, 9, Click::Double, 1413, 1050).unwrap();
+            assert!(crate::testdesk::pump_until(3000, || SEEN_CLICKS.lock().unwrap().len() >= 4));
+            let c = SEEN_CLICKS.lock().unwrap().clone();
+            assert_eq!(c[0].1 & 0xFFFF, WM_MBUTTONDOWN as isize);
+            assert_eq!(c[1].1 & 0xFFFF, WM_MBUTTONUP as isize);
+            assert_eq!(c[2].1 & 0xFFFF, WM_LBUTTONDBLCLK as isize);
+            assert_eq!(c[3].1 & 0xFFFF, WM_LBUTTONUP as isize);
+            step.store(2, Ordering::SeqCst);
+            th.join().unwrap();
+            stop();
+        })
+        .join()
+        .expect("rect test panicked");
     }
 }

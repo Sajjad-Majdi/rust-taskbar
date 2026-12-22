@@ -232,15 +232,57 @@ fn energy_saver_state() -> Option<bool> {
     Some(s.SystemStatusFlag == 1)
 }
 
-/// Windows has no public or stable switch for energy saver (battery saver): the Settings toggle talks to a private
-/// kernel call. Writing the auto-on threshold would change the user's settings for good, so this only reports.
+const GUID_SUBGROUP_BATTERY: GUID = GUID::from_u128(0xe73a048d_bf27_4f12_9731_8b2076e8891f);
+const GUID_ESBATTTHRESHOLD: GUID = GUID::from_u128(0xe69653ca_cf7f_4f05_aa73_cb833fa90ad4);
+static SAVED_ES_THRESHOLD: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+/// Toggle Energy Saver where Windows allows it (battery/portable systems) via `ESBATTTHRESHOLD` on the active
+/// power scheme, preserving the user's prior threshold so turning it back off restores their setting cleanly.
+/// Returns `Err` when unsupported (caller falls back to opening `ms-settings:batterysaver`).
 pub fn set_energy_saver(on: bool, mode: Mode) -> Res<Value> {
-    let _ = (on, mode);
-    Err("Turn energy saver on in Windows Settings".into())
+    use windows::Win32::System::Power::*;
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut s) }.map_err(|e| e.message())?;
+    let has_battery = s.BatteryFlag != 128 && s.BatteryFlag != 255;
+    if !has_battery {
+        return Err("Turn energy saver on in Windows Settings".into());
+    }
+    let now = s.SystemStatusFlag == 1;
+    if mode == Mode::DryRun {
+        return dry(format!("turn energy saver {} (now {})", onoff(on), onoff(now)));
+    }
+    unsafe {
+        let mut active_ptr: *mut GUID = std::ptr::null_mut();
+        if PowerGetActiveScheme(None, &mut active_ptr) != ERROR_SUCCESS || active_ptr.is_null() {
+            return Err("Turn energy saver on in Windows Settings".into());
+        }
+        let scheme = *active_ptr;
+        let _ = windows::Win32::Foundation::LocalFree(Some(HLOCAL(active_ptr as *mut _)));
+        let mut cur_dc = 20u32;
+        let _ = PowerReadDCValueIndex(None, Some(&scheme), Some(&GUID_SUBGROUP_BATTERY), Some(&GUID_ESBATTTHRESHOLD), &mut cur_dc);
+        let new_val = if on {
+            if let Ok(mut g) = SAVED_ES_THRESHOLD.lock() {
+                if g.is_none() && cur_dc < 100 {
+                    *g = Some(cur_dc);
+                }
+            }
+            100u32
+        } else {
+            let saved = SAVED_ES_THRESHOLD.lock().ok().and_then(|mut g| g.take()).unwrap_or(20);
+            let pct = s.BatteryLifePercent as u32;
+            if pct <= 100 && saved >= pct { 0 } else { saved }
+        };
+        let r = PowerWriteDCValueIndex(None, &scheme, Some(&GUID_SUBGROUP_BATTERY), Some(&GUID_ESBATTTHRESHOLD), new_val);
+        if r != 0 {
+            return Err("Turn energy saver on in Windows Settings".into());
+        }
+        let _ = PowerSetActiveScheme(None, Some(&scheme));
+    }
+    Ok(json!({"energy_saver": on}))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// night light (state only)
+// night light (CloudStore read + toggle)
 
 const NIGHT_LIGHT_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate";
 
@@ -264,8 +306,75 @@ fn night_light_from(data: &[u8]) -> Option<bool> {
     }
 }
 
+/// Pure CloudStore `bluelightreductionstate` toggle: updates byte 18 (`0x13` <-> `0x15`), inserts/removes the 2-byte
+/// `0x10 0x00` enabled marker at offset 23, and bumps the protobuf timestamp varint bytes `[10..15]` so Windows
+/// applies the new state immediately. Returns `None` if `data` does not match the known CloudStore layout.
+pub fn toggle_night_light_blob(data: &[u8], on: bool) -> Option<Vec<u8>> {
+    let cur = night_light_from(data)?;
+    if data.len() < 26 {
+        return None;
+    }
+    if cur == on {
+        return Some(data.to_vec());
+    }
+    let mut out = if on {
+        // Off (len N, byte 18 == 0x13) -> On (len N+2, byte 18 == 0x15, insert [0x10, 0x00] at 23)
+        let mut v = Vec::with_capacity(data.len() + 2);
+        v.extend_from_slice(&data[..23]);
+        v.push(0x10);
+        v.push(0x00);
+        v.extend_from_slice(&data[23..]);
+        v[18] = 0x15;
+        v
+    } else {
+        // On (len N, byte 18 == 0x15, bytes 23..25 == [0x10, 0x00]) -> Off (len N-2, byte 18 == 0x13)
+        if data.get(23..25) != Some(&[0x10, 0x00]) {
+            return None;
+        }
+        let mut v = Vec::with_capacity(data.len() - 2);
+        v.extend_from_slice(&data[..23]);
+        v.extend_from_slice(&data[25..]);
+        v[18] = 0x13;
+        v
+    };
+    // Increment the 5-byte CloudStore protobuf timestamp varint at offsets 10..15 so Explorer/Shell accepts it.
+    for i in 10..15 {
+        if out[i] < 0xFF {
+            out[i] += 1;
+            break;
+        } else {
+            out[i] = 0x80;
+        }
+    }
+    Some(out)
+}
+
 fn night_light_state() -> Option<bool> {
     night_light_from(&reg_binary(NIGHT_LIGHT_KEY, "Data")?)
+}
+
+/// Toggle Windows Night Light via CloudStore registry blob. Falls back with `Err` if unsupported.
+pub fn set_night_light(on: bool, mode: Mode) -> Res<Value> {
+    let data = reg_binary(NIGHT_LIGHT_KEY, "Data").ok_or("night light state is not available")?;
+    let cur = night_light_from(&data).ok_or("unsupported night light state format")?;
+    if mode == Mode::DryRun {
+        return dry(format!("turn night light {} (now {})", onoff(on), onoff(cur)));
+    }
+    let next = toggle_night_light_blob(&data, on).ok_or("unsupported night light state format")?;
+    let k = wide(NIGHT_LIGHT_KEY);
+    let n = wide("Data");
+    unsafe {
+        let mut hk = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()), Some(0), KEY_SET_VALUE, &mut hk) != ERROR_SUCCESS {
+            return Err("could not open night light registry key".into());
+        }
+        let r = RegSetValueExW(hk, PCWSTR(n.as_ptr()), Some(0), REG_BINARY, Some(&next));
+        let _ = RegCloseKey(hk);
+        if r != ERROR_SUCCESS {
+            return Err(format!("could not update night light ({})", r.0));
+        }
+    }
+    Ok(json!({"night_light": on}))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -506,6 +615,15 @@ mod tests {
         d[18] = 0x13;
         assert_eq!(night_light_from(&d), Some(false));
         assert_eq!(night_light_from(&d[..10]), None);
+        // Round-trip toggle off -> on -> off
+        let on_blob = toggle_night_light_blob(&d, true).expect("off->on");
+        assert_eq!(night_light_from(&on_blob), Some(true));
+        assert_eq!(on_blob.len(), d.len() + 2);
+        assert_eq!(&on_blob[23..25], &[0x10, 0x00]);
+        let off_blob = toggle_night_light_blob(&on_blob, false).expect("on->off");
+        assert_eq!(night_light_from(&off_blob), Some(false));
+        assert_eq!(off_blob.len(), d.len());
+        assert_eq!(toggle_night_light_blob(&d[..10], true), None);
     }
 
     #[test]
@@ -523,7 +641,14 @@ mod tests {
         assert!(set_project("nope", Mode::DryRun).is_err());
         assert!(set_a11y("nope", true, Mode::DryRun).is_err());
         assert!(set_power_mode(3, Mode::DryRun).is_err());
-        assert!(set_energy_saver(true, Mode::DryRun).unwrap_err().contains("Windows Settings"));
+        match set_energy_saver(true, Mode::DryRun) {
+            Ok(v) => assert_eq!(v["dry_run"], true),
+            Err(e) => assert!(e.contains("Windows Settings"), "{e}"),
+        }
+        match set_night_light(true, Mode::DryRun) {
+            Ok(v) => assert_eq!(v["dry_run"], true),
+            Err(e) => assert!(!e.is_empty()),
+        }
     }
 
     /// Read-only probe of this PC plus every setter in DryRun. Nothing may change.

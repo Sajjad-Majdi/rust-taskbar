@@ -78,12 +78,13 @@ pub fn detect(exists: &dyn Fn(&str) -> bool, procs: &[String], adapters: &[(Stri
     out
 }
 
-/// The OpenVPN profiles of this user (config folder in the profile, then the program's): the first is used.
+/// The OpenVPN profiles of this user (config folder in the profile, then the program's): relative paths preserved.
 fn openvpn_configs() -> Vec<String> {
     let mut v = vec![];
     let dirs = [std::env::var("USERPROFILE").map(|u| format!(r"{u}\OpenVPN\config")).unwrap_or_default(), expand(r"%PF%\OpenVPN\config")];
     for d in dirs.iter().filter(|d| !d.is_empty()) {
-        let mut stack = vec![std::path::PathBuf::from(d)];
+        let root = std::path::PathBuf::from(d);
+        let mut stack = vec![root.clone()];
         while let Some(p) = stack.pop() {
             let Ok(rd) = std::fs::read_dir(&p) else { continue };
             for e in rd.flatten() {
@@ -91,7 +92,10 @@ fn openvpn_configs() -> Vec<String> {
                 if q.is_dir() {
                     stack.push(q);
                 } else if q.extension().is_some_and(|x| x.eq_ignore_ascii_case("ovpn")) {
-                    v.push(q.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                    let rel = q.strip_prefix(&root).unwrap_or(&q).to_string_lossy().into_owned();
+                    if !rel.is_empty() {
+                        v.push(rel);
+                    }
                 }
             }
         }
@@ -105,6 +109,10 @@ pub fn command(k: &Kind, app: &str, on: bool, configs: &[String]) -> Option<(Str
     let dir = std::path::Path::new(app).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     match k.control {
         Control::OpenVpnGui => {
+            // OpenVPN Connect uses a different CLI than openvpn-gui.exe: open the app cleanly instead of passing wrong flags.
+            if app.to_lowercase().ends_with("openvpnconnect.exe") {
+                return None;
+            }
             // the GUI passes the command to its running copy (or starts and then connects)
             let args = if on {
                 let cfg = configs.first()?.clone();
@@ -132,15 +140,18 @@ pub fn set(id: &str, on: bool, mode: Mode) -> Res<Value> {
     match cmd {
         Some((p, a)) => {
             let mut ch = std::process::Command::new(&p).args(&a).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn().map_err(|e| format!("{}: {e}", k.name))?;
-            // a command line that waits for an answer is stopped after 30 s (never a hung worker)
+            let is_gui_daemon = p.to_lowercase().ends_with("openvpn-gui.exe") || p.to_lowercase().ends_with("nordvpn.exe");
+            // a command line that waits for an answer is stopped after 30 s (never kill persistent GUI daemons)
             let t0 = std::time::Instant::now();
-            while t0.elapsed().as_secs() < 30 {
+            while t0.elapsed().as_secs() < if is_gui_daemon { 3 } else { 30 } {
                 if let Ok(Some(_)) = ch.try_wait() {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
-            let _ = ch.kill();
+            if !is_gui_daemon {
+                let _ = ch.kill();
+            }
             // the adapter needs a moment: wait up to 20 s for the state to follow
             for _ in 0..40 {
                 let ups = crate::settings::adapters_up();

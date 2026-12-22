@@ -164,6 +164,37 @@ pub fn inputs() -> Res<Vec<Device>> {
     list_devices(eCapture)
 }
 
+fn default_capture() -> Res<IMMDevice> {
+    let en = enumerator()?;
+    unsafe { en.GetDefaultAudioEndpoint(eCapture, eCommunications).or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eMultimedia)) }
+        .map_err(|e| format!("no input device: {}", e.message()))
+}
+
+fn capture_volume() -> Res<IAudioEndpointVolume> {
+    unsafe { default_capture()?.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }.map_err(|e| e.message())
+}
+
+/// Current volume and mute state of the default microphone. Call with COM initialised.
+pub fn mic_volume() -> Res<Volume> {
+    let d = default_capture()?;
+    let v = capture_volume()?;
+    unsafe {
+        let level = v.GetMasterVolumeLevelScalar().map_err(|e| e.message())?;
+        let muted = v.GetMute().map_err(|e| e.message())?.as_bool();
+        Ok(Volume { level: (level * 100.0).round() as u32, muted, device: friendly_name(&d) })
+    }
+}
+
+/// Mute or unmute the default microphone.
+pub fn set_mic_mute(mute: bool, mode: Mode) -> Res<Value> {
+    let cur = mic_volume()?;
+    if mode == Mode::DryRun {
+        return Ok(json!({"dry_run": true, "would": format!("{} mic {}", if mute { "mute" } else { "unmute" }, cur.device), "now_muted": cur.muted}));
+    }
+    unsafe { capture_volume()?.SetMute(mute, std::ptr::null()) }.map_err(|e| e.message())?;
+    Ok(json!({"mic_muted": mute}))
+}
+
 /// Make `id` the default input for every role. Apply path not exercised by tests.
 pub fn set_default_input(id: &str, mode: Mode) -> Res<Value> {
     let devs = inputs()?;
@@ -330,26 +361,37 @@ fn session_of(s: &[Session], pid: u32) -> Res<&Session> {
 /// Set the volume (0..=100) of every session of a process.
 pub fn set_session_volume(pid: u32, level: u32, mode: Mode) -> Res<Value> {
     let level = level.min(100);
-    let all = sessions()?;
-    let s = session_of(&all, pid)?;
     if mode == Mode::DryRun {
+        let all = sessions()?;
+        let s = session_of(&all, pid)?;
         return Ok(json!({"dry_run": true, "would": format!("set volume of {} from {} to {level}", s.name, s.volume)}));
     }
+    // Apply path queries raw_sessions() directly (avoids disk GetFileVersionInfoW I/O on every slider drag tick).
+    let mut found = false;
     for r in raw_sessions()?.into_iter().filter(|r| r.pid == pid) {
+        found = true;
         unsafe { r.vol.SetMasterVolume(level as f32 / 100.0, std::ptr::null()) }.map_err(|e| e.message())?;
+    }
+    if !found {
+        return Err("no audio session for this process".into());
     }
     Ok(json!({"pid": pid, "volume": level}))
 }
 
 /// Mute or unmute every session of a process.
 pub fn set_session_mute(pid: u32, mute: bool, mode: Mode) -> Res<Value> {
-    let all = sessions()?;
-    let s = session_of(&all, pid)?;
     if mode == Mode::DryRun {
+        let all = sessions()?;
+        let s = session_of(&all, pid)?;
         return Ok(json!({"dry_run": true, "would": format!("{} {}", if mute { "mute" } else { "unmute" }, s.name), "now_muted": s.muted}));
     }
+    let mut found = false;
     for r in raw_sessions()?.into_iter().filter(|r| r.pid == pid) {
+        found = true;
         unsafe { r.vol.SetMute(mute, std::ptr::null()) }.map_err(|e| e.message())?;
+    }
+    if !found {
+        return Err("no audio session for this process".into());
     }
     Ok(json!({"pid": pid, "muted": mute}))
 }
