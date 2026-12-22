@@ -129,21 +129,36 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
         // means nothing in the mode shown is not there (and the bar ignores its value)
         1 => {
             let mut bar = vec![Row::Seg(0xE8A1, "Bar".into(), two((0xE8A1, "Islands"), (0xE7FB, "Full width"), 35), c.full as usize, "bar".into())];
+            if c.full {
+                bar.push(Row::Seg(0xE74A, "Position".into(), two((0xE74B, "Bottom"), (0xE74A, "Top"), 42), c.full_top as usize, "fullpos".into()));
+            }
             // apps at the centre or the left of the bottom row: not for an apps island dragged to another edge
             if c.full || c.isl_pos[APPS].is_none() {
                 bar.push(Row::Seg(g::APPS, "Apps".into(), two((0xE8E3, "Centre"), (0xE8E4, "Left"), 36), c.apps_left as usize, "apps".into()));
             }
+            bar.push(Row::Seg(
+                0xE740,
+                "Icon size".into(),
+                vec![(0xE71F, "Small", Hit::SetOpt(44, 0)), (0xE73E, "Normal", Hit::SetOpt(44, 1)), (0xE740, "Large", Hit::SetOpt(44, 2))],
+                c.icon_size.min(2) as usize,
+                "iconsz".into(),
+            ));
+            bar.push(Row::Seg(0xE8FD, "Combine buttons".into(), two((0xE8FD, "Always"), (0xE737, "Never"), 43), c.never_combine as usize, "combine".into()));
             // what the left island holds, or no left island (it comes back with what it held)
             bar.push(Row::Seg(0xE7C4, "Left island".into(), vec![(0xE8FD, "Workspaces", Hit::SetOpt(12, 0)), (0xE7C4, "Desktops", Hit::SetOpt(12, 1)), (0xE711, "Off", Hit::SetOpt(30, 2))], c.left.min(2) as usize, "left".into()));
             bar.push(Row::Seg(g::SEARCH, "Search opens".into(), two((0xE740, "Centre"), (0xE74B, "Bottom"), 4), if c.launcher_center { 0 } else { 1 }, "search".into()));
             bar.push(Row::Switch(0xE8A3, "Magnify icons", c.magnify, Hit::SetOpt(14, 0), "mag"));
+            bar.push(Row::Switch(0xE7F4, "Show desktop strip", c.show_desktop, Hit::SetOpt(40, 0), "showdesk"));
             // an island dragged somewhere stays there; Default puts every island back in its usual place. Shown
             // only once one was moved (islands are dragged on the bar itself), never on the full-width bar
             if c.isl_pos.iter().any(Option::is_some) && !c.full {
                 bar.push(Row::Seg(0xE7C2, "Island places".into(), two((0xE7C2, "Moved"), (0xE72C, "Default"), 37), 0, "places".into()));
             }
-            let max = vec![Row::Seg(0xE740, "Maximized apps".into(), two((0xE740, "Full screen"), (0xE7FB, "Reserve space"), 39), (c.max_mode == MAX_RESERVE) as usize, "max".into())];
-            vec![Group { name: Some("Bar"), rows: bar }, Group { name: Some("When an app is maximized"), rows: max }]
+            let mut max = vec![Row::Switch(0xE8F5, "Auto-hide the bar", c.auto_hide, Hit::SetOpt(41, 0), "autohide")];
+            if !c.auto_hide {
+                max.push(Row::Seg(0xE740, "Maximized apps".into(), two((0xE740, "Full screen"), (0xE7FB, "Reserve space"), 39), (c.max_mode == MAX_RESERVE) as usize, "max".into()));
+            }
+            vec![Group { name: Some("Bar"), rows: bar }, Group { name: Some("Behavior"), rows: max }]
         }
         // the live meter; VPN tiles are not set here: each VPN app found shows its own tile in Quick Settings and
         // is moved between its pages by dragging there (Sajjad 2026-11-29)

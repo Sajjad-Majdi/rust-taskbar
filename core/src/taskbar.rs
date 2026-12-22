@@ -323,6 +323,7 @@ static RESERVE: Mutex<Vec<(RECT, i32)>> = Mutex::new(vec![]);
 pub fn work_for(mon: &RECT, reserve: &[(RECT, i32)]) -> RECT {
     match reserve.iter().find(|(m, _)| rect_eq(m, mon)) {
         Some((_, px)) if *px > 0 && *px < mon.bottom - mon.top => RECT { bottom: mon.bottom - px, ..*mon },
+        Some((_, px)) if *px < 0 && (-*px) < mon.bottom - mon.top => RECT { top: mon.top - px, ..*mon },
         _ => *mon,
     }
 }
@@ -446,6 +447,7 @@ const ABM_NEW: u32 = 0;
 const ABM_REMOVE: u32 = 1;
 const ABM_QUERYPOS: u32 = 2;
 const ABM_SETPOS: u32 = 3;
+const ABE_TOP: u32 = 1;
 const ABE_BOTTOM: u32 = 3;
 const ABN_POSCHANGED: usize = 1;
 
@@ -463,9 +465,20 @@ static STRIPS: Mutex<Vec<Strip>> = Mutex::new(vec![]);
 /// the thread that made the strips' windows (only it may destroy them)
 static STRIP_THREAD: AtomicU32 = AtomicU32::new(0);
 
-/// The place of a strip of `px` at the bottom of `mon`, inside what the shell offered (`offered`: its answer to
-/// ABM_QUERYPOS, moved up when something else already holds the edge; None: no answer).
+/// The place of a strip of `px` (>0 bottom, <0 top) on `mon`, inside what the shell offered (`offered`: its answer to
+/// ABM_QUERYPOS, moved inward when something else already holds the edge; None: no answer).
 pub fn strip_rect(mon: &RECT, px: i32, offered: Option<RECT>) -> RECT {
+    if px < 0 {
+        let h = -px;
+        let mut rc = RECT { left: mon.left, top: mon.top, right: mon.right, bottom: mon.top + h };
+        if let Some(o) = offered {
+            if o.top >= mon.top && o.top + h <= mon.top + (mon.bottom - mon.top) / 2 {
+                rc.top = o.top;
+                rc.bottom = o.top + h;
+            }
+        }
+        return rc;
+    }
     let mut rc = RECT { left: mon.left, top: mon.bottom - px, right: mon.right, bottom: mon.bottom };
     if let Some(o) = offered {
         // only an answer that still lies on this monitor's bottom part counts
@@ -551,7 +564,12 @@ fn strip_drop(s: &Strip) {
 /// ones moved, the others removed. Returns the monitors whose strip the shell holds now.
 fn strips_sync(reserve: &[(RECT, i32)]) -> Vec<RECT> {
     let Ok(mut g) = STRIPS.lock() else { return vec![] };
-    let wanted = |m: &RECT| reserve.iter().find(|(r, px)| rect_eq(r, m) && *px > 0 && *px < r.bottom - r.top).map(|x| x.1);
+    let live_mons: Vec<RECT> = monitors::list().into_iter().map(|m| m.rect).collect();
+    let wanted = |m: &RECT| {
+        live_mons.iter().any(|lm| rect_eq(lm, m)).then(|| {
+            reserve.iter().find(|(r, px)| rect_eq(r, m) && *px != 0 && px.abs() < r.bottom - r.top).map(|x| x.1)
+        }).flatten()
+    };
     let mut i = 0;
     while i < g.len() {
         if wanted(&g[i].mon).is_none() {
@@ -583,11 +601,12 @@ fn strips_sync(reserve: &[(RECT, i32)]) -> Vec<RECT> {
                 continue;
             }
         }
+        let edge = if px < 0 { ABE_TOP } else { ABE_BOTTOM };
         let ask = strip_rect(mon, px, None);
-        let offered = appbar_msg(ABM_QUERYPOS, s.hwnd, 0, ABE_BOTTOM, ask, 0).map(|r| r.1);
+        let offered = appbar_msg(ABM_QUERYPOS, s.hwnd, 0, edge, ask, 0).map(|r| r.1);
         let rc = strip_rect(mon, px, offered);
         if s.px != px || !rect_eq(&s.rc, &rc) {
-            let _ = appbar_msg(ABM_SETPOS, s.hwnd, 0, ABE_BOTTOM, rc, 0);
+            let _ = appbar_msg(ABM_SETPOS, s.hwnd, 0, edge, rc, 0);
             unsafe {
                 let _ = SetWindowPos(HWND(s.hwnd as *mut _), None, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
             }
@@ -631,7 +650,13 @@ pub fn apply_full_work_area(t: &Target, st: &mut State) -> Vec<RECT> {
         let t0 = Instant::now();
         let mut honored = false;
         while t0.elapsed() < Duration::from_millis(260) {
-            if monitors::list().iter().all(|m| !held.iter().any(|h| rect_eq(h, &m.rect)) || m.work.bottom < m.rect.bottom) {
+            if monitors::list().iter().all(|m| {
+                if !held.iter().any(|h| rect_eq(h, &m.rect)) {
+                    return true;
+                }
+                let want = work_for(&m.rect, &reserve);
+                rect_eq(&m.work, &want)
+            }) {
                 honored = true;
                 break;
             }
@@ -647,7 +672,7 @@ pub fn apply_full_work_area(t: &Target, st: &mut State) -> Vec<RECT> {
         let want = work_for(&m.rect, &reserve);
         if t.is_real() {
             let was = before.iter().find(|b| rect_eq(&b.0, &m.rect)).map(|b| b.1);
-            let by_shell = held.iter().any(|h| rect_eq(h, &m.rect)) && m.work.bottom < m.rect.bottom;
+            let by_shell = held.iter().any(|h| rect_eq(h, &m.rect)) && rect_eq(&m.work, &want);
             if by_shell || rect_eq(&m.work, &want) {
                 // the shell's own value (with our app bar in it): never written over
                 if was.is_some_and(|w| !rect_eq(&w, &m.work)) {

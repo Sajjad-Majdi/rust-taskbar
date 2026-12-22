@@ -8,17 +8,22 @@
 //!           [--panel launcher|quick] [--query TEXT] [--activity NAME=0.3]
 //!           Draws offscreen: no window is made at all.
 #![windows_subsystem = "windows"]
+mod baropts;
 mod calpage;
 mod field;
 mod fill;
 mod gfx;
+mod kbnav;
 mod live;
 mod model;
+mod overflow;
 mod pages;
+mod preview;
 mod startlay;
 mod qpages;
 mod setpage;
 mod shot;
+mod showdesk;
 mod theme;
 mod ui;
 mod usage;

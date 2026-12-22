@@ -66,8 +66,8 @@ pub const HANDLE_B: f32 = 6.0;
 pub fn hit_island(h: &Hit) -> Option<usize> {
     match h {
         Hit::Workspace(_) | Hit::WsAdd | Hit::Desk(_) | Hit::DeskAdd => Some(LEFT),
-        Hit::Start | Hit::Search | Hit::Dock(_) => Some(APPS),
-        Hit::Tray | Hit::TrayPinned(_) | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock | Hit::QSettings => Some(STATUS),
+        Hit::Start | Hit::Search | Hit::Dock(_) | Hit::DockOverflow => Some(APPS),
+        Hit::Tray | Hit::TrayPinned(_) | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock | Hit::ShowDesktop | Hit::QSettings => Some(STATUS),
         _ => None,
     }
 }
@@ -127,6 +127,8 @@ pub enum Hit {
     Start,
     Search,
     Dock(usize),
+    /// apps overflow button when dock items do not fit inside the apps island
+    DockOverflow,
     Tray,
     /// pinned tray icon i (index into Model::tray) shown right next to the chevron on the status island
     TrayPinned(usize),
@@ -136,6 +138,8 @@ pub enum Hit {
     Lang,
     Quick,
     Clock,
+    /// thin Show Desktop strip at the end of the status island
+    ShowDesktop,
     Activity(usize),
     // launcher
     Result(usize),
@@ -291,6 +295,8 @@ pub struct BarLayout {
     pub flat: bool,
     /// the screen edge each island (LEFT, APPS, STATUS) touches; at the left and right ones it stands upright
     pub edge: [Edge; 3],
+    /// first dock index hidden behind the overflow button (None when all dock apps fit on the bar)
+    pub overflow_start: Option<usize>,
 }
 
 impl BarLayout {
@@ -299,10 +305,10 @@ impl BarLayout {
         if self.bounds.0 <= 0.0 || r.w <= 0.0 {
             return r;
         }
-        let (x0, x1, y1) = (r.x.max(0.0), r.r().min(self.bounds.0), r.b().min(self.bounds.1));
+        let (x0, y0, x1, y1) = (r.x.max(0.0), r.y.max(0.0), r.r().min(self.bounds.0), r.b().min(self.bounds.1));
         // all of it past the edge (a moment before it becomes its handle): one pixel at the edge keeps its
         // window, so no other island's window changes places in that frame
-        if x1 <= x0 || y1 <= r.y { R::new(x0.min(self.bounds.0 - 1.0), r.y.min(self.bounds.1 - 1.0), 1.0, 1.0) } else { R::new(x0, r.y, x1 - x0, y1 - r.y) }
+        if x1 <= x0 || y1 <= y0 { R::new(x0.min(self.bounds.0 - 1.0), y0.min(self.bounds.1 - 1.0), 1.0, 1.0) } else { R::new(x0, y0, x1 - x0, y1 - y0) }
     }
     /// Every island window: (its rectangle on the screen, its glass plate as drawn (None: a handle draws no
     /// glass), which island it is (None: an activity)).
@@ -432,20 +438,26 @@ fn clock_lines(m: &Model) -> (String, String) {
 
 pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: f32, mo: &Motion) -> BarLayout {
     let mut lay = BarLayout { bounds: (w, h), ..Default::default() };
-    // the full bar: Windows' height, flush with the bottom edge; islands float EDGE above it
+    // the full bar: Windows' height, flush with the top or bottom edge; islands float EDGE above it
     let full = m.cfg.full;
-    let ih = if full { FULL_H * s } else { ISL_H * s };
-    let y = if full { h - ih } else { h - EDGE * s - ih };
+    let top_bar = full && m.cfg.full_top;
+    let sm = crate::baropts::size_metrics(m.cfg.icon_size);
+    let ih = (if full { sm.full_h } else { sm.isl_h }) * s;
+    let y = if full { if top_bar { 0.0 } else { h - ih } } else { h - EDGE * s - ih };
     let e = EDGE * s;
     let pad = 5.0 * s;
     let hw = (HANDLE_W * s).round();
     // a moved island is always out (it never slides to an edge); it touches its screen edge, and at the left or
     // right edge it stands upright (Sajjad 2026-11-30)
     let moved = |k: usize| if full { None } else { m.cfg.isl_pos[k] };
-    let edges = [LEFT, APPS, STATUS].map(|k| moved(k).map(|p| p.0).unwrap_or(Edge::Bottom));
+    let edges = if top_bar {
+        [Edge::Top; 3]
+    } else {
+        [LEFT, APPS, STATUS].map(|k| moved(k).map(|p| p.0).unwrap_or(Edge::Bottom))
+    };
     lay.edge = edges;
     let vert = |k: usize| edges[k].vertical();
-    let fold = [0, 1, 2].map(|k| if moved(k).is_some() { 1.0 } else { mo.fold[k].clamp(0.0, 1.0) });
+    let fold = [0, 1, 2].map(|k| if moved(k).is_some() && !m.cfg.auto_hide { 1.0 } else { mo.fold[k].clamp(0.0, 1.0) });
     // where a moved island of this size goes: against its edge, its centre at the saved part of that edge, whole
     // on the screen
     let place = |r: R, k: usize| -> R {
@@ -479,10 +491,12 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     // gear and from the bar's right-click menu
     let gear_w = 0.0;
     // the network and the sound (a VPN or proxy is a small shield on the network icon, no cell of its own)
-    let cluster_w = (16.0 * 2.0 + 12.0 * 3.0) * s + if m.status.battery.present { 40.0 * s } else { 0.0 } + 16.0 * s;
-    let seps = 3.0 * 7.0 * s;
+    let cluster_w = (16.0 * 2.0 + 12.0 * 3.0) * s + if m.status.battery.present { 52.0 * s } else { 0.0 } + 16.0 * s;
+    let desk_w = if m.cfg.show_desktop { (crate::showdesk::STRIP_W * s).round() } else { 0.0 };
+    let sep_n = 3.0 + if meter_w > 0.0 { 1.0 } else { 0.0 } + if desk_w > 0.0 { 0.5 } else { 0.0 };
+    let seps = sep_n * 7.0 * s;
     // whole pixels everywhere on the bar (sharp text and icons)
-    let status_full = (pad * 2.0 + tray_w + tray_pins_w + meter_w + lang_w + cluster_w + clock_w + gear_w + seps).round();
+    let status_full = (pad * 2.0 + tray_w + tray_pins_w + meter_w + lang_w + cluster_w + clock_w + desk_w + gear_w + seps).round();
     let open = if vert(STATUS) {
         // upright: the same cells top to bottom, each as tall as it needs
         let cells = status_cells_v(m, s);
@@ -515,8 +529,14 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         lay.hits.push((cell(x, lang_w), Hit::Lang));
         x += lang_w + 7.0 * s;
         lay.hits.push((cell(x, cluster_w), Hit::Quick));
-        x += cluster_w;
+        x += cluster_w + 7.0 * s;
         lay.hits.push((cell(x, clock_w), Hit::Clock));
+        x += clock_w;
+        if desk_w > 0.0 {
+            let dx = x + 3.5 * s;
+            let dw = if full { (w - dx).max(desk_w) } else { (open.r() - pad - dx).max(desk_w) };
+            lay.hits.push((R::new(dx, if full { sy } else { sy + 4.0 * s }, dw, if full { ih } else { ih - 8.0 * s }), Hit::ShowDesktop));
+        }
         let _ = (x, gear_w);
         open
     };
@@ -567,45 +587,77 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let right_limit = if moved(STATUS).is_some() { w - e } else { open.x - 8.0 * s } - acts_w;
     let left_limit = if m.cfg.left < 2 && moved(LEFT).is_none() { ws_open.r() } else { 0.0 };
 
-    // ONE centre island (Sajjad): [Start][Search icon] | pinned apps | open apps, exactly centred;
-    // tiles shrink (never fold) to fit
+    // ONE centre island (Sajjad): [Start][Search icon] | pinned apps | open apps;
+    // tiles never shrink under a readable size and never leave their island (overflow goes behind one button)
     let av = vert(APPS);
-    let n = dock.len() as f32;
     let pinned = dock.iter().filter(|d| d.pinned).count();
-    let has_div = pinned > 0 && pinned < dock.len();
-    let lead = 2.0 * TILE * s + if dock.is_empty() { 0.0 } else { 13.0 * s };
-    // the length of the screen along the apps island
     let span = if av { h } else { w };
-    // full bar: 40 px buttons in its 48 px, like Windows
-    let mut tile = if full { (ih - 8.0 * s).min(TILE * s) } else { TILE * s };
-    loop {
-        let aw = pad * 2.0 + lead * (tile / (TILE * s)) + n * tile + if has_div { 13.0 * s } else { 0.0 };
-        if moved(APPS).is_some() {
-            if aw <= span - 2.0 * e || tile <= 30.0 * s {
-                lay.apps_isl = place(if av { R::new(0.0, 0.0, ih, aw) } else { R::new(0.0, y, aw, ih) }, APPS);
-                break;
-            }
-        } else {
-            // centred on the screen, or at the left right after the left island (Sajjad 2026-11-29)
-            let ax0 = if m.cfg.apps_left { if left_limit > 0.0 { (left_limit + 8.0 * s).round() } else { (EDGE * s).round() } } else { ((w - aw) / 2.0).round() };
-            let fits = ax0 >= left_limit + 8.0 * s && ax0 + aw <= right_limit;
-            if fits || tile <= 30.0 * s {
-                lay.apps_isl = R::new(ax0, y, aw, ih);
-                break;
-            }
-        }
-        tile -= 1.0 * s;
-    }
+    let tile_base = if full { (ih - 8.0 * s).min(sm.tile * s) } else { sm.tile * s };
+    let (min_p, max_p) = if moved(APPS).is_some() {
+        (e, (span - e).max(e))
+    } else if full {
+        let min_x = if left_limit > 0.0 { left_limit + 4.0 * s } else { 4.0 * s };
+        let max_x = right_limit.min(open.x - 4.0 * s).max(min_x);
+        (min_x, max_x)
+    } else {
+        let min_x = if left_limit > 0.0 { left_limit + 8.0 * s } else { e };
+        let max_x = right_limit.max(min_x);
+        (min_x, max_x)
+    };
+    let use_labels = m.cfg.never_combine && !av;
+    let has_label: Vec<bool> = dock.iter().map(|d| use_labels && !d.windows.is_empty()).collect();
+    let (fit, label_w) = if use_labels && has_label.iter().any(|&b| b) {
+        crate::overflow::fit_dock_labeled(
+            &has_label,
+            pinned,
+            tile_base,
+            crate::baropts::LABEL_W * s,
+            crate::baropts::MIN_LABEL_W * s,
+            pad,
+            s,
+            min_p,
+            max_p,
+            span,
+            m.cfg.apps_left,
+            moved(APPS).is_some(),
+        )
+    } else {
+        (
+            crate::overflow::fit_dock_min(
+                dock.len(),
+                pinned,
+                tile_base,
+                sm.min_tile * s,
+                pad,
+                s,
+                min_p,
+                max_p,
+                span,
+                m.cfg.apps_left,
+                moved(APPS).is_some(),
+            ),
+            tile_base,
+        )
+    };
+    let tile = fit.tile;
+    let vis_n = fit.visible;
+    let has_div = fit.has_div;
+    lay.overflow_start = fit.overflow.then_some(vis_n);
+    lay.apps_isl = if moved(APPS).is_some() {
+        place(if av { R::new(0.0, 0.0, ih, fit.isl_len) } else { R::new(0.0, y, fit.isl_len, ih) }, APPS)
+    } else {
+        R::new(fit.isl_start, y, fit.isl_len, ih)
+    };
     lay.tile = tile;
     lay.apps_rest = lay.apps_isl;
     // where along the island a rectangle starts, and how long it is
     let a0 = |r: R| if av { r.y } else { r.x };
     let alen = |r: R| if av { r.h } else { r.w };
     // magnifier (macOS Dock): tiles near the pointer grow (a cosine falloff over MAG_SPAN tiles on each side);
-    // the island lengthens and the icons grow out of it, away from its wall. Not while the island slides
-    let mut scales = vec![1.0f32; dock.len()];
-    if let Some((px, k)) = mo.mag.filter(|(_, k)| *k > 0.001 && fold[APPS] >= 0.999) {
-        let mut cx = a0(lay.apps_isl) + pad + 2.0 * tile + if dock.is_empty() { 0.0 } else { 13.0 * s };
+    // disabled while overflowed or in never-combine labeled mode
+    let mut scales = vec![1.0f32; vis_n];
+    if let Some((px, k)) = mo.mag.filter(|(_, k)| *k > 0.001 && fold[APPS] >= 0.999 && !fit.overflow && !use_labels) {
+        let mut cx = a0(lay.apps_isl) + pad + 2.0 * tile + if vis_n > 0 { 13.0 * s } else { 0.0 };
         for (i, sc) in scales.iter_mut().enumerate() {
             if has_div && i == pinned {
                 cx += 13.0 * s;
@@ -614,8 +666,6 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
             cx += tile;
         }
         let extra: f32 = scales.iter().map(|v| (v - 1.0) * tile).sum();
-        // centred apps grow both ways; apps at the left grow to the right (never over the left island). Near a
-        // screen end the island grows only inward: it never leaves the screen (Sajjad 2026-11-30)
         let grow_before = if m.cfg.apps_left && moved(APPS).is_none() { 0.0 } else { extra / 2.0 };
         let len = (alen(lay.apps_isl) + extra).round();
         let start = (a0(lay.apps_isl) - grow_before).round().clamp(e.min(a0(lay.apps_isl)), (span - e - len).max(e.min(a0(lay.apps_isl))));
@@ -631,18 +681,26 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     t += tile;
     lay.hits.push((tile_at(t, tile), Hit::Search));
     t += tile;
-    if !dock.is_empty() {
+    if vis_n > 0 || fit.overflow {
         lay.lead_divider_x = Some(t + 6.5 * s);
         t += 13.0 * s;
     }
-    for (i, _) in dock.iter().enumerate() {
+    for i in 0..vis_n {
         if has_div && i == pinned {
             lay.divider_x = Some(t + 6.5 * s);
             t += 13.0 * s;
         }
-        let tw = tile * scales[i];
-        lay.hits.push((tile_at(t, tw), Hit::Dock(i)));
-        t += tw;
+        if has_label[i] {
+            lay.hits.push((tile_at(t, label_w), Hit::Dock(i)));
+            t += label_w + 3.0 * s;
+        } else {
+            let tw = tile * scales[i];
+            lay.hits.push((tile_at(t, tw), Hit::Dock(i)));
+            t += tw;
+        }
+    }
+    if fit.overflow {
+        lay.hits.push((tile_at(t, tile), Hit::DockOverflow));
     }
     lay.mag = scales;
     lay.rest = [ws_open, lay.apps_rest, open];
@@ -651,21 +709,22 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     // each island slides into its own screen edge: the left one to the left, the apps island down, the status
     // island to the right. Away, a thin handle at that edge stays; the pointer there brings the island back
     let away = |k: usize| 1.0 - fold[k];
-    let shift = [(-(away(LEFT) * (ws_open.r() + 2.0 * s)).round(), 0.0), (0.0, (away(APPS) * (h - y + 2.0 * s)).round()), ((away(STATUS) * (w - open.x + 2.0 * s)).round(), 0.0)];
+    let apps_dy = if top_bar { -(away(APPS) * (ih + 2.0 * s)).round() } else { (away(APPS) * (h - y + 2.0 * s)).round() };
+    let shift = [(-(away(LEFT) * (ws_open.r() + 2.0 * s)).round(), 0.0), (0.0, apps_dy), ((away(STATUS) * (w - open.x + 2.0 * s)).round(), 0.0)];
     lay.handle = [m.cfg.left < 2 && fold[LEFT] < FOLDED, fold[APPS] < FOLDED, fold[STATUS] < FOLDED];
     let mv = |r: R, k: usize| R::new(r.x + shift[k].0, r.y + shift[k].1, r.w, r.h);
     // the left island (gone once it slid away after None was chosen)
     lay.ws_isl = if left.is_none() || (m.cfg.left == 2 && fold[LEFT] < FOLDED) {
         R::default()
     } else if lay.handle[LEFT] {
-        R::new(0.0, y, hw, h - y)
+        R::new(0.0, y, hw, if top_bar { ih } else { h - y })
     } else {
         mv(ws_open, LEFT)
     };
     // the apps island
     if lay.handle[APPS] {
         let hb = (HANDLE_B * s).round();
-        lay.apps_isl = R::new(lay.apps_rest.x, h - hb, lay.apps_rest.w, hb);
+        lay.apps_isl = R::new(lay.apps_rest.x, if top_bar { 0.0 } else { h - hb }, lay.apps_rest.w, hb);
         lay.apps_rest = lay.apps_isl;
         lay.lead_divider_x = None;
         lay.divider_x = None;
@@ -676,7 +735,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     }
     // the status island; away, a new keyboard language shows in a small island for a moment: it grows from
     // the corner, stays, and goes back into the handle (Sajjad 2026-11-28)
-    let handle = R::new(w - hw, sy, hw, h - sy);
+    let handle = R::new(w - hw, sy, hw, if top_bar { ih } else { h - sy });
     let pk = lang_pop_k(m);
     lay.status_isl = if lay.handle[STATUS] && pk > 0.0 {
         lay.handle[STATUS] = false;
@@ -710,14 +769,14 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     if full {
         lay.flat = true;
         let top = y;
-        let bh = h - top;
+        let bh = if top_bar { ih } else { h - top };
         let b1 = if lay.ws_isl.w > 0.0 && !lay.handle[LEFT] { ws_open.r() } else { 0.0 };
         let b2 = open.x;
         if lay.ws_isl.w > 0.0 && !lay.handle[LEFT] {
             lay.ws_isl = mv(R::new(0.0, top, b1, bh), LEFT);
         }
         if !lay.handle[APPS] {
-            let span = R::new(b1, top, b2 - b1, bh);
+            let span = R::new(b1, top, (b2 - b1).max(0.0), bh);
             lay.apps_isl = mv(span, APPS);
             // the band never grows: the magnifier's icons grow out of it upward
             lay.apps_rest = lay.apps_isl;
@@ -758,6 +817,9 @@ fn status_cells_v(m: &Model, s: f32) -> Vec<(Hit, f32)> {
     v.push((Hit::Quick, (26.0 * 2.0 + if m.status.battery.present { 32.0 } else { 0.0 } + 6.0) * s));
     // the time, and under it the month and day (the year is on the calendar page)
     v.push((Hit::Clock, 40.0 * s));
+    if m.cfg.show_desktop {
+        v.push((Hit::ShowDesktop, (crate::showdesk::STRIP_W * s).round()));
+    }
     v.into_iter().map(|(h, ch)| (h, ch.round())).collect()
 }
 
@@ -929,8 +991,13 @@ pub fn draw_tray_icon_bitmap(cv: &Canvas, m: &Model, icons: &mut IconCache, ic: 
     }
 }
 
+/// Attention tint opacity (animated pulse wired in G20).
+pub fn attention_alpha(_m: &Model) -> f32 {
+    0.20
+}
+
 /// Draw an ITaskbarList3 overlay icon badge in the lower-right corner of `ir`.
-fn draw_overlay_badge(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, wb: &rtbcore::tray::WinBadge, ir: R, s: f32) {
+pub(crate) fn draw_overlay_badge(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, wb: &rtbcore::tray::WinBadge, ir: R, s: f32) {
     if wb.overlay_icon == 0 {
         return;
     }
@@ -944,7 +1011,7 @@ fn draw_overlay_badge(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCac
 }
 
 /// Draw an ITaskbarList3 progress indicator inside dock tile `r`.
-fn draw_dock_progress(cv: &Canvas, t: &Theme, wb: &rtbcore::tray::WinBadge, r: R, s: f32) {
+pub(crate) fn draw_dock_progress(cv: &Canvas, t: &Theme, wb: &rtbcore::tray::WinBadge, r: R, s: f32) {
     use rtbcore::tray::{TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_PAUSED};
     if wb.progress_state == TBPF_NOPROGRESS {
         return;
@@ -983,6 +1050,7 @@ fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32, s: f32, ba
         cv.unclip();
     }
     cv.fill(r, if blur { t.glass } else { t.solid });
+    let top_edge = lay.edge[APPS] == Edge::Top;
     let sw = 1.0_f32.max(s.floor());
     if t.dark {
         cv.fill_round_vgrad_stops(r, 0.0, &[
@@ -991,8 +1059,13 @@ fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32, s: f32, ba
             (0.55, C(1.0, 1.0, 1.0, 0.0)),
             (1.0, t.sink.a(0.20)),
         ]);
-        cv.fill(R::new(r.x, r.y, r.w, sw), C(0.01, 0.02, 0.05, 0.45));
-        cv.fill(R::new(r.x, r.y + sw, r.w, sw), t.edge_top);
+        if top_edge {
+            cv.fill(R::new(r.x, r.b() - sw, r.w, sw), C(0.01, 0.02, 0.05, 0.45));
+            cv.fill(R::new(r.x, r.b() - 2.0 * sw, r.w, sw), t.edge_top);
+        } else {
+            cv.fill(R::new(r.x, r.y, r.w, sw), C(0.01, 0.02, 0.05, 0.45));
+            cv.fill(R::new(r.x, r.y + sw, r.w, sw), t.edge_top);
+        }
     } else {
         cv.fill_round_vgrad_stops(r, 0.0, &[
             (0.0, t.sheen),
@@ -1000,8 +1073,13 @@ fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32, s: f32, ba
             (0.60, C(1.0, 1.0, 1.0, 0.0)),
             (1.0, C(0.06, 0.12, 0.22, 0.06)),
         ]);
-        cv.fill(R::new(r.x, r.y, r.w, sw), C(0.06, 0.12, 0.22, 0.16));
-        cv.fill(R::new(r.x, r.y + sw, r.w, sw), C(1.0, 1.0, 1.0, 0.85));
+        if top_edge {
+            cv.fill(R::new(r.x, r.b() - sw, r.w, sw), C(0.06, 0.12, 0.22, 0.16));
+            cv.fill(R::new(r.x, r.b() - 2.0 * sw, r.w, sw), C(1.0, 1.0, 1.0, 0.85));
+        } else {
+            cv.fill(R::new(r.x, r.y, r.w, sw), C(0.06, 0.12, 0.22, 0.16));
+            cv.fill(R::new(r.x, r.y + sw, r.w, sw), C(1.0, 1.0, 1.0, 0.85));
+        }
     }
 }
 
@@ -1212,10 +1290,14 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                     cv.glyph(g::SEARCH, *r, 17.0 * s * (lay.tile / (TILE * s)), t.text);
                 }
             }
+            Hit::DockOverflow => {
+                if let Some(start) = lay.overflow_start {
+                    crate::overflow::draw_overflow_button(cv, t, m, dock, start, *r, lay.edge[APPS], s, hov(*h));
+                }
+            }
             _ => {}
         }
     }
-    // the lines between Start and the apps, and between the pinned and the open ones (across an upright island)
     let av = lay.edge[APPS].vertical();
     let ai = lay.apps_isl;
     for d in [lay.lead_divider_x, lay.divider_x].into_iter().flatten() {
@@ -1225,7 +1307,8 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             cv.line(d, ai.y + 14.0 * s, d, ai.b() - 14.0 * s, t.line, 1.0);
         }
     }
-    let icon_px = (ICON * s * (lay.tile / (TILE * s))).round() as u32;
+    let sm = crate::baropts::size_metrics(m.cfg.icon_size);
+    let icon_px = (sm.icon * s * (lay.tile / (sm.tile * s))).round() as u32;
     let carried = m.ddrag.clone();
     for (r0, h) in &lay.hits {
         let Hit::Dock(i) = *h else { continue };
@@ -1243,7 +1326,12 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         let rr = if av { R::new(r0.x, p, r0.w, r0.h) } else { R::new(p, r0.y, r0.w, r0.h) };
         let r = &rr;
         // the carried app is drawn at the pointer (below)
-        if carried.as_ref().is_some_and(|c| d.app_id.as_deref() == Some(c.0.as_str())) {
+        if carried.as_ref().is_some_and(|c| d.app_id.as_deref() == Some(c.0.as_str()) || (!d.pinned && d.key == c.0)) {
+            continue;
+        }
+        // "Never combine" labeled window pill
+        if !av && m.cfg.never_combine && !d.windows.is_empty() && r.w > lay.tile * 1.35 {
+            crate::baropts::draw_labeled_tile(cv, t, m, icons, d, *r, lay.edge[APPS], icon_px, s, hov(*h));
             continue;
         }
         if d.active {
@@ -1301,7 +1389,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     // (not while a real drag carries it outside the bar: dnd.rs marks that with a pointer x that is no number)
     if let Some((id, px, off)) = carried.filter(|c| c.1.is_finite()) {
         let found = lay.hits.iter().find_map(|(r, h)| match h {
-            Hit::Dock(i) => dock.get(*i).filter(|d| d.app_id.as_deref() == Some(id.as_str())).map(|d| (*r, d.clone())),
+            Hit::Dock(i) => dock.get(*i).filter(|d| d.app_id.as_deref() == Some(id.as_str()) || (!d.pinned && d.key == id)).map(|d| (*r, d.clone())),
             _ => None,
         });
         if let Some((r, d)) = found {
@@ -1369,6 +1457,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         cv.text(&activity_label(a), R::new(r.x + 32.0 * s, r.y, r.w - 42.0 * s, r.h), 12.0 * s, 600, Align::Left, t.text);
     }
     if !status_on {
+        draw_bar_focus(cv, t, m, lay, s);
         return;
     }
     // status island
@@ -1380,6 +1469,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     bar_glass(cv, t, lay, si, rad.min(si.w / 2.0), s, backdrop, blur);
     if lay.edge[STATUS].vertical() {
         draw_status_upright(cv, t, m, icons, lay, s, hover);
+        draw_bar_focus(cv, t, m, lay, s);
         return;
     }
     // the language pop grows out of the handle: what is outside it is not drawn yet
@@ -1513,7 +1603,9 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 cv.text_mixed(&l1, R::new(r.x, r.cy() - 16.0 * s, r.w - 10.0 * s, 16.0 * s), 13.0 * s, 600, Align::Right, t.text);
                 // second line: the Persian date, 1405/09/07
                 cv.text_mixed(&l2, R::new(r.x, r.cy() + 1.0 * s, r.w - 10.0 * s, 15.0 * s), 11.5 * s, 400, Align::Right, t.text2);
-                sep(r.r() + 3.5 * s);
+            }
+            Hit::ShowDesktop => {
+                crate::showdesk::draw_strip(cv, t, r, false, hov(*h), lay.flat, s);
             }
             _ => {}
         }
@@ -1521,6 +1613,26 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     if status_clip {
         cv.pop_layer();
     }
+    draw_bar_focus(cv, t, m, lay, s);
+}
+
+fn draw_bar_focus(cv: &Canvas, t: &Theme, m: &mut Model, lay: &BarLayout, s: f32) {
+    let Some((bi, fh)) = m.bar_focus else { return };
+    if bi != m.bar_i {
+        return;
+    }
+    let Some((r, _)) = lay.hits.iter().find(|(_, hh)| *hh == fh) else { return };
+    if let Some(only) = m.draw_only {
+        if !(only.x < r.r() + 4.0 * s && r.x - 4.0 * s < only.r() && only.y < r.b() + 4.0 * s && r.y - 4.0 * s < only.b()) {
+            return;
+        }
+    }
+    let key = format!("kbb:{}", m.bar_i);
+    if m.bar_focus_snap {
+        crate::kbnav::snap_focus_ring(&mut m.fxb, &key, *r);
+        m.bar_focus_snap = false;
+    }
+    crate::kbnav::draw_focus_ring(cv, t, &mut m.fxb, &key, *r, 12.0 * s, s);
 }
 
 /// The status island standing upright at the left or right screen edge: the same items top to bottom, each
@@ -1630,7 +1742,12 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
                 let (l1, l2) = clock_lines(m);
                 cv.text_mixed(&l1, R::new(r.x, r.cy() - 16.0 * s, r.w, 16.0 * s), 12.5 * s, 600, Align::Center, t.text);
                 cv.text_mixed(&month_day(&l2), R::new(r.x, r.cy() + 1.0 * s, r.w, 14.0 * s), 11.0 * s, 400, Align::Center, t.text2);
-                sep(gap_after);
+                if m.cfg.show_desktop {
+                    sep(gap_after);
+                }
+            }
+            Hit::ShowDesktop => {
+                crate::showdesk::draw_strip(cv, t, r, true, hov(*h), lay.flat, s);
             }
             _ => {}
         }
@@ -2726,6 +2843,12 @@ pub enum MenuAct {
     AppSettings,
     /// pin any program (a portable .exe) picked in Windows' file picker
     PinProgram,
+    /// single window preview menu actions
+    WinRestore,
+    WinMin,
+    WinMax,
+    WinOnTop(bool),
+    WinClose,
 }
 
 /// Menus of the bar itself: the language list, the empty bar, the clock.
@@ -2761,11 +2884,15 @@ pub fn bar_menu(kind: BarMenu, m: &Model) -> Vec<(String, u32, MenuAct)> {
             ("Pin a program…".into(), g::PIN, MenuAct::PinProgram),
             ("Rust Taskbar settings".into(), g::SETTINGS, MenuAct::BarSettings),
         ],
-        // only what people really use from Windows' Win+X list
+        // Windows Win+X list (useful system tools)
         BarMenu::Start => vec![
             ("Installed apps".into(), g::APPS, MenuAct::Uri("ms-settings:appsfeatures")),
+            ("Power Options".into(), g::POWER, MenuAct::Uri("ms-settings:powersleep")),
+            ("Event Viewer".into(), 0xE7BA, MenuAct::Run("eventvwr.msc", false)),
+            ("System".into(), 0xE770, MenuAct::Uri("ms-settings:about")),
             ("Device Manager".into(), 0xE772, MenuAct::Run("devmgmt.msc", false)),
             ("Network settings".into(), g::GLOBE, MenuAct::Uri("ms-settings:network")),
+            ("Disk Management".into(), 0xEDA2, MenuAct::Run("diskmgmt.msc", false)),
             ("Terminal".into(), 0xE756, MenuAct::Run("wt.exe", false)),
             ("Terminal (Admin)".into(), g::ADMIN, MenuAct::Run("wt.exe", true)),
             ("Task Manager".into(), 0xE9D9, MenuAct::TaskManager),
@@ -2888,6 +3015,7 @@ pub fn tip_text(m: &Model, hit: Hit, dock: &[DockItem]) -> Option<String> {
         Hit::Search => "Search".into(),
         // a folder shows its name under it: no tooltip
         Hit::Dock(d) => dock.get(d).filter(|x| x.windows.is_empty() && !x.folder)?.name.clone(),
+        Hit::DockOverflow => "More apps".into(),
         Hit::Lang => {
             let name = m.layouts.iter().find(|(_, l, _)| rtbcore::settings::lang_mark(*l) == st.kb_mark).map(|x| x.2.clone()).unwrap_or_else(|| st.kb_mark.clone());
             format!("{name}\nClick to switch the language")
@@ -2901,6 +3029,7 @@ pub fn tip_text(m: &Model, hit: Hit, dock: &[DockItem]) -> Option<String> {
             v.join("\n")
         }
         Hit::Clock => format!("{}\n{}", m.clock.gregorian_long, m.clock.jalali_long),
+        Hit::ShowDesktop => "Show desktop".into(),
         Hit::Meter => "Network, CPU and memory\nClick for Task Manager".into(),
         Hit::Tray => "Show hidden icons".into(),
         Hit::TrayPinned(idx) => {
@@ -2964,10 +3093,10 @@ pub fn draw_menu(cv: &Canvas, t: &Theme, m: &Model, rows: &[(String, u32, MenuAc
         if hover == Some(Hit::Menu(i)) {
             cv.fill_round(r, 10.0 * s, t.hover);
         }
-        let c = if matches!(act, MenuAct::CloseAll | MenuAct::DeleteWorkspace) { t.danger } else { t.text };
+        let c = if matches!(act, MenuAct::CloseAll | MenuAct::DeleteWorkspace | MenuAct::WinClose) { t.danger } else { t.text };
         let c = if *gl == g::CHECK { t.accent } else { c };
         cv.glyph(*gl, R::new(r.x + 10.0 * s, r.y, 22.0 * s, r.h), 15.0 * s, c);
-        let on = matches!(act, MenuAct::Startup(true) | MenuAct::OnTop(true));
+        let on = matches!(act, MenuAct::Startup(true) | MenuAct::OnTop(true) | MenuAct::WinOnTop(true));
         cv.text(label, R::new(r.x + 42.0 * s, r.y, r.w - 52.0 * s - if on { 24.0 * s } else { 0.0 }, r.h), fs, 500, Align::Left, c);
         // an on/off row that is on: a check at its end
         if on {

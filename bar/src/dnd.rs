@@ -30,11 +30,21 @@ thread_local! {
     static NO_OLE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// OLE on the UI thread (COM is already apartment-threaded there; drag and drop needs OleInitialize).
-pub fn init() {
-    unsafe {
-        let _ = OleInitialize(None);
+/// RAII guard for OLE on the UI thread (calls OleUninitialize on drop).
+pub struct OleGuard(bool);
+
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { OleUninitialize() };
+        }
     }
+}
+
+/// OLE on the UI thread (COM is already apartment-threaded there; drag and drop needs OleInitialize).
+pub fn init() -> OleGuard {
+    let ok = unsafe { OleInitialize(None).is_ok() };
+    OleGuard(ok)
 }
 
 /// A bar window takes drops.
@@ -42,6 +52,70 @@ pub fn register(h: HWND) {
     let t: IDropTarget = Target { hwnd: h.0 as isize, files: Cell::new(false) }.into();
     if unsafe { RegisterDragDrop(h, &t) }.is_ok() {
         TARGETS.with(|v| v.borrow_mut().push((h.0 as isize, t)));
+    }
+}
+
+/// A preview window takes file drops (hover activates the target window; drop hands files to that window's app).
+pub fn register_preview(h: HWND) {
+    let t: IDropTarget = PreviewTarget { hwnd: h.0 as isize, files: Cell::new(false) }.into();
+    if unsafe { RegisterDragDrop(h, &t) }.is_ok() {
+        TARGETS.with(|v| v.borrow_mut().push((h.0 as isize, t)));
+    }
+}
+
+/// Pure routing decision for an external file drop on the bar (never pins when dropped over a running app).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarDrop {
+    HandToApp(usize, usize),
+    Pin,
+    None,
+}
+
+pub fn classify_bar_drop(own_drag: bool, running_hit: Option<(usize, usize)>, has_pin_slot: bool) -> BarDrop {
+    if !own_drag {
+        if let Some((bar, i)) = running_hit {
+            return BarDrop::HandToApp(bar, i);
+        }
+    }
+    if has_pin_slot { BarDrop::Pin } else { BarDrop::None }
+}
+
+/// Hand dropped files to a running application executable off the UI thread (never blocks, never pins).
+fn hand_files_to_app(exe: String, paths: Vec<String>) {
+    if exe.is_empty() || paths.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new(&exe).args(&paths).spawn();
+    });
+}
+
+/// Reorder unpinned running dock items according to session order `run_order` (pinned items stay first).
+pub fn apply_run_order(dock: &mut [DockItem], order: &[String]) {
+    if order.is_empty() {
+        return;
+    }
+    let split = dock.iter().position(|d| !d.pinned).unwrap_or(dock.len());
+    let unpinned = &mut dock[split..];
+    unpinned.sort_by_key(|d| order.iter().position(|k| k == &d.key).unwrap_or(usize::MAX));
+}
+
+/// Move unpinned running dock item `key` to `target_key`'s slot in `order`.
+pub fn move_run_item(dock: &[DockItem], order: &mut Vec<String>, key: &str, target_key: &str) {
+    if key == target_key {
+        return;
+    }
+    // Seed order with all current unpinned keys so relative order stays stable
+    for d in dock.iter().filter(|d| !d.pinned) {
+        if !order.contains(&d.key) {
+            order.push(d.key.clone());
+        }
+    }
+    if let (Some(from), Some(to)) = (order.iter().position(|k| k == key), order.iter().position(|k| k == target_key)) {
+        if from != to {
+            let v = order.remove(from);
+            order.insert(to, v);
+        }
     }
 }
 
@@ -159,8 +233,24 @@ impl App {
         None
     }
 
-    /// Show (or take away) the drop mark. Returns whether the point takes a drop.
-    fn dnd_over(&mut self, h: HWND, sx: i32, sy: i32, carried: Option<&str>) -> bool {
+    /// Resolve executable path for a running dock item (app path or first running window's exe).
+    fn running_exe(&self, bar: usize, i: usize) -> Option<String> {
+        let d = self.bars.get(bar)?.dock.get(i)?;
+        if let Some(id) = &d.app_id {
+            if let Some(p) = self.m.apps.iter().find(|a| &a.id == id && !a.path.is_empty()).map(|a| a.path.clone()) {
+                return Some(p);
+            }
+            if let Some(p) = id.strip_prefix(PATH_PIN) {
+                return Some(p.to_string());
+            }
+        }
+        d.windows
+            .iter()
+            .find_map(|&hw| self.m.windows.iter().find(|w| w.hwnd == hw && !w.exe.is_empty()).map(|w| w.exe.clone()))
+    }
+
+    /// Show (or take away) the drop mark. Returns the DROPEFFECT to display.
+    fn dnd_over(&mut self, h: HWND, sx: i32, sy: i32, carried: Option<&str>) -> DROPEFFECT {
         // a drag at the apps island's handle brings the island out; the drag (or the pointer in it) keeps it out
         if let Some((bar, ox, oy)) = self.bar_of(h) {
             let mut p = POINT { x: sx, y: sy };
@@ -174,7 +264,7 @@ impl App {
             }
         }
         let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
-        // External file dragged over a running app: highlight that app and bring it forward after 550 ms
+        // External file dragged over a running app: highlight, hover raises it (550 ms), dropping hands files to it (never pins!)
         if carried.is_none() {
             if let Some(target) = self.dnd_running_dock(h, sx, sy) {
                 let changed = self.m.dnd_hover_dock != Some(target) || self.m.dock_drop.is_some();
@@ -188,7 +278,7 @@ impl App {
                 if changed {
                     self.paint_all();
                 }
-                return true;
+                return DROPEFFECT_COPY;
             }
         }
         let mut dirty = false;
@@ -208,7 +298,7 @@ impl App {
         if dirty {
             self.paint_all();
         }
-        place.is_some()
+        if place.is_some() { DROPEFFECT_LINK } else { DROPEFFECT_NONE }
     }
 
     fn dnd_leave(&mut self) {
@@ -225,28 +315,134 @@ impl App {
         }
     }
 
-    /// Dropped: pin `ids` at the place under the point.
-    fn dnd_drop(&mut self, h: HWND, sx: i32, sy: i32, ids: &[String], carried: Option<&str>) -> bool {
-        if self.m.dnd_hover_dock.take().is_some() {
+    /// Dropped on bar: hand files to a running app if dropped on one (never pinning!), else pin at the drop slot.
+    fn dnd_drop(&mut self, h: HWND, sx: i32, sy: i32, paths: &[String], carried: Option<&str>) -> DROPEFFECT {
+        let prev_hover = self.m.dnd_hover_dock.take();
+        if prev_hover.is_some() {
             let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
             unsafe {
                 let _ = KillTimer(Some(main), T_DND_HOVER);
             }
         }
+        let running_hit = if carried.is_none() { self.dnd_running_dock(h, sx, sy).or(prev_hover) } else { None };
         let place = self.dnd_place(h, sx, sy, carried);
         self.m.dock_drop = None;
-        let done = match place {
-            Some((_, before, _)) if !ids.is_empty() => {
-                insert_pins(&mut self.m.cfg.pins, ids, before.as_deref());
-                self.m.cfg.pins_set = true;
-                self.m.cfg.save();
-                true
+        let effect = match classify_bar_drop(carried.is_some(), running_hit, place.is_some()) {
+            BarDrop::HandToApp(bar, i) => {
+                // Raise the app window and pass the dropped files to it — never pin!
+                if let Some(hw) = self.bars.get(bar).and_then(|b| b.dock.get(i)).and_then(|d| d.windows.first().copied()) {
+                    let target = HWND(hw as *mut _);
+                    unsafe {
+                        if IsIconic(target).as_bool() {
+                            let _ = ShowWindowAsync(target, SW_RESTORE);
+                        }
+                        if !IsHungAppWindow(target).as_bool() {
+                            force_foreground(target);
+                        }
+                    }
+                }
+                if let Some(exe) = self.running_exe(bar, i) {
+                    hand_files_to_app(exe, paths.to_vec());
+                    DROPEFFECT_COPY
+                } else {
+                    DROPEFFECT_NONE
+                }
             }
-            _ => false,
+            BarDrop::Pin => {
+                let ids: Vec<String> = if carried.is_some() {
+                    paths.to_vec()
+                } else {
+                    paths.iter().map(|p| pin_for(p, &self.m.apps)).collect()
+                };
+                match place {
+                    Some((_, before, _)) if !ids.is_empty() => {
+                        insert_pins(&mut self.m.cfg.pins, &ids, before.as_deref());
+                        self.m.cfg.pins_set = true;
+                        self.m.cfg.save();
+                        DROPEFFECT_LINK
+                    }
+                    _ => DROPEFFECT_NONE,
+                }
+            }
+            BarDrop::None => DROPEFFECT_NONE,
         };
         start_anim();
         self.paint_all();
-        done
+        effect
+    }
+
+    /// External file drag over a preview window: highlight the hovered window card and raise it after 450 ms.
+    fn dnd_preview_over(&mut self, h: HWND, sx: i32, sy: i32) -> DROPEFFECT {
+        let Some(p) = self.panel.as_mut().filter(|p| p.surf.hwnd == h) else { return DROPEFFECT_NONE };
+        let PanelKind::Preview(dock_i) = p.kind else { return DROPEFFECT_NONE };
+        let bar = p.bar;
+        let mut pt = POINT { x: sx, y: sy };
+        unsafe {
+            let _ = ScreenToClient(h, &mut pt);
+        }
+        let (x, y) = (pt.x as f32 + p.rect.x, pt.y as f32 + p.rect.y);
+        let hit = p.hits.iter().find(|(r, hh)| matches!(hh, Hit::Thumb(_)) && r.has(x, y)).map(|(_, hh)| *hh);
+        let hw = hit.and_then(|hh| match hh {
+            Hit::Thumb(k) => self.bars.get(bar).and_then(|b| b.dock.get(dock_i)).and_then(|d| d.windows.get(k).copied()),
+            _ => None,
+        });
+        let changed = p.hover != hit;
+        p.hover = hit;
+        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        if self.m.dnd_hover_preview != hw {
+            self.m.dnd_hover_preview = hw;
+            unsafe {
+                if hw.is_some() {
+                    SetTimer(Some(main), T_DND_HOVER, 450, None);
+                } else {
+                    let _ = KillTimer(Some(main), T_DND_HOVER);
+                }
+            }
+        }
+        if changed {
+            self.paint_panel();
+        }
+        if hw.is_some() { DROPEFFECT_COPY } else { DROPEFFECT_NONE }
+    }
+
+    fn dnd_preview_leave(&mut self) {
+        if self.m.dnd_hover_preview.take().is_some() {
+            let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                let _ = KillTimer(Some(main), T_DND_HOVER);
+            }
+        }
+    }
+
+    /// External file dropped onto a preview card: raise that window and hand files to its app (never pins).
+    fn dnd_preview_drop(&mut self, h: HWND, sx: i32, sy: i32, paths: &[String]) -> DROPEFFECT {
+        let _ = self.dnd_preview_over(h, sx, sy);
+        let hw = self.m.dnd_hover_preview.take();
+        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        unsafe {
+            let _ = KillTimer(Some(main), T_DND_HOVER);
+        }
+        let Some(hw) = hw else { return DROPEFFECT_NONE };
+        let exe = self.m.windows.iter().find(|w| w.hwnd == hw && !w.exe.is_empty()).map(|w| w.exe.clone()).or_else(|| {
+            let (bar, i) = self.panel.as_ref().and_then(|p| match p.kind { PanelKind::Preview(i) => Some((p.bar, i)), _ => None })?;
+            self.running_exe(bar, i)
+        });
+        self.close_panel();
+        let target = HWND(hw as *mut _);
+        unsafe {
+            if IsIconic(target).as_bool() {
+                let _ = ShowWindowAsync(target, SW_RESTORE);
+            }
+            if !IsHungAppWindow(target).as_bool() {
+                force_foreground(target);
+            }
+        }
+        if let Some(exe) = exe {
+            hand_files_to_app(exe, paths.to_vec());
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        }
     }
 
     /// While a pinned icon is carried along the bar: has it left the island? Then the real drag takes over
@@ -273,9 +469,13 @@ impl Target {
     fn over(&self, pt: &POINTL, effect: *mut DROPEFFECT) {
         let own = OWN.with(|o| o.borrow().clone());
         let h = HWND(self.hwnd as *mut _);
-        let ok = self.files.get() && with_app(|a| a.dnd_over(h, pt.x, pt.y, own.as_deref())).unwrap_or(false);
+        let eff = if self.files.get() {
+            with_app(|a| a.dnd_over(h, pt.x, pt.y, own.as_deref())).unwrap_or(DROPEFFECT_NONE)
+        } else {
+            DROPEFFECT_NONE
+        };
         if !effect.is_null() {
-            unsafe { *effect = if ok { DROPEFFECT_LINK } else { DROPEFFECT_NONE } };
+            unsafe { *effect = eff };
         }
     }
 }
@@ -298,23 +498,64 @@ impl IDropTarget_Impl for Target_Impl {
     fn Drop(&self, data: Ref<'_, IDataObject>, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
         let h = HWND(self.hwnd as *mut _);
         let own = OWN.with(|o| o.borrow().clone());
-        let done = match &own {
+        let eff = match &own {
             // our own pin came back: it takes the new place
-            Some(id) => with_app(|a| a.dnd_drop(h, pt.x, pt.y, std::slice::from_ref(id), Some(id.as_str()))).unwrap_or(false),
+            Some(id) => with_app(|a| a.dnd_drop(h, pt.x, pt.y, std::slice::from_ref(id), Some(id.as_str()))).unwrap_or(DROPEFFECT_NONE),
             None => {
                 let paths = data.as_ref().map(paths_of).unwrap_or_default();
-                with_app(|a| {
-                    let ids: Vec<String> = paths.iter().map(|p| pin_for(p, &a.m.apps)).collect();
-                    a.dnd_drop(h, pt.x, pt.y, &ids, None)
-                })
-                .unwrap_or(false)
+                with_app(|a| a.dnd_drop(h, pt.x, pt.y, &paths, None)).unwrap_or(DROPEFFECT_NONE)
             }
         };
-        if own.is_some() && done {
+        if own.is_some() && eff != DROPEFFECT_NONE {
             CAME_BACK.set(true);
         }
         if !effect.is_null() {
-            unsafe { *effect = if done { DROPEFFECT_LINK } else { DROPEFFECT_NONE } };
+            unsafe { *effect = eff };
+        }
+        Ok(())
+    }
+}
+
+#[implement(IDropTarget)]
+struct PreviewTarget {
+    hwnd: isize,
+    files: Cell<bool>,
+}
+
+impl PreviewTarget {
+    fn over(&self, pt: &POINTL, effect: *mut DROPEFFECT) {
+        let h = HWND(self.hwnd as *mut _);
+        let eff = if self.files.get() {
+            with_app(|a| a.dnd_preview_over(h, pt.x, pt.y)).unwrap_or(DROPEFFECT_NONE)
+        } else {
+            DROPEFFECT_NONE
+        };
+        if !effect.is_null() {
+            unsafe { *effect = eff };
+        }
+    }
+}
+
+impl IDropTarget_Impl for PreviewTarget_Impl {
+    fn DragEnter(&self, data: Ref<'_, IDataObject>, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
+        self.files.set(data.as_ref().is_some_and(has_files));
+        self.over(pt, effect);
+        Ok(())
+    }
+    fn DragOver(&self, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
+        self.over(pt, effect);
+        Ok(())
+    }
+    fn DragLeave(&self) -> windows::core::Result<()> {
+        with_app(|a| a.dnd_preview_leave());
+        Ok(())
+    }
+    fn Drop(&self, data: Ref<'_, IDataObject>, _keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
+        let h = HWND(self.hwnd as *mut _);
+        let paths = data.as_ref().map(paths_of).unwrap_or_default();
+        let eff = with_app(|a| a.dnd_preview_drop(h, pt.x, pt.y, &paths)).unwrap_or(DROPEFFECT_NONE);
+        if !effect.is_null() {
+            unsafe { *effect = eff };
         }
         Ok(())
     }
@@ -367,6 +608,7 @@ fn drag_image(data: &IDataObject, id: &str, px: u32) {
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let Ok(bmp) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { return };
         if bits.is_null() {
+            let _ = DeleteObject(bmp.into());
             return;
         }
         let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (img.w * img.h * 4) as usize);
@@ -645,5 +887,28 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn running_app_drop_hands_to_app_and_never_pins() {
+        // External file over a running app -> HandToApp (even if a pin slot also matched)
+        assert_eq!(classify_bar_drop(false, Some((0, 2)), true), BarDrop::HandToApp(0, 2));
+        // Own pin drag back onto the bar -> Pin (reorder)
+        assert_eq!(classify_bar_drop(true, Some((0, 2)), true), BarDrop::Pin);
+        // External file between pins (not over running app) -> Pin
+        assert_eq!(classify_bar_drop(false, None, true), BarDrop::Pin);
+        // External file outside island -> None
+        assert_eq!(classify_bar_drop(false, None, false), BarDrop::None);
+    }
+
+    #[test]
+    fn unpinned_running_apps_can_be_reordered() {
+        let mk = |k: &str, pinned: bool| DockItem { key: k.into(), name: k.into(), pinned, ..Default::default() };
+        let mut items = vec![mk("p1", true), mk("p2", true), mk("r1", false), mk("r2", false), mk("r3", false)];
+        let mut order = vec![];
+        move_run_item(&items, &mut order, "r3", "r1");
+        apply_run_order(&mut items, &order);
+        let keys: Vec<&str> = items.iter().map(|d| d.key.as_str()).collect();
+        assert_eq!(keys, vec!["p1", "p2", "r3", "r1", "r2"]);
     }
 }
