@@ -9,7 +9,7 @@
 use crate::util::*;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::UI::Accessibility::*;
@@ -289,6 +289,11 @@ struct Tracker {
     shell_msg: u32,
     hooks: Vec<HWINEVENTHOOK>,
     shell_wnd: HWND,
+    /// changes that came while the callback ran, in order
+    queue: VecDeque<Change>,
+    busy: bool,
+    /// windows whose flashing Windows took back, and when (a blinking one is lit again within half a second)
+    calm: HashMap<isize, std::time::Instant>,
 }
 
 thread_local! {
@@ -296,15 +301,38 @@ thread_local! {
 }
 
 fn emit(c: Change) {
-    // the callback runs outside the borrow so it may read `windows()`
-    let cb = TRACKER.with(|t| t.borrow_mut().as_mut().map(|t| std::mem::replace(&mut t.cb, Box::new(|_| {}))));
-    if let Some(mut cb) = cb {
-        cb(&c);
-        TRACKER.with(|t| {
-            if let Some(t) = t.borrow_mut().as_mut() {
-                t.cb = cb;
-            }
-        });
+    /// Puts the callback back, also when it panics.
+    struct Back(Option<Box<dyn FnMut(&Change)>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let cb = self.0.take();
+            TRACKER.with(|t| {
+                if let Some(t) = t.borrow_mut().as_mut() {
+                    if let Some(cb) = cb {
+                        t.cb = cb;
+                    }
+                    t.busy = false;
+                }
+            });
+        }
+    }
+    // the callback runs outside the borrow so it may read `windows()`; a change that comes while it runs waits
+    let cb = TRACKER.with(|t| {
+        let mut b = t.borrow_mut();
+        let t = b.as_mut()?;
+        t.queue.push_back(c);
+        if t.busy {
+            return None;
+        }
+        t.busy = true;
+        Some(std::mem::replace(&mut t.cb, Box::new(|_| {})))
+    });
+    let Some(cb) = cb else { return };
+    let mut back = Back(Some(cb));
+    while let Some(c) = TRACKER.with(|t| t.borrow_mut().as_mut().and_then(|t| t.queue.pop_front())) {
+        if let Some(cb) = back.0.as_mut() {
+            cb(&c);
+        }
     }
 }
 
@@ -331,6 +359,18 @@ fn recheck(h: HWND) {
                 }
             });
             emit(Change::Removed(key));
+        }
+        // a Store app's frame came before its app: it was taken for the frame host; the app is there now
+        (Some(old), true) if old.class == "ApplicationFrameWindow" && old.exe.to_lowercase().ends_with("applicationframehost.exe") && frame_child_pid(h, old.pid).is_some() => {
+            let w = WinInfo { attention: old.attention, ..info(h, old.seq) };
+            if w.group != old.group || w.title != old.title || w.minimized != old.minimized || w.maximized != old.maximized || w.monitor != old.monitor {
+                TRACKER.with(|t| {
+                    if let Some(t) = t.borrow_mut().as_mut() {
+                        t.wins.insert(key, w.clone());
+                    }
+                });
+                emit(Change::Updated(w));
+            }
         }
         (Some(old), true) => {
             let title = window_text(h);
@@ -595,10 +635,26 @@ unsafe extern "system" fn shell_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             return LRESULT(0);
         }
         match code {
-            0x8006 => set_attention(target, true), // HSHELL_FLASH
+            0x8006 => {
+                // HSHELL_FLASH
+                TRACKER.with(|t| {
+                    if let Some(t) = t.borrow_mut().as_mut() {
+                        t.calm.remove(&target);
+                    }
+                });
+                set_attention(target, true)
+            }
             4 | 0x8004 => set_attention(target, false), // HSHELL_WINDOWACTIVATED / RUDEAPPACTIVATED
             6 => {
-                // HSHELL_REDRAW: title OR dynamic window icon (WM_SETICON) changed
+                // HSHELL_REDRAW: title OR dynamic window icon (WM_SETICON) changed, or the window stopped flashing
+                // (the same title as before; `resync` ends it when no new flash comes)
+                TRACKER.with(|t| {
+                    if let Some(t) = t.borrow_mut().as_mut() {
+                        if t.wins.get(&target).is_some_and(|w| w.attention && w.title == window_text(HWND(target as *mut _))) {
+                            t.calm.insert(target, std::time::Instant::now());
+                        }
+                    }
+                });
                 recheck(HWND(target as *mut _));
                 if let Some(w) = TRACKER.with(|t| t.borrow().as_ref().and_then(|t| t.wins.get(&target).cloned())) {
                     emit(Change::Updated(w));
@@ -627,7 +683,7 @@ pub fn start(cb: impl FnMut(&Change) + 'static) -> Res<()> {
         RegisterClassW(&wc);
         let shell_wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls, cls, WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?;
         let shell_msg = RegisterWindowMessageW(windows::core::w!("SHELLHOOK"));
-        TRACKER.with(|t| *t.borrow_mut() = Some(Tracker { wins: HashMap::new(), next_seq: 0, cb: Box::new(cb), shell_msg, hooks: vec![], shell_wnd }));
+        TRACKER.with(|t| *t.borrow_mut() = Some(Tracker { wins: HashMap::new(), next_seq: 0, cb: Box::new(cb), shell_msg, hooks: vec![], shell_wnd, queue: VecDeque::new(), busy: false, calm: HashMap::new() }));
         let _ = RegisterShellHookWindow(shell_wnd);
         SHELL_WND.store(shell_wnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -674,6 +730,17 @@ pub fn resync() {
     let known: Vec<isize> = TRACKER.with(|t| t.borrow().as_ref().map(|t| t.wins.keys().copied().collect()).unwrap_or_default());
     for k in known {
         recheck(HWND(k as *mut _));
+    }
+    // a flash that Windows ended over a second ago
+    let over: Vec<isize> = TRACKER.with(|t| {
+        let mut b = t.borrow_mut();
+        let Some(t) = b.as_mut() else { return vec![] };
+        let v: Vec<isize> = t.calm.iter().filter(|x| x.1.elapsed().as_millis() > 1200).map(|x| *x.0).collect();
+        t.calm.retain(|k, _| !v.contains(k));
+        v
+    });
+    for k in over {
+        set_attention(k, false);
     }
     // only the handles: reading every window's details (property store, process, path) each second was wasted
     // work, since only a missed window needs them

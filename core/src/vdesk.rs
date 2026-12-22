@@ -244,13 +244,21 @@ thread_local! {
 pub fn on_current(hwnd: isize) -> bool {
     VDM.with(|v| {
         let mut v = v.borrow_mut();
-        if v.mgr.is_none() {
-            v.mgr = unsafe { CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL) }.ok();
+        // twice at most: a manager from before an Explorer restart answers only errors and is made again
+        for _ in 0..2 {
+            if v.mgr.is_none() {
+                v.mgr = unsafe { CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL) }.ok();
+            }
+            let Some(m) = &v.mgr else { return true };
+            match unsafe { m.IsWindowOnCurrentVirtualDesktop(HWND(hwnd as *mut _)) } {
+                Ok(b) => return b.as_bool(),
+                // RPC_E_DISCONNECTED, CO_E_OBJNOTCONNECTED, RPC_E_SERVER_DIED(_DNE), RPC_S_SERVER_UNAVAILABLE,
+                // RPC_S_CALL_FAILED: the other side is gone. Anything else is about this window only
+                Err(e) if matches!(e.code().0 as u32, 0x8001_0108 | 0x8004_01FD | 0x8001_0007 | 0x8001_0012 | 0x8007_06BA | 0x8007_06BE) => v.mgr = None,
+                Err(_) => return true,
+            }
         }
-        match &v.mgr {
-            Some(m) => unsafe { m.IsWindowOnCurrentVirtualDesktop(HWND(hwnd as *mut _)) }.map(|b| b.as_bool()).unwrap_or(true),
-            None => true,
-        }
+        true
     })
 }
 

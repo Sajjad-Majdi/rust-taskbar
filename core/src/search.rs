@@ -218,7 +218,7 @@ pub fn split_filter(q: &str) -> (Option<usize>, String) {
 /// The one filter a started word (":se") can become, as (where the word starts in `q` in bytes, the whole filter).
 fn filter_started(q: &str) -> Option<(usize, &'static str)> {
     let trimmed = q.trim_end();
-    let start = trimmed.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0);
+    let start = trimmed.char_indices().rev().find(|(_, c)| c.is_whitespace()).map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
     let mut cands = vec![];
     // the last word, only while it is being typed (no space after it)
     if trimmed.len() == q.len() {
@@ -266,7 +266,7 @@ pub fn search_files(q: &str, max: u32) -> Result<(u32, Vec<Hit>), String> {
     }
     // system, build and program folders are left out by Everything itself (a build folder can hold thousands of
     // newer matches); what slips through is dropped after
-    let q = format!("{terms} {JUNK_TERMS}");
+    let q = format!("<{terms}> {JUNK_TERMS}");
     let r = query(&q, max * 8, REQ_NAME | REQ_PATH | REQ_MODIFIED, SORT_DATE_MODIFIED_DESC, false, Duration::from_millis(1500))?;
     let mut hits: Vec<Hit> = r
         .items

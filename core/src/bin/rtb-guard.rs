@@ -7,6 +7,8 @@
 use rtbcore::taskbar;
 
 fn main() {
+    // the saved monitor rectangles are real pixels: this process must read them the same way
+    rtbcore::util::dpi_aware();
     let a: Vec<String> = std::env::args().skip(1).collect();
     let val = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
     if let Some(d) = val("--data") {

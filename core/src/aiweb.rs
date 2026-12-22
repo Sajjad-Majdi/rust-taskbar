@@ -255,9 +255,12 @@ impl Drop for Handles {
     }
 }
 
+pub(crate) const UNREACHABLE: &str = "cannot reach the AI (check the internet, VPN or proxy)";
+/// No answer of ours is larger (a 4K picture as text is about 40 MB).
+const MAX_BODY: usize = 128 * 1024 * 1024;
+
 /// One HTTPS request: (status, body). `headers` are "Name: value\r\n" lines; `agent` is the User-Agent.
 pub fn http(method: &str, url: &str, headers: &str, body: &str, agent: &str, timeout_ms: i32) -> Res<(u32, Vec<u8>)> {
-    const UNREACHABLE: &str = "cannot reach the AI (check the internet, VPN or proxy)";
     unsafe {
         let wurl = wide(url);
         let mut host = [0u16; 256];
@@ -276,7 +279,8 @@ pub fn http(method: &str, url: &str, headers: &str, body: &str, agent: &str, tim
         WinHttpCrackUrl(&wurl[..wurl.len() - 1], 0, &mut uc).map_err(|e| e.message())?;
         let full_path = wide(&format!("{}{}", from_wide(&path), from_wide(&extra)));
         let wagent = wide(agent);
-        let env_proxy = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")).ok().map(|p| {
+        // a variable that is there but empty means no proxy
+        let env_proxy = ["HTTPS_PROXY", "https_proxy"].iter().find_map(|k| std::env::var(k).ok().filter(|p| !p.trim().is_empty())).map(|p| {
             let p = p.trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/');
             wide(p.rsplit('@').next().unwrap_or(p))
         });
@@ -312,12 +316,22 @@ pub fn http(method: &str, url: &str, headers: &str, body: &str, agent: &str, tim
         let mut out = vec![];
         loop {
             let mut avail = 0u32;
-            if WinHttpQueryDataAvailable(r, &mut avail).is_err() || avail == 0 {
+            // a transfer that breaks off is an error, never a short answer
+            if WinHttpQueryDataAvailable(r, &mut avail).is_err() {
+                return Err(UNREACHABLE.into());
+            }
+            if avail == 0 {
                 break;
+            }
+            if out.len() + avail as usize > MAX_BODY {
+                return Err("the answer is too large".into());
             }
             let mut chunk = vec![0u8; avail as usize];
             let mut got = 0u32;
             if WinHttpReadData(r, chunk.as_mut_ptr() as *mut _, avail, &mut got).is_err() {
+                return Err(UNREACHABLE.into());
+            }
+            if got == 0 {
                 break;
             }
             out.extend_from_slice(&chunk[..got as usize]);

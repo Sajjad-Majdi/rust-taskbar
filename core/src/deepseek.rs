@@ -132,6 +132,10 @@ pub fn pow_header(ch: &Value) -> Res<String> {
     let (challenge, salt, signature) = (s("challenge")?, s("salt")?, s("signature")?);
     let expire = ch["expire_at"].as_i64().ok_or("DeepSeek challenge without expire_at")?;
     let difficulty = ch["difficulty"].as_u64().unwrap_or(144_000);
+    // the site asks for about 144 000 tries; a wrong number must not keep the PC busy for hours
+    if difficulty > 5_000_000 {
+        return Err("DeepSeek asks for too much work".into());
+    }
     let target = ch["target_path"].as_str().unwrap_or("/api/v0/chat/completion");
     let n = solve(&challenge, &salt, expire, difficulty).ok_or("DeepSeek's check could not be solved")?;
     let v = json!({"algorithm": algo, "challenge": challenge, "salt": salt, "answer": n, "signature": signature, "target_path": target});
@@ -147,20 +151,32 @@ pub fn pow_header(ch: &Value) -> Res<String> {
 pub fn parse_sse(body: &str) -> String {
     let mut out = String::new();
     let mut path = String::from("response/content");
+    // the answer's parts so far: is each one thinking text (its later pieces name only its place)
+    let mut think: Vec<bool> = vec![];
     let text_path = |p: &str| p == "response/content" || (p.ends_with("/content") && !p.contains("thinking"));
-    let take = |v: &Value, p: &str, out: &mut String| {
+    let part = |f: &Value, think: &mut Vec<bool>, out: &mut String| {
+        let th = f["type"].as_str().unwrap_or("RESPONSE").eq_ignore_ascii_case("THINK");
+        think.push(th);
+        if let (false, Some(c)) = (th, f["content"].as_str()) {
+            out.push_str(c);
+        }
+    };
+    let take = |v: &Value, p: &str, think: &mut Vec<bool>, out: &mut String| {
         match v {
-            Value::String(t) if text_path(p) => out.push_str(t),
+            Value::String(t) if text_path(p) => {
+                // "response/fragments/-1/content": a piece of that part
+                let k = p.split("fragments/").nth(1).and_then(|r| r.split('/').next()).and_then(|n| n.parse::<i64>().ok());
+                let i = k.map(|k| if k < 0 { think.len() as i64 + k } else { k });
+                if !i.and_then(|i| think.get(i.max(0) as usize)).copied().unwrap_or(false) {
+                    out.push_str(t);
+                }
+            }
             Value::Object(_) => {
                 let r = if v.get("response").is_some() { &v["response"] } else { v };
                 if let Some(fr) = r["fragments"].as_array() {
+                    think.clear();
                     for f in fr {
-                        let ty = f["type"].as_str().unwrap_or("RESPONSE");
-                        if !ty.eq_ignore_ascii_case("THINK") {
-                            if let Some(c) = f["content"].as_str() {
-                                out.push_str(c);
-                            }
-                        }
+                        part(f, think, out);
                     }
                 } else if let Some(c) = r["content"].as_str() {
                     out.push_str(c);
@@ -176,14 +192,23 @@ pub fn parse_sse(body: &str) -> String {
             path = p.to_string();
         }
         match &e["v"] {
+            // new parts at the end of the list
+            Value::Array(items) if path.ends_with("fragments") => {
+                for f in items {
+                    part(f, &mut think, &mut out);
+                }
+            }
             // a batch of changes: each with its own path
             Value::Array(items) => {
                 for it in items {
                     let p = it["p"].as_str().map(|p| if p.starts_with("response") { p.to_string() } else { format!("response/{p}") }).unwrap_or_else(|| path.clone());
-                    take(&it["v"], &p, &mut out);
+                    match &it["v"] {
+                        Value::Array(fr) if p.ends_with("fragments") => fr.iter().for_each(|f| part(f, &mut think, &mut out)),
+                        v => take(v, &p, &mut think, &mut out),
+                    }
                 }
             }
-            v => take(v, &path, &mut out),
+            v => take(v, &path, &mut think, &mut out),
         }
     }
     out

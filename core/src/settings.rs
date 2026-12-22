@@ -282,17 +282,30 @@ pub fn set_power_plan(guid_or_name: &str, mode: Mode) -> Res<Value> {
 // ---------------------------------------------------------------------------------------------------------------
 // keyboard language (the فا / ENG mark)
 
-/// Language of the foreground window's keyboard layout: (LANGID, mark "فا" / "ENG" / short code).
-pub fn keyboard_language() -> (u16, String) {
+/// The layout in use where the user types: the focused child's thread (a Store app or a console lives in a frame
+/// of another process, whose own layout says nothing), else the front window's.
+fn layout_in_front() -> isize {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
     use windows::Win32::UI::WindowsAndMessaging::*;
     unsafe {
         let fg = GetForegroundWindow();
         let tid = if fg.is_invalid() { 0 } else { GetWindowThreadProcessId(fg, None) };
-        let hkl = GetKeyboardLayout(tid);
-        let lang = (hkl.0 as usize & 0xFFFF) as u16;
-        (lang, lang_mark(lang))
+        let mut gi = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if tid != 0 && GetGUIThreadInfo(tid, &mut gi).is_ok() && !gi.hwndFocus.is_invalid() {
+            let t2 = GetWindowThreadProcessId(gi.hwndFocus, None);
+            let h = GetKeyboardLayout(t2).0 as isize;
+            if t2 != 0 && h != 0 {
+                return h;
+            }
+        }
+        GetKeyboardLayout(tid).0 as isize
     }
+}
+
+/// Language of the foreground window's keyboard layout: (LANGID, mark "فا" / "ENG" / short code).
+pub fn keyboard_language() -> (u16, String) {
+    let lang = (layout_in_front() as usize & 0xFFFF) as u16;
+    (lang, lang_mark(lang))
 }
 
 pub fn lang_mark(lang: u16) -> String {
@@ -303,7 +316,14 @@ pub fn lang_mark(lang: u16) -> String {
         0x07 => "DEU".into(),
         0x0C => "FRA".into(),
         0x1F => "TUR".into(),
-        _ => format!("{:04X}", lang),
+        _ => {
+            // Windows' own three letters ("ESN", "RUS"); the number only for a language it does not know
+            use windows::Win32::Globalization::*;
+            let mut loc = [0u16; 85];
+            let mut name = [0u16; 16];
+            let got = unsafe { LCIDToLocaleName(lang as u32, Some(&mut loc), 0) } > 0 && unsafe { GetLocaleInfoEx(PCWSTR(loc.as_ptr()), LOCALE_SABBREVLANGNAME, Some(&mut name)) } > 1;
+            if got { from_wide(&name).to_uppercase() } else { format!("{lang:04X}") }
+        }
     }
 }
 
@@ -358,11 +378,13 @@ pub fn next_keyboard_language(mode: Mode) -> Res<Value> {
     let (cur, mark) = keyboard_language();
     let mut v = vec![HKL::default(); 16];
     let n = unsafe { GetKeyboardLayoutList(Some(&mut v)) } as usize;
-    let list = &v[..n];
+    let list = &v[..n.min(16)];
     if list.len() < 2 {
         return Err("only one keyboard layout is installed".into());
     }
-    let i = list.iter().position(|h| (h.0 as usize & 0xFFFF) as u16 == cur).unwrap_or(0);
+    // the layout itself first: two layouts of one language would otherwise be left and entered forever
+    let now = layout_in_front();
+    let i = list.iter().position(|h| h.0 as isize == now).or_else(|| list.iter().position(|h| (h.0 as usize & 0xFFFF) as u16 == cur)).unwrap_or(0);
     let next = list[(i + 1) % list.len()];
     let next_mark = lang_mark((next.0 as usize & 0xFFFF) as u16);
     if mode == Mode::DryRun {

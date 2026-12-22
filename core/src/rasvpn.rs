@@ -21,7 +21,8 @@ struct RasEntryNameW {
     sz_phonebook_path: [u16; 261],
 }
 
-#[repr(C)]
+/// ras.h packs its structures to 4 bytes
+#[repr(C, packed(4))]
 #[derive(Clone, Copy)]
 struct RasConnW {
     dw_size: u32,

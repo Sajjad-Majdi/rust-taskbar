@@ -74,7 +74,7 @@ fn jdn_to_hijri(jdn: i64) -> (i64, i64, i64) {
 fn hijri_jdn(jdn: i64) -> (i64, i64, i64) {
     let h = jdn_to_hijri(jdn + shift_for(jdn));
     if jdn_to_hijri(jdn - 1 + shift_for(jdn - 1)) == h {
-        (h.0, h.1, h.2 + 1)
+        (h.0, h.1, (h.2 + 1).min(30))
     } else {
         h
     }

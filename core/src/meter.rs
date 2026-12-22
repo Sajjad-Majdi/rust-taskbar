@@ -88,6 +88,10 @@ impl Gpu {
             let items = std::slice::from_raw_parts(buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W, count as usize);
             let mut by: HashMap<String, f64> = HashMap::new();
             for it in items {
+                // PDH_CSTATUS_VALID_DATA / NEW_DATA: a counter without a value yet holds garbage
+                if it.FmtValue.CStatus > 1 {
+                    continue;
+                }
                 let name = it.szName.to_string().unwrap_or_default();
                 let luid = name.find("luid_").map(|i| name[i..].split("_phys").next().unwrap_or("").to_string()).unwrap_or_default();
                 let ty = name.rsplit("engtype_").next().unwrap_or("").to_string();
@@ -109,7 +113,8 @@ impl Drop for Gpu {
 pub struct Meter {
     last: Option<Instant>,
     cpu_prev: Option<(u64, u64)>,
-    net_prev: Option<(u64, u64)>,
+    /// per network adapter (its LUID): one that comes back brings its whole history, which is no traffic of now
+    net_prev: HashMap<u64, (u64, u64)>,
     gpu: Option<Gpu>,
     gpu_tried: bool,
     pub sample: Sample,
@@ -123,7 +128,7 @@ impl Default for Meter {
 
 impl Meter {
     pub fn new() -> Meter {
-        Meter { last: None, cpu_prev: None, net_prev: None, gpu: None, gpu_tried: false, sample: Sample::default() }
+        Meter { last: None, cpu_prev: None, net_prev: HashMap::new(), gpu: None, gpu_tried: false, sample: Sample::default() }
     }
 
     /// Take a new sample (rates are over the time since the last call; the first call gives 0 rates).
@@ -152,19 +157,24 @@ impl Meter {
             if GetIfTable2(&mut table).is_ok() {
                 let t = &*table;
                 let (mut inb, mut outb) = (0u64, 0u64);
+                let mut now_by: HashMap<u64, (u64, u64)> = HashMap::new();
                 for r in std::slice::from_raw_parts(t.Table.as_ptr(), t.NumEntries as usize) {
                     let hw = r.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
                     if hw && r.OperStatus.0 == 1 && (r.Type == 6 || r.Type == 71) {
-                        inb += r.InOctets;
-                        outb += r.OutOctets;
+                        let id = r.InterfaceLuid.Value;
+                        if let Some((pi, po)) = self.net_prev.get(&id) {
+                            inb += r.InOctets.saturating_sub(*pi);
+                            outb += r.OutOctets.saturating_sub(*po);
+                        }
+                        now_by.insert(id, (r.InOctets, r.OutOctets));
                     }
                 }
                 FreeMibTable(table as *const _);
-                if let (Some((pi, po)), true) = (self.net_prev, dt > 0.0) {
-                    s.down = inb.saturating_sub(pi) as f64 / dt;
-                    s.up = outb.saturating_sub(po) as f64 / dt;
+                if dt > 0.0 {
+                    s.down = inb as f64 / dt;
+                    s.up = outb as f64 / dt;
                 }
-                self.net_prev = Some((inb, outb));
+                self.net_prev = now_by;
             }
         }
         if want_gpu {

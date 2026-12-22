@@ -42,9 +42,14 @@ pub fn data_dir() -> PathBuf {
 
 /// Write a file through a temp file + rename, so a crash never leaves half a file.
 pub fn write_atomic(path: &std::path::Path, data: &[u8]) -> Res<()> {
-    let tmp = path.with_extension("tmp");
+    // its own temp name for every write: the bar, the guard and rtb.exe may write the same file at the same moment
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::write(&tmp, data).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {}: {e}", path.display())
+    })
 }
 
 /// COM on this thread for the life of the guard (apartment-threaded; WinRT calls work too).

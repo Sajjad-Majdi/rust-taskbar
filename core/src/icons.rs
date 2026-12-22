@@ -61,9 +61,11 @@ impl Image {
 /// The icon a window shows: WM_GETICON (answered within 100 ms or skipped), then the class icon, then the exe's.
 pub fn window_icon(h: HWND) -> Option<HICON> {
     unsafe {
+        // apps that know several sizes give the one for this screen
+        let dpi = LPARAM(windows::Win32::UI::HiDpi::GetDpiForWindow(h) as isize);
         for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
             let mut r = 0usize;
-            if SendMessageTimeoutW(h, WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, Some(&mut r)).0 != 0 && r != 0 {
+            if SendMessageTimeoutW(h, WM_GETICON, WPARAM(kind as usize), dpi, SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, Some(&mut r)).0 != 0 && r != 0 {
                 return Some(HICON(r as *mut _));
             }
         }
@@ -88,15 +90,16 @@ pub fn dynamic_window_icon(h: HWND) -> Option<isize> {
         if class_name(h) == "ApplicationFrameWindow" {
             return None;
         }
+        let dpi = LPARAM(windows::Win32::UI::HiDpi::GetDpiForWindow(h) as isize);
         let mut big = 0usize;
-        if SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, Some(&mut big)).0 != 0 && big != 0 {
+        if SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_BIG as usize), dpi, SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, Some(&mut big)).0 != 0 && big != 0 {
             let cls_big = GetClassLongPtrW(h, GCLP_HICON);
             if big != cls_big {
                 return Some(big as isize);
             }
         }
         let mut sm = 0usize;
-        if SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_SMALL as usize), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, Some(&mut sm)).0 != 0 && sm != 0 {
+        if SendMessageTimeoutW(h, WM_GETICON, WPARAM(ICON_SMALL as usize), dpi, SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, Some(&mut sm)).0 != 0 && sm != 0 {
             let cls_sm = GetClassLongPtrW(h, GCLP_HICONSM);
             if sm != cls_sm {
                 return Some(sm as isize);
@@ -122,6 +125,12 @@ fn dib(dc: HDC, w: i32, h: i32) -> Option<(HBITMAP, *mut u8)> {
     };
     let mut bits = std::ptr::null_mut();
     let bmp = unsafe { CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
+    if bits.is_null() {
+        unsafe {
+            let _ = DeleteObject(bmp.into());
+        }
+        return None;
+    }
     Some((bmp, bits as *mut u8))
 }
 
@@ -134,7 +143,10 @@ pub fn hicon_to_image(icon: HICON, size: u32) -> Option<Image> {
         let dc = CreateCompatibleDC(None);
         let mut out = vec![];
         for bg in [0u8, 255u8] {
-            let (bmp, bits) = dib(dc, s, s)?;
+            let Some((bmp, bits)) = dib(dc, s, s) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
             let old = SelectObject(dc, bmp.into());
             std::ptr::write_bytes(bits, bg, n);
             let _ = DrawIconEx(dc, 0, 0, icon, s, s, 0, None, DI_NORMAL);

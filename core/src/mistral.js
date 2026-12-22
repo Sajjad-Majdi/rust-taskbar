@@ -1,5 +1,5 @@
-// Le Chat's own calls, run inside its page by the hidden browser (src/mistral.rs puts the prompt in place of
-// __PROMPT__). A new chat each time: POST /api/chat (mode "create") streams back lines "<n>:<json>" whose
+// Le Chat's own calls, run inside its page by the hidden browser (src/mistral.rs puts the prompt in place of the
+// mark below). A new chat each time: POST /api/chat (mode "create") streams back lines "<n>:<json>" whose
 // {"json": {"type": "message", "patches": [...]}} patch the assistant message (replace / add / append / remove at
 // a JSON pointer); the answer is the text of its contentChunks. Then the chat is deleted again (tRPC chat.delete),
 // so the user's chat list stays clean. Returns {text} or {error, status}.

@@ -64,8 +64,8 @@ const EN_DAYS_LONG: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "
 pub fn calendar_for(gy: i64, gm: i64, gd: i64) -> Answer {
     let (jy, jm, jd) = datetime::to_jalali(gy, gm, gd).unwrap_or((0, 1, 1));
     let wd = datetime::weekday(gy, gm, gd);
-    let title = format!("{} {}", datetime::FA_WEEKDAYS[wd], cal::fa_digits(&format!("{jd} {} {jy}", cal::JALALI_MONTHS[(jm - 1) as usize])));
-    let sub = format!("{}, {gd} {} {gy}", EN_DAYS_LONG[wd], EN_MONTHS_LONG[(gm - 1) as usize]);
+    let title = format!("{} {}", datetime::FA_WEEKDAYS[wd], cal::fa_digits(&format!("{jd} {} {jy}", cal::JALALI_MONTHS[(jm - 1).clamp(0, 11) as usize])));
+    let sub = format!("{}, {gd} {} {gy}", EN_DAYS_LONG[wd], EN_MONTHS_LONG[(gm - 1).clamp(0, 11) as usize]);
     let (hy, hm, hd) = cal::hijri(gy, gm, gd);
     let hijri = cal::fa_digits(&format!("{hd} {} {hy}", cal::HIJRI_MONTHS[(hm - 1).clamp(0, 11) as usize]));
     // the official calendar cached by the calendar page (bahesab / time.ir), else the built-in table

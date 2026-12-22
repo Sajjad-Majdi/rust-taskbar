@@ -126,7 +126,7 @@ pub const TOPICS: &[(&str, &[&str])] = &[
             "x:telegram.exe", "i:Telegram.TelegramDesktop", "Telegram", "Telegram Desktop", "Telegram Web", "Unigram", "AyuGram", "64Gram", "Kotatogram",
             "Nekogram", "WhatsApp", "i:5319275A.WhatsAppDesktop", "x:whatsapp.exe", "WhatsApp Web", "Discord", "x:discord.exe", "Vesktop", "Microsoft Teams",
             "i:MSTeams", "Teams", "Zoom", "Zoom Workplace", "x:zoom.exe", "Skype", "Slack", "x:slack.exe", "Signal", "Viber", "Messenger", "Facebook",
-            "Instagram", "X", "Twitter", "Threads", "TikTok", "Reddit", "LinkedIn", "Pinterest", "LINE", "WeChat", "QQ", "KakaoTalk", "Element", "Session",
+            "Instagram", "=X", "Twitter", "Threads", "TikTok", "Reddit", "LinkedIn", "Pinterest", "LINE", "WeChat", "QQ", "KakaoTalk", "Element", "Session",
             "Threema", "Wire", "Mattermost", "Rocket.Chat", "Zalo", "Webex", "Cisco Webex Meetings", "Google Meet", "Google Chat", "GoTo Meeting", "Jitsi Meet",
             "TeamSpeak", "Mumble", "Guilded", "Bale", "Bale Web", "Eitaa", "Eitaa Web", "Rubika", "Rubika Web", "Soroush", "Soroush Plus", "Splus", "iGap", "Gap",
             "Phone Link", "i:Microsoft.YourPhone", "Snapchat", "Beeper", "Franz", "Rambox", "Ferdium",

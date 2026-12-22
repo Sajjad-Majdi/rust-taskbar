@@ -146,12 +146,12 @@ pub fn recently_installed(apps: &[App], n: usize) -> Vec<(String, u64)> {
     // shortcuts by name (the AppsFolder name of a desktop app is its shortcut's name)
     let mut stack: Vec<std::path::PathBuf> = ["APPDATA", "ProgramData"].iter().filter_map(|v| std::env::var(v).ok()).map(|b| std::path::Path::new(&b).join(r"Microsoft\Windows\Start Menu\Programs")).collect();
     let mut seen = 0;
-    while let Some(d) = stack.pop() {
+    'walk: while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             seen += 1;
             if seen > 5000 {
-                break;
+                break 'walk;
             }
             let p = e.path();
             if p.is_dir() {
@@ -355,7 +355,7 @@ fn split_command(c: &str) -> (String, String) {
         }
     }
     // an unquoted path with spaces: up to ".exe"
-    if let Some(p) = c.to_lowercase().find(".exe") {
+    if let Some(p) = c.to_ascii_lowercase().find(".exe") {
         return (c[..p + 4].to_string(), c[p + 4..].trim().to_string());
     }
     match c.split_once(' ') {

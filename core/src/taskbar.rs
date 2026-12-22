@@ -145,11 +145,49 @@ impl State {
     }
 }
 
-/// Update one field of the state file under a lock (owner and guard both write it).
+/// One change of the state file at a time in this process.
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 
+/// The state file under a lock: this process' threads, and the other processes that write it (bar, guard, rtb.exe).
+struct StateLock {
+    _here: std::sync::MutexGuard<'static, ()>,
+    all: HANDLE,
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        if !self.all.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::System::Threading::ReleaseMutex(self.all);
+                let _ = CloseHandle(self.all);
+            }
+        }
+    }
+}
+
+/// Waits at most 3 s for another process (one that hangs never stops a restore); a dead one gives the lock back.
+fn state_lock() -> StateLock {
+    use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+    let here = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let place: String = data_dir().to_string_lossy().to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+    let tail: String = place.chars().rev().take(180).collect::<Vec<_>>().into_iter().rev().collect();
+    let name = wide(&format!(r"Local\RustTaskbarState-{tail}"));
+    let mut all = HANDLE::default();
+    unsafe {
+        if let Ok(h) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+            let r = WaitForSingleObject(h, 3000);
+            if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
+                all = h;
+            } else {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    StateLock { _here: here, all }
+}
+
 pub fn set_guard_pid(t: &Target, pid: u32) {
-    let _g = STATE_LOCK.lock();
+    let _g = state_lock();
     let mut st = State::load(t);
     st.guard_pid = pid;
     let _ = st.save(t);
@@ -374,6 +412,13 @@ fn refit_maximized(areas: &[RECT]) {
             if GetWindowRect(h, &mut r).is_err() {
                 return true.into();
             }
+            // a window on another desktop, or one that fills the whole screen without a frame: left alone
+            let mut cloaked = 0u32;
+            let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+            let frameless = GetWindowLongPtrW(h, GWL_STYLE) as u32 & (WS_CAPTION.0 | WS_THICKFRAME.0) == 0;
+            if cloaked != 0 || frameless {
+                return true.into();
+            }
             let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
             if let Some(w) = c.areas.iter().find(|w| cx >= w.left && cx < w.right && cy >= w.top - 64 && cy < w.bottom + 400) {
                 // the frame's overhang past the work area (0 for most modern apps, 7-8 px for classic frames)
@@ -422,10 +467,15 @@ pub fn mark_self_announce() {
 }
 
 fn set_work_area(r: &RECT) -> Res<()> {
-    use windows::Win32::UI::WindowsAndMessaging::{SPI_SETWORKAREA, SPIF_SENDCHANGE, SystemParametersInfoW};
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_SETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
     LAST_SELF_WORKAREA_MS.store(now_ms(), Ordering::SeqCst);
     let mut rr = *r;
-    unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut rr as *mut _ as *mut _), SPIF_SENDCHANGE) }.map_err(|e| format!("SPI_SETWORKAREA: {}", e.message()))
+    unsafe {
+        SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut rr as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).map_err(|e| format!("SPI_SETWORKAREA: {}", e.message()))?;
+        // the apps hear of it without this thread waiting for each of them (one that hangs held it for seconds)
+        let _ = SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(SPI_SETWORKAREA.0 as usize), LPARAM(0));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -462,8 +512,6 @@ struct Strip {
 }
 
 static STRIPS: Mutex<Vec<Strip>> = Mutex::new(vec![]);
-/// the thread that made the strips' windows (only it may destroy them)
-static STRIP_THREAD: AtomicU32 = AtomicU32::new(0);
 
 /// The place of a strip of `px` (>0 bottom, <0 top) on `mon`, inside what the shell offered (`offered`: its answer to
 /// ABM_QUERYPOS, moved inward when something else already holds the edge; None: no answer).
@@ -502,6 +550,10 @@ unsafe extern "system" fn strip_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
             return LRESULT(0);
         }
+        if m == WM_DESTROY {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
         DefWindowProcW(h, m, wp, lp)
     }
 }
@@ -536,7 +588,26 @@ pub fn wts_notify(hwnd: HWND, register: bool) {
     }
 }
 
+/// A strip's window lives on a thread of its own that only answers messages: the shell sends some to it while the
+/// taskbar holder waits for the shell (the two waited for each other until the time limit).
 fn strip_window() -> Option<isize> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let made = strip_window_here();
+        let _ = tx.send(made);
+        if made.is_some() {
+            let mut msg = MSG::default();
+            unsafe {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+    });
+    rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+}
+
+fn strip_window_here() -> Option<isize> {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     unsafe {
         let inst = GetModuleHandleW(None).ok()?;
@@ -553,10 +624,9 @@ fn strip_drop(s: &Strip) {
     if s.registered {
         let _ = appbar_msg(ABM_REMOVE, s.hwnd, 0, 0, RECT::default(), 0);
     }
-    if STRIP_THREAD.load(Ordering::SeqCst) == unsafe { windows::Win32::System::Threading::GetCurrentThreadId() } {
-        unsafe {
-            let _ = DestroyWindow(HWND(s.hwnd as *mut _));
-        }
+    // its own thread destroys it and ends
+    unsafe {
+        let _ = PostMessageW(Some(HWND(s.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -580,17 +650,10 @@ fn strips_sync(reserve: &[(RECT, i32)]) -> Vec<RECT> {
             i += 1;
         }
     }
-    let me = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
     for (mon, _) in reserve {
         let Some(px) = wanted(mon) else { continue };
         if !g.iter().any(|s| rect_eq(&s.mon, mon)) {
-            // windows are made by one thread only (the taskbar holder's: it pumps their messages)
-            let owner = STRIP_THREAD.load(Ordering::SeqCst);
-            if owner != 0 && owner != me {
-                continue;
-            }
             let Some(hwnd) = strip_window() else { continue };
-            STRIP_THREAD.store(me, Ordering::SeqCst);
             g.push(Strip { mon: *mon, px: 0, hwnd, registered: false, rc: RECT::default() });
         }
         let Some(s) = g.iter_mut().find(|s| rect_eq(&s.mon, mon)) else { continue };
@@ -703,7 +766,7 @@ pub fn hide(t: &Target, owner_pid: u32) -> Res<Value> {
     if t.is_real() && !ALLOW_REAL.load(Ordering::SeqCst) {
         return Err("hiding the real Windows taskbar needs the explicit --real-taskbar flag".into());
     }
-    let _g = STATE_LOCK.lock();
+    let _g = state_lock();
     let mut st = State::load(t);
     if !st.hidden {
         st.saved = monitors::list().iter().map(|m| (m.rect, m.work)).collect();
@@ -733,7 +796,7 @@ pub fn hide(t: &Target, owner_pid: u32) -> Res<Value> {
 
 /// Bring the taskbar back. Safe to run any time: with nothing hidden it changes nothing. `dry` only reports.
 pub fn restore(t: &Target, dry: bool) -> Res<Value> {
-    let _g = STATE_LOCK.lock();
+    let _g = state_lock();
     let mut st = State::load(t);
     let ws = tray_windows(t);
     let to_show: Vec<HWND> = ws.iter().copied().filter(|&h| !visible(h)).collect();
@@ -762,6 +825,15 @@ pub fn restore(t: &Target, dry: bool) -> Res<Value> {
         abstate_back = !t.is_real() || appbar_state(t) & ABS_AUTOHIDE == orig & ABS_AUTOHIDE;
     }
     let mut errs = vec![];
+    // where Windows' taskbar stands now that it shows again (a hidden one may have reported an old place, and a
+    // monitor plugged in meanwhile has no saved work area)
+    let plan = if st.hidden && t.is_real() {
+        let mons: Vec<(RECT, RECT)> = monitors::list().iter().map(|m| (m.rect, m.work)).collect();
+        let trays: Vec<RECT> = tray_windows(t).iter().map(|&h| win_rect(h)).collect();
+        restore_plan(&st.saved, &mons, &trays)
+    } else {
+        plan
+    };
     for (_, w) in &plan {
         if let Err(e) = set_work_area(w) {
             errs.push(e);
@@ -785,7 +857,7 @@ pub fn restore(t: &Target, dry: bool) -> Res<Value> {
 /// next sign-in never shows it (see the rules at the top). Windows hidden by workspaces still come back. Returns
 /// whether it was kept.
 pub fn keep_for_next_session(t: &Target) -> bool {
-    let _g = STATE_LOCK.lock();
+    let _g = state_lock();
     let mut st = State::load(t);
     let _ = show_hidden_windows();
     if !st.hidden {
@@ -1166,6 +1238,8 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 LRESULT(0)
             }
             WM_DISPLAYCHANGE => {
+                // a monitor that came back brings a new taskbar of Windows with it
+                SetTimer(Some(h), T_REHIDE, 300, None);
                 SetTimer(Some(h), T_WORKAREA, 500, None);
                 DefWindowProcW(h, m, wp, lp)
             }

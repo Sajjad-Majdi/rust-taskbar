@@ -16,9 +16,7 @@
 //! - Only the prompt is sent. Honours HTTPS_PROXY, else the system proxy (WinHTTP automatic proxy).
 use crate::util::*;
 use serde_json::{Value, json};
-use std::ffi::c_void;
 use std::path::PathBuf;
-use windows::Win32::Networking::WinHttp::*;
 use windows::core::PCWSTR;
 
 const GOOGLE: &str = "https://generativelanguage.googleapis.com";
@@ -148,19 +146,6 @@ fn dpapi(data: &[u8], protect: bool) -> Res<Vec<u8>> {
 
 // ------------------------------------------------------------------------------------------------ HTTP
 
-struct Handles(Vec<*mut c_void>);
-impl Drop for Handles {
-    fn drop(&mut self) {
-        for h in self.0.iter().rev() {
-            if !h.is_null() {
-                unsafe {
-                    let _ = WinHttpCloseHandle(*h);
-                }
-            }
-        }
-    }
-}
-
 /// POST JSON; (status code, body). Generation can take a minute: long receive timeout.
 fn http_post(url: &str, headers: &str, body: &str) -> Res<(u32, Vec<u8>)> {
     http_req("POST", url, headers, body, "Cannot reach the picture maker (check the internet or VPN)")
@@ -171,70 +156,9 @@ pub fn http_get(url: &str) -> Res<(u32, Vec<u8>)> {
     http_req("GET", url, "", "", "Cannot reach the site (check the internet)")
 }
 
+/// The one HTTPS helper of the app (aiweb::http), with this caller's own plain words for "no answer".
 fn http_req(method: &str, url: &str, headers: &str, body: &str, unreachable: &str) -> Res<(u32, Vec<u8>)> {
-    let unreachable = unreachable.to_string();
-    let UNREACHABLE = unreachable.as_str();
-    unsafe {
-        let wurl = wide(url);
-        let mut host = [0u16; 256];
-        let mut path = [0u16; 2048];
-        let mut uc = URL_COMPONENTS {
-            dwStructSize: size_of::<URL_COMPONENTS>() as u32,
-            lpszHostName: windows::core::PWSTR(host.as_mut_ptr()),
-            dwHostNameLength: host.len() as u32,
-            lpszUrlPath: windows::core::PWSTR(path.as_mut_ptr()),
-            dwUrlPathLength: path.len() as u32,
-            ..Default::default()
-        };
-        WinHttpCrackUrl(&wurl[..wurl.len() - 1], 0, &mut uc).map_err(|e| e.message())?;
-        let agent = wide("RustTaskbar/0.1");
-        let env_proxy = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")).ok().map(|p| {
-            let p = p.trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/');
-            wide(p.rsplit('@').next().unwrap_or(p))
-        });
-        let s = match &env_proxy {
-            Some(p) => WinHttpOpen(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_NAMED_PROXY, PCWSTR(p.as_ptr()), PCWSTR::null(), 0),
-            None => WinHttpOpen(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0),
-        };
-        if s.is_null() {
-            return Err(UNREACHABLE.into());
-        }
-        let mut hs = Handles(vec![s]);
-        let _ = WinHttpSetTimeouts(s, 10_000, 15_000, 30_000, 180_000);
-        let c = WinHttpConnect(s, PCWSTR(host.as_ptr()), uc.nPort, 0);
-        hs.0.push(c);
-        if c.is_null() {
-            return Err(UNREACHABLE.into());
-        }
-        let verb = wide(method);
-        let r = WinHttpOpenRequest(c, PCWSTR(verb.as_ptr()), PCWSTR(path.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE);
-        hs.0.push(r);
-        if r.is_null() {
-            return Err(UNREACHABLE.into());
-        }
-        let wh: Vec<u16> = headers.encode_utf16().collect();
-        let b = body.as_bytes();
-        if WinHttpSendRequest(r, if wh.is_empty() { None } else { Some(&wh) }, if b.is_empty() { None } else { Some(b.as_ptr().cast()) }, b.len() as u32, b.len() as u32, 0).is_err() || WinHttpReceiveResponse(r, std::ptr::null_mut()).is_err() {
-            return Err(UNREACHABLE.into());
-        }
-        let mut status = 0u32;
-        let mut sz = 4u32;
-        let _ = WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut sz, std::ptr::null_mut());
-        let mut out = vec![];
-        loop {
-            let mut avail = 0u32;
-            if WinHttpQueryDataAvailable(r, &mut avail).is_err() || avail == 0 {
-                break;
-            }
-            let mut chunk = vec![0u8; avail as usize];
-            let mut got = 0u32;
-            if WinHttpReadData(r, chunk.as_mut_ptr() as *mut _, avail, &mut got).is_err() {
-                break;
-            }
-            out.extend_from_slice(&chunk[..got as usize]);
-        }
-        Ok((status, out))
-    }
+    crate::aiweb::http(method, url, headers, body, "RustTaskbar/0.1", 180_000).map_err(|e| if e == crate::aiweb::UNREACHABLE { unreachable.to_string() } else { e })
 }
 
 // ------------------------------------------------------------------------------------------------ the picture

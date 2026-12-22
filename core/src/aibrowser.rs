@@ -108,8 +108,9 @@ fn run_jobs() {
             continue;
         };
         let js = wide(&wrap(id, body));
-        let h = ExecuteScriptCompletedHandler::create(Box::new(move |hr, _v: String| {
-            if hr.is_err() {
+        let h = ExecuteScriptCompletedHandler::create(Box::new(move |hr, v: String| {
+            // the wrapper gives 1 back; a script that cannot be read gives null and would never answer
+            if hr.is_err() || v.trim() != "1" {
                 emit(&json!({"id": id, "err": "the page could not run the script"}));
             }
             Ok(())
@@ -122,12 +123,28 @@ fn run_jobs() {
     }
 }
 
+/// The browser's own processes end with this one, however it ends (they stayed behind when it was killed): this
+/// process and all it starts are in one job, which Windows closes with the last handle to it.
+fn die_together() {
+    use windows::Win32::System::JobObjects::*;
+    unsafe {
+        let Ok(job) = CreateJobObjectW(None, PCWSTR::null()) else { return };
+        let mut li = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li as *const _ as *const _, size_of_val(&li) as u32).is_err() || AssignProcessToJobObject(job, windows::Win32::System::Threading::GetCurrentProcess()).is_err() {
+            let _ = CloseHandle(job);
+        }
+        // the handle stays open for the life of the process
+    }
+}
+
 /// Serve scripts in a hidden page of `url` with the WebView2 profile folder `profile` until stdin closes or a
 /// quit comes. `init` scripts run at the start of every document (tests and request mapping).
 pub fn serve(profile: &Path, url: &str, init: &[String]) -> Res<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+    die_together();
     std::fs::create_dir_all(profile).map_err(|e| e.to_string())?;
     let hwnd = unsafe {
         let inst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map_err(|e| e.message())?;
@@ -179,7 +196,14 @@ pub fn serve(profile: &Path, url: &str, init: &[String]) -> Res<()> {
                 }
                 return Ok(());
             };
-            unsafe { setup(hwnd, &ctl, &url, &init) }
+            let r = unsafe { setup(hwnd, &ctl, &url, &init) };
+            if r.is_err() {
+                emit(&json!({"error": "WebView2 could not start"}));
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            r
         }));
         unsafe {
             if env.CreateCoreWebView2Controller(hwnd, &ctl_done).is_err() {

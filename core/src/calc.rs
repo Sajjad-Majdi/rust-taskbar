@@ -20,6 +20,8 @@ enum Tok {
     RParen,
     Func(Func),
     Comma,
+    /// pi, e
+    Const(f64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,6 +62,8 @@ fn lex(s: &str) -> Option<(Vec<Tok>, bool)> {
     let mut i = 0;
     let mut out = vec![];
     let mut has_op = false;
+    // the open brackets, and which of them hold a function's arguments (a comma there parts two of them)
+    let mut open: Vec<bool> = vec![];
     while i < cs.len() {
         let c = cs[i];
         if c.is_whitespace() {
@@ -68,7 +72,7 @@ fn lex(s: &str) -> Option<(Vec<Tok>, bool)> {
         }
         if c.is_ascii_digit() || c == '.' {
             let st = i;
-            while i < cs.len() && (cs[i].is_ascii_digit() || cs[i] == '.' || (cs[i] == ',' && i + 3 < cs.len() + 1 && thousands_group(&cs, i))) {
+            while i < cs.len() && (cs[i].is_ascii_digit() || cs[i] == '.' || (cs[i] == ',' && !open.contains(&true) && i + 3 < cs.len() + 1 && thousands_group(&cs, i))) {
                 i += 1;
             }
             // 1e5 / 2.5e-3
@@ -89,8 +93,8 @@ fn lex(s: &str) -> Option<(Vec<Tok>, bool)> {
             }
             let w: String = cs[st..i].iter().collect::<String>().to_ascii_lowercase();
             let t = match w.as_str() {
-                "pi" => Tok::Num(std::f64::consts::PI),
-                "e" => Tok::Num(std::f64::consts::E),
+                "pi" => Tok::Const(std::f64::consts::PI),
+                "e" => Tok::Const(std::f64::consts::E),
                 "sqrt" => Tok::Func(Func::Sqrt),
                 "sin" => Tok::Func(Func::Sin),
                 "cos" => Tok::Func(Func::Cos),
@@ -131,9 +135,18 @@ fn lex(s: &str) -> Option<(Vec<Tok>, bool)> {
             ',' => Tok::Comma,
             _ => return None,
         };
+        match t {
+            Tok::LParen => open.push(matches!(out.last(), Some(Tok::Func(_)))),
+            Tok::RParen => {
+                open.pop();
+            }
+            _ => {}
+        }
         out.push(t);
         i += 1;
     }
+    // 2(3), (2+3)4, 2pi: a product without its sign
+    has_op |= out.windows(2).any(|w| matches!((w[0], w[1]), (Tok::Num(_) | Tok::Const(_) | Tok::RParen, Tok::LParen) | (Tok::RParen, Tok::Num(_) | Tok::Const(_))) || matches!((w[0], w[1]), (Tok::Num(_), Tok::Const(c)) if c == std::f64::consts::PI));
     Some((out, has_op))
 }
 
@@ -181,8 +194,19 @@ impl P {
                     let r = self.unary()?;
                     v = if o == '*' { v * r } else { v / r };
                 }
+                // 10 % 3: the rest of a division, in its turn from the left
+                Some(Tok::Op('%')) if self.operand_after_percent() => {
+                    self.i += 1;
+                    let r = self.unary()?;
+                    v %= r;
+                }
+                // (2+3)4
+                Some(Tok::Num(_)) if self.i > 0 && self.t[self.i - 1] == Tok::RParen => {
+                    let r = self.unary()?;
+                    v *= r;
+                }
                 // 2(3+4), 2pi, 3sqrt(4)
-                Some(Tok::LParen) | Some(Tok::Func(_)) => {
+                Some(Tok::LParen) | Some(Tok::Func(_)) | Some(Tok::Const(_)) => {
                     let r = self.unary()?;
                     v *= r;
                 }
@@ -217,20 +241,16 @@ impl P {
     fn postfix(&mut self) -> Option<f64> {
         let v = self.atom()?;
         if let Some(Tok::Op('%')) = self.peek() {
-            let next = self.t.get(self.i + 1).copied();
-            let operand_follows = matches!(next, Some(Tok::Num(_)) | Some(Tok::LParen) | Some(Tok::Func(_)));
-            if !operand_follows && !self.before_is_additive() {
+            if !self.operand_after_percent() && !self.before_is_additive() {
                 self.i += 1;
                 return Some(v / 100.0);
             }
-            if operand_follows {
-                // modulo: 10 % 3
-                self.i += 1;
-                let r = self.atom()?;
-                return Some(v % r);
-            }
         }
         Some(v)
+    }
+    /// A '%' with a number after it is the rest of a division, not a share.
+    fn operand_after_percent(&self) -> bool {
+        matches!(self.t.get(self.i + 1), Some(Tok::Num(_) | Tok::Const(_) | Tok::LParen | Tok::Func(_)))
     }
     /// The number just read is the right side of + or - (then expr turns "x + y%" into a share of x).
     fn before_is_additive(&self) -> bool {
@@ -238,7 +258,7 @@ impl P {
     }
     fn atom(&mut self) -> Option<f64> {
         match self.next()? {
-            Tok::Num(n) => Some(n),
+            Tok::Num(n) | Tok::Const(n) => Some(n),
             Tok::LParen => {
                 let v = self.expr()?;
                 // a missing closing bracket at the very end is forgiven: "(2+3"
@@ -273,15 +293,29 @@ impl P {
     }
 }
 
+/// sin of an angle in degrees, exact at the quarter turns (sin(180) is 0, not 1.2e-16).
+fn sin_deg(x: f64) -> f64 {
+    let d = x.rem_euclid(360.0);
+    if d == 0.0 || d == 180.0 {
+        0.0
+    } else if d == 90.0 {
+        1.0
+    } else if d == 270.0 {
+        -1.0
+    } else {
+        x.to_radians().sin()
+    }
+}
+
 fn apply(f: Func, a: &[f64]) -> Option<f64> {
     let x = *a.first()?;
     let one = a.len() == 1;
     Some(match f {
         Func::Sqrt if one => x.sqrt(),
         // degrees: what people type into a search box
-        Func::Sin if one => x.to_radians().sin(),
-        Func::Cos if one => x.to_radians().cos(),
-        Func::Tan if one => x.to_radians().tan(),
+        Func::Sin if one => sin_deg(x),
+        Func::Cos if one => sin_deg(x + 90.0),
+        Func::Tan if one => sin_deg(x) / sin_deg(x + 90.0),
         Func::Ln if one => x.ln(),
         Func::Log if one => x.log10(),
         Func::Abs if one => x.abs(),
@@ -354,8 +388,8 @@ pub fn eval(input: &str) -> Option<Answer> {
     if !has_op || toks.is_empty() {
         return None;
     }
-    // "-5" alone is a number, not a calculation
-    if toks.len() == 2 && toks[0] == Tok::Op('-') && matches!(toks[1], Tok::Num(_)) {
+    // "-5" or "+5" alone is a number, not a calculation
+    if toks.len() == 2 && matches!(toks[0], Tok::Op('-' | '+')) && matches!(toks[1], Tok::Num(_)) {
         return None;
     }
     let mut p = P { t: toks, i: 0 };

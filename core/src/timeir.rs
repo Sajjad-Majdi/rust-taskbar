@@ -116,7 +116,19 @@ fn num_after(s: &str, key: &str) -> Option<i64> {
 /// The events in a time.ir page. The page data is JSON inside a JavaScript string, so its quotes come escaped
 /// (\"); each event starts `{"id":N,"title":"…"` and its own fields come before its media object.
 pub fn parse(html: &str) -> Vec<Event> {
-    let s = html.replace("\\\"", "\"");
+    // one level of the string's own escapes goes (\" and \\); the JSON inside keeps its own
+    let mut s = String::with_capacity(html.len());
+    let mut it = html.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            if let Some(n @ ('"' | '\\')) = it.peek().copied() {
+                it.next();
+                s.push(n);
+                continue;
+            }
+        }
+        s.push(c);
+    }
     let mut out: Vec<Event> = vec![];
     let mut from = 0;
     while let Some(k) = s[from..].find(",\"title\":\"") {
@@ -186,19 +198,36 @@ pub fn stale(jy: i64, jm: i64) -> bool {
     now_secs().saturating_sub(fetched) > 24 * 3600
 }
 
-/// Read time.ir's page and cache each month it lists. The number of events, or why not.
+/// Read the occasions of this Jalali year and cache each month. The number of events, or why not.
 pub fn refresh() -> Res<usize> {
+    refresh_year(0)
+}
+
+/// The same for the Jalali year `year` (0: this one). One read at a time.
+pub fn refresh_year(year: i64) -> Res<usize> {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    struct Free;
+    impl Drop for Free {
+        fn drop(&mut self) {
+            BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err("the occasions are being read already".into());
+    }
+    let _free = Free;
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let Some((jy, jm_now, _)) = crate::datetime::to_jalali(t.wYear as i64, t.wMonth as i64, t.wDay as i64) else {
+    let Some((jy_now, jm_now, _)) = crate::datetime::to_jalali(t.wYear as i64, t.wMonth as i64, t.wDay as i64) else {
         return Err("no Jalali date for today".into());
     };
+    let jy = if year == 0 { jy_now } else { year };
     // the official year (every month), then time.ir's month on top; either alone is still worth keeping
     let official = match crate::aiwall::http_get(&BAHESAB.replace("{year}", &jy.to_string())) {
         Ok((200, body)) => parse_bahesab(&String::from_utf8_lossy(&body), jy),
         _ => vec![],
     };
     let timeir = match crate::aiwall::http_get(URL) {
-        Ok((200, body)) => parse(&String::from_utf8_lossy(&body)),
+        Ok((200, body)) if jy == jy_now => parse(&String::from_utf8_lossy(&body)),
         _ => vec![],
     };
     // time.ir: only this month (the page lists it whole; a few events of other months may appear, never all)

@@ -34,7 +34,9 @@ static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
 /// The page script for one question.
 pub fn script(prompt: &str) -> String {
-    JS.replace("__PROMPT__", &serde_json::to_string(prompt).unwrap_or_else(|_| "\"\"".into()))
+    // the two line ends JSON leaves alone and older script engines do not
+    let p = serde_json::to_string(prompt).unwrap_or_else(|_| "\"\"".into()).replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
+    JS.replacen("__PROMPT__", &p, 1)
 }
 
 /// The script's answer as text, or a plain reason (for the log; the user sees one plain line).
@@ -99,27 +101,35 @@ pub fn complete(prompt: &str, cancelled: &dyn Fn() -> bool) -> Res<String> {
 /// `profile`: another WebView2 profile folder (a test copy); None = the sign-in window's own.
 pub fn complete_in(profile: Option<&Path>, prompt: &str, timeout: Duration, cancelled: &dyn Fn() -> bool) -> Res<String> {
     let until = Instant::now() + timeout;
-    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    // a page kept from the last question, if it is still there and for the same profile
-    let reuse = kept.as_mut().is_some_and(|k| k.profile.as_deref() == profile && k.used.elapsed() < IDLE && k.w.alive());
-    if !reuse {
-        *kept = None;
-        let w = open(profile, until)?;
-        *kept = Some(Kept { w, profile: profile.map(Path::to_path_buf), used: Instant::now() });
-        reaper();
+    // a page kept from the last question, if it is still there and for the same profile. It is taken out: no other
+    // question waits for the network behind this one
+    let mut old = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if !old.as_mut().is_some_and(|k| k.profile.as_deref() == profile && k.used.elapsed() < IDLE && k.w.alive()) {
+        drop(old.take());
     }
-    let k = kept.as_mut().unwrap();
+    let mut k = match old {
+        Some(k) => k,
+        None => Kept { w: open(profile, until)?, profile: profile.map(Path::to_path_buf), used: Instant::now() },
+    };
     let left = until.saturating_duration_since(Instant::now()).max(Duration::from_secs(5));
     let r = k.w.eval_until(&script(prompt), left, cancelled);
     k.used = Instant::now();
+    // a page that hung or stopped is not used again
+    let keep = match &r {
+        Ok(_) => true,
+        Err(e) => e == crate::aibrowser::CANCELLED,
+    };
+    if keep {
+        let before = KEPT.lock().unwrap_or_else(|e| e.into_inner()).replace(k);
+        drop(before);
+        reaper();
+    } else {
+        drop(k);
+    }
     match r {
         Ok(v) => interpret(&v),
         Err(e) if e == crate::aibrowser::CANCELLED => Err(e),
-        Err(e) => {
-            // a page that hung or stopped is not used again
-            *kept = None;
-            Err(format!("Mistral: {e}"))
-        }
+        Err(e) => Err(format!("Mistral: {e}")),
     }
 }
 
@@ -135,9 +145,14 @@ fn reaper() {
             let Ok(mut k) = KEPT.try_lock() else { continue };
             match k.as_ref() {
                 Some(x) if x.used.elapsed() >= IDLE => {
-                    if let Some(x) = k.take() {
+                    let old = k.take();
+                    RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    // the lock goes first: closing the page takes up to 3 s
+                    drop(k);
+                    if let Some(x) = old {
                         x.w.quit();
                     }
+                    return;
                 }
                 Some(_) => continue,
                 None => {}

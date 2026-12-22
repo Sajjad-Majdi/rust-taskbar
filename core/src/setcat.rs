@@ -419,8 +419,10 @@ pub fn act(id: &str, query: &str, open_page: bool, mode: Mode) -> Res<Value> {
         let page = if is_toggle(id) { s.uri } else { s.id };
         return open(page, mode);
     }
-    let on_word = query.split_whitespace().any(|w| w.eq_ignore_ascii_case("on") || w == "روشن");
-    let off_word = query.split_whitespace().any(|w| w.eq_ignore_ascii_case("off") || w == "خاموش");
+    // only as the last word ("accent on title bars" holds an "on" of its own)
+    let last = query.split_whitespace().last().unwrap_or("");
+    let on_word = last.eq_ignore_ascii_case("on") || last == "روشن";
+    let off_word = last.eq_ignore_ascii_case("off") || last == "خاموش";
     let cur = toggle_state(id).unwrap_or(false);
     set_toggle(id, if on_word { true } else if off_word { false } else { !cur }, mode)
 }
