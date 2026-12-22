@@ -90,6 +90,16 @@ pub struct Config {
     pub quick_order: Vec<String>,
     /// tray icons pinned outside the chevron on the status island (by TrayIcon::stable_key())
     pub tray_pins: Vec<String>,
+    /// thin Show Desktop strip at the end of the bar (G16)
+    pub show_desktop: bool,
+    /// always auto-hide the bar even without a maximized app (G14)
+    pub auto_hide: bool,
+    /// place the full-width bar at the top edge instead of bottom (G14)
+    pub full_top: bool,
+    /// never combine taskbar buttons (show one labeled button per open window) (G14)
+    pub never_combine: bool,
+    /// icon size density: 0 = small, 1 = normal (default), 2 = large (G14)
+    pub icon_size: u8,
     /// each island (LEFT, APPS, STATUS) where the user dragged it: the screen edge it touches and its centre along
     /// that edge, as a part of the edge's length (None: its usual place in the bottom row). At the left or right
     /// edge it stands upright (Sajjad 2026-11-30). A moved island stays out, also over a maximized app
@@ -156,13 +166,12 @@ pub const MAX_RESERVE: u8 = 1;
 impl Config {
     /// Does the bar keep its strip of the screen free (maximized windows end above it)? "Reserve space".
     pub fn reserves(&self) -> bool {
-        self.max_mode == MAX_RESERVE
+        !self.auto_hide && self.max_mode == MAX_RESERVE
     }
 
-    /// Does island `k` go away while an app is maximized on its monitor ("Full screen")? The full-width bar goes as a
-    /// whole; an island dragged to another edge stays out (it is the user's own place for it).
+    /// Does island `k` go away while an app is maximized on its monitor ("Full screen") or in always-auto-hide?
     pub fn gives_way(&self, k: usize) -> bool {
-        self.max_mode == MAX_FULL && (self.full || self.isl_pos[k].is_none())
+        self.auto_hide || (self.max_mode == MAX_FULL && (self.full || self.isl_pos[k].is_none()))
     }
 }
 
@@ -191,7 +200,7 @@ fn size_from_json(f: &Value, old_file: bool) -> Option<(String, u8)> {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_groups: None, start_folders: vec![], folder_size: HashMap::new(), start_sorted: 0, start_order: vec![], start_hidden: default_hidden(), start_all_right: false, old_glass: false, quick_order: vec![], tray_pins: vec![], isl_pos: [None; 3], st: StartOpts::default() }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_groups: None, start_folders: vec![], folder_size: HashMap::new(), start_sorted: 0, start_order: vec![], start_hidden: default_hidden(), start_all_right: false, old_glass: false, quick_order: vec![], tray_pins: vec![], show_desktop: true, auto_hide: false, full_top: false, never_combine: false, icon_size: 1, isl_pos: [None; 3], st: StartOpts::default() }
     }
 }
 
@@ -299,6 +308,15 @@ impl Config {
             old_glass: v["old_glass"].as_bool().unwrap_or(false),
             quick_order: v["quick_tiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             tray_pins: v["tray_pins"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            show_desktop: v["show_desktop"].as_bool().unwrap_or(d.show_desktop),
+            auto_hide: v["auto_hide"].as_bool().unwrap_or(d.auto_hide),
+            full_top: v["full_top"].as_bool().unwrap_or(d.full_top),
+            never_combine: v["never_combine"].as_bool().unwrap_or(d.never_combine),
+            icon_size: match v["icon_size"].as_str() {
+                Some("small") => 0,
+                Some("large") => 2,
+                _ => d.icon_size,
+            },
             isl_pos: [0, 1, 2].map(|k| {
                 let p = &v["island_places"][k];
                 if let (Some(e), Some(at)) = (p["edge"].as_str().and_then(Edge::from_name), p["at"].as_f64()) {
@@ -390,6 +408,21 @@ impl Config {
         }
         if !self.tray_pins.is_empty() {
             v["tray_pins"] = json!(self.tray_pins);
+        }
+        if !self.show_desktop {
+            v["show_desktop"] = json!(false);
+        }
+        if self.auto_hide {
+            v["auto_hide"] = json!(true);
+        }
+        if self.full_top {
+            v["full_top"] = json!(true);
+        }
+        if self.never_combine {
+            v["never_combine"] = json!(true);
+        }
+        if self.icon_size != 1 {
+            v["icon_size"] = json!(["small", "normal", "large"][self.icon_size.min(2) as usize]);
         }
         if self.isl_pos.iter().any(Option::is_some) {
             v["island_places"] = json!(self.isl_pos.map(|p| p.map(|(e, at)| json!({"edge": e.name(), "at": at})).unwrap_or(Value::Null)));
@@ -1351,18 +1384,31 @@ pub fn lost_pin_name(id: &str) -> String {
     tail.rsplit('.').next().filter(|t| !t.is_empty()).unwrap_or(tail).to_string()
 }
 
-/// Pinned apps in the user's order, then open apps that are not pinned, in opening order.
+    /// Pinned apps in the user's order, then open apps that are not pinned, in opening order.
 /// `monitor`: only windows on that monitor count (each bar shows its own screen's windows).
 pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor: Option<isize>) -> Vec<DockItem> {
-    let wins: Vec<&WinInfo> = wins.iter().filter(|w| monitor.is_none_or(|m| w.monitor == m)).collect();
+    let mut wins: Vec<&WinInfo> = wins.iter().filter(|w| monitor.is_none_or(|m| w.monitor == m)).collect();
+    wins.sort_by_key(|w| w.seq);
     let mut used = vec![false; wins.len()];
     let mut out = vec![];
-    let matches = |a: &App, w: &WinInfo| {
-        let k = a.group_key();
-        w.group == k || (!w.aumid.is_empty() && w.aumid == a.id) || (!a.path.is_empty() && w.exe.eq_ignore_ascii_case(&a.path))
+    // Precompute app group keys once so 200 apps x 60 windows never allocates inside the inner loop.
+    let app_keys: Vec<String> = apps.iter().map(|a| a.group_key()).collect();
+    let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(apps.len());
+    let mut by_group: HashMap<&str, usize> = HashMap::with_capacity(apps.len());
+    let mut by_path: HashMap<String, usize> = HashMap::with_capacity(apps.len());
+    for (idx, a) in apps.iter().enumerate() {
+        by_id.entry(a.id.as_str()).or_insert(idx);
+        by_group.entry(app_keys[idx].as_str()).or_insert(idx);
+        if !a.path.is_empty() {
+            by_path.entry(a.path.to_lowercase()).or_insert(idx);
+        }
+    }
+    let matches_idx = |idx: usize, w: &WinInfo| {
+        let a = &apps[idx];
+        w.group == app_keys[idx] || (!w.aumid.is_empty() && w.aumid == a.id) || (!a.path.is_empty() && w.exe.eq_ignore_ascii_case(&a.path))
     };
     for p in pins {
-        let Some(a) = apps.iter().find(|a| &a.id == p) else {
+        let Some(&idx) = by_id.get(p.as_str()) else {
             // a file, folder or program pinned by its path (dropped on the bar)
             if let Some(path) = p.strip_prefix(PATH_PIN) {
                 let mut it = DockItem { key: path.to_lowercase(), name: path_pin_name(path), icon: format!("exe:{path}"), app_id: Some(p.clone()), pinned: true, folder: is_folder(path), ..Default::default() };
@@ -1391,9 +1437,10 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
             }
             continue;
         };
-        let mut it = DockItem { key: a.group_key(), name: a.name.clone(), icon: format!("app:{}", a.id), app_id: Some(a.id.clone()), pinned: true, ..Default::default() };
+        let a = &apps[idx];
+        let mut it = DockItem { key: app_keys[idx].clone(), name: a.name.clone(), icon: format!("app:{}", a.id), app_id: Some(a.id.clone()), pinned: true, ..Default::default() };
         for (i, w) in wins.iter().enumerate() {
-            if !used[i] && matches(a, w) {
+            if !used[i] && matches_idx(idx, w) {
                 used[i] = true;
                 it.windows.push(w.hwnd);
                 it.active |= w.hwnd == fg;
@@ -1403,9 +1450,7 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
         out.push(it);
     }
     let mut extra: Vec<DockItem> = vec![];
-    let mut sorted: Vec<(usize, &&WinInfo)> = wins.iter().enumerate().collect();
-    sorted.sort_by_key(|(_, w)| w.seq);
-    for (i, w) in sorted {
+    for (i, w) in wins.iter().enumerate() {
         if used[i] {
             continue;
         }
@@ -1416,7 +1461,12 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
                 d.attention |= w.attention;
             }
             None => {
-                let app = apps.iter().find(|a| matches(a, w));
+                let app_idx = by_group
+                    .get(w.group.as_str())
+                    .copied()
+                    .or_else(|| (!w.aumid.is_empty()).then(|| by_id.get(w.aumid.as_str()).copied()).flatten())
+                    .or_else(|| (!w.exe.is_empty()).then(|| by_path.get(&w.exe.to_lowercase()).copied()).flatten());
+                let app = app_idx.map(|k| &apps[k]);
                 let name = app.map(|a| a.name.clone()).unwrap_or_else(|| if w.title.is_empty() { std::path::Path::new(&w.exe).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() } else { w.title.clone() });
                 let icon = match app {
                     Some(a) => format!("app:{}", a.id),
@@ -1995,6 +2045,15 @@ pub struct Model {
     pub qscroll: f32,
     /// the Settings window: the open section's page scrolls when it is taller than the window
     pub set_scroll: f32,
+    /// the dock overflow panel scroll offset (pixels)
+    pub ovf_scroll: f32,
+    /// window preview grid scroll offset (pixels)
+    pub prev_scroll: f32,
+    /// keyboard focus on the bar (bar index, focused hit) and in the active panel/menu (G6)
+    pub bar_focus: Option<(usize, crate::ui::Hit)>,
+    pub bar_focus_snap: bool,
+    pub panel_focus: Option<crate::ui::Hit>,
+    pub panel_focus_snap: bool,
     /// the open Settings section (setpage::SECTIONS), and the way its page came in (1 from below, -1 from above)
     pub set_sec: u8,
     pub set_dir: f32,
@@ -2035,7 +2094,10 @@ pub struct Model {
     pub draw_only: Option<crate::gfx::R>,
     /// the search whose file results are still wanted
     pub search_gen: u64,
-    /// active ITaskbarList3 progress bars and overlay icons by window handle
+    /// a pinned icon dragged off the bar
+    pub run_order: Vec<String>,
+    /// window handle currently hovered by an external file drag over a preview card (G13)
+    pub dnd_hover_preview: Option<isize>,
     pub win_badges: HashMap<isize, rtbcore::tray::WinBadge>,
     /// live dynamic window icons (WM_SETICON overriding class icon, e.g. Windscribe connected badge)
     pub live_icons: HashMap<isize, isize>,
@@ -2165,6 +2227,8 @@ impl Model {
             live_icons: HashMap::new(),
             tray_pin_mode: false,
             dnd_hover_dock: None,
+            dnd_hover_preview: None,
+            run_order: vec![],
             icon_req_tx: None,
             fxh: std::cell::RefCell::new(Fx::default()),
             steps: Steps::default(),
@@ -2202,6 +2266,12 @@ impl Model {
             qssid: String::new(),
             qscroll: 0.0,
             set_scroll: 0.0,
+            ovf_scroll: 0.0,
+            prev_scroll: 0.0,
+            bar_focus: None,
+            bar_focus_snap: true,
+            panel_focus: None,
+            panel_focus_snap: true,
             set_sec: 0,
             set_dir: 1.0,
             ai_accounts: vec![],

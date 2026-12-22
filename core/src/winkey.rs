@@ -5,15 +5,30 @@
 //! SAFETY: the hook is installed only by the bar when started with `--win-key` (never by tests or probes). The
 //! decision logic is a pure state machine (`WinKey`), tested on its own.
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Modifier bitmask passed in LPARAM for Win+number shortcuts.
+pub const MOD_SHIFT: usize = 1;
+pub const MOD_CTRL: usize = 2;
+pub const MOD_ALT: usize = 4;
+
+/// Named Win+ hotkey action codes passed in WPARAM (1..=10 are dock slots 1..=9 and 0).
+pub const ACT_SEARCH: usize = 100;
+pub const ACT_QUICK: usize = 101;
+pub const ACT_BAR_FOCUS: usize = 102;
+pub const ACT_TRAY_FOCUS: usize = 103;
+pub const ACT_CALENDAR: usize = 104;
+pub const ACT_WINX: usize = 105;
 
 #[derive(Default, Debug)]
 pub struct WinKey {
     down: bool,
     other: bool,
+    /// which Win VK started this press (0x5B or 0x5C); pressing the other Win key counts as a combo
+    win_vk: u32,
     /// time (ms) of the last Win key-down
     last: u32,
 }
@@ -53,12 +68,17 @@ impl WinKey {
                 if !self.down || t.wrapping_sub(self.last) > 1000 {
                     self.down = true;
                     self.other = false;
+                    self.win_vk = vk;
+                } else if self.win_vk != 0 && self.win_vk != vk {
+                    // LWin + RWin pressed together is not a single Win tap
+                    self.other = true;
                 }
                 self.last = t;
                 return Decision::Pass;
             }
             let alone = self.down && !self.other;
             self.down = false;
+            self.win_vk = 0;
             return if alone { Decision::OpenLauncher } else { Decision::Pass };
         }
         if self.down && down {
@@ -68,9 +88,36 @@ impl WinKey {
     }
 }
 
-static STATE: Mutex<WinKey> = Mutex::new(WinKey { down: false, other: false, last: 0 });
+static STATE: Mutex<WinKey> = Mutex::new(WinKey { down: false, other: false, win_vk: 0, last: 0 });
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static MSG: AtomicU32 = AtomicU32::new(0);
+
+/// Classify a key pressed while Win is held (`mods`: bitmask of MOD_SHIFT/MOD_CTRL/MOD_ALT).
+/// Returns `Some((wparam_action, lparam_mods))` for taskbar shortcuts we own, `None` to pass to Windows.
+pub fn classify_win_combo(vk: u32, mods: usize) -> Option<(usize, usize)> {
+    // Win + [Shift | Ctrl | Alt | Ctrl+Shift] + 1..9, 0 (slot 1..=10)
+    let digit_slot = match vk {
+        0x31..=0x39 => Some((vk - 0x30) as usize),
+        0x30 => Some(10),
+        _ => None,
+    };
+    if let Some(slot) = digit_slot {
+        let valid_mod = matches!(mods, 0 | MOD_SHIFT | MOD_CTRL | MOD_ALT | 3); // 3 = MOD_SHIFT | MOD_CTRL
+        return valid_mod.then_some((slot, mods));
+    }
+    if mods != 0 {
+        return None;
+    }
+    match vk {
+        0x53 => Some((ACT_SEARCH, 0)),     // Win+S (Win+Shift+S stays Snipping Tool)
+        0x41 => Some((ACT_QUICK, 0)),      // Win+A
+        0x54 => Some((ACT_BAR_FOCUS, 0)),  // Win+T
+        0x42 => Some((ACT_TRAY_FOCUS, 0)), // Win+B
+        0x4E => Some((ACT_CALENDAR, 0)),   // Win+N
+        0x58 => Some((ACT_WINX, 0)),       // Win+X
+        _ => None,
+    }
+}
 
 fn mask_start() {
     let key = |flags: KEYBD_EVENT_FLAGS| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
@@ -78,12 +125,12 @@ fn mask_start() {
     unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
 }
 
-/// Is the desktop (or no window, or our own bar) in front? Then Ctrl+F belongs to no app.
+/// Is the desktop (or our own bar) in front? Then Ctrl+F belongs to no app.
 fn desktop_in_front() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
     let h = unsafe { GetForegroundWindow() };
     if h.0.is_null() {
-        return true;
+        return false;
     }
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(h, &mut buf) };
@@ -96,8 +143,17 @@ pub fn is_desktop_class(class: &str) -> bool {
     matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "RustTaskbarBar" | "RustTaskbarMain")
 }
 
-/// the key eaten last (Win+S/A/digit), until it goes up
-static EATEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Per-VK eaten flags (supports overlapping presses and swallows matching key-up without leaking).
+static EATEN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+
+fn reset_state() {
+    if let Ok(mut s) = STATE.lock() {
+        *s = WinKey::default();
+    }
+    for e in &EATEN {
+        e.store(false, Ordering::SeqCst);
+    }
+}
 
 unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
@@ -105,57 +161,58 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let m = wp.0 as u32;
         let down = m == WM_KEYDOWN || m == WM_SYSKEYDOWN;
         let injected = k.flags.0 & LLKHF_INJECTED.0 != 0;
-        // Win+1..9: the n-th button of OUR bar (Explorer's hidden taskbar would get it otherwise); the key is eaten
-        // Win+S: our search (100), Win+A: our Quick Settings (101), Win+1..9: button n
-        let ours = match k.vkCode {
-            0x31..=0x39 => Some((k.vkCode - 0x30) as usize),
-            0x53 => Some(100),
-            0x41 => Some(101),
-            _ => None,
-        };
-        // a held key repeats its down: the toggle runs once per press (audit N10)
-        if ours.is_some() && !injected {
-            if !down && EATEN.load(Ordering::SeqCst) == k.vkCode {
-                EATEN.store(0, Ordering::SeqCst);
-            } else if down && EATEN.load(Ordering::SeqCst) == k.vkCode {
+        let vki = (k.vkCode as usize) & 0xFF;
+
+        // Swallow repeat key-downs and the matching key-up for any key we ate (never leak orphan WM_KEYUP).
+        if !injected && k.vkCode < 256 && EATEN[vki].load(Ordering::SeqCst) {
+            if !down {
+                EATEN[vki].store(false, Ordering::SeqCst);
+            }
+            return LRESULT(1);
+        }
+
+        // Ctrl+F with the desktop in front: our search (100); in any app Ctrl+F stays the app's
+        if k.vkCode == 0x46 && !injected && down && desktop_in_front() {
+            let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 };
+            let other = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 || GetAsyncKeyState(VK_MENU.0 as i32) < 0 || GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 };
+            if ctrl && !other {
+                EATEN[vki].store(true, Ordering::SeqCst);
+                let h = HWND(TARGET.load(Ordering::SeqCst) as *mut _);
+                unsafe {
+                    let _ = PostMessageW(Some(h), MSG.load(Ordering::SeqCst), WPARAM(ACT_SEARCH), LPARAM(0));
+                }
                 return LRESULT(1);
             }
         }
-        // Ctrl+F with the desktop (or nothing) in front: our search (100); in any app Ctrl+F stays the app's
-        if k.vkCode == 0x46 && !injected {
-            if !down && EATEN.load(Ordering::SeqCst) == 0x46 {
-                EATEN.store(0, Ordering::SeqCst);
-            } else if down && EATEN.load(Ordering::SeqCst) == 0x46 {
-                return LRESULT(1);
-            } else if down && desktop_in_front() {
-                let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 };
-                let other = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 || GetAsyncKeyState(VK_MENU.0 as i32) < 0 || GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 };
-                if ctrl && !other {
-                    EATEN.store(0x46, Ordering::SeqCst);
+
+        if down && !injected && k.vkCode < 256 {
+            let win_down = STATE.lock().map(|s| s.down).unwrap_or(false)
+                && unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 };
+            if win_down {
+                let mut mods = 0usize;
+                unsafe {
+                    if GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 {
+                        mods |= MOD_SHIFT;
+                    }
+                    if GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 {
+                        mods |= MOD_CTRL;
+                    }
+                    if GetAsyncKeyState(VK_MENU.0 as i32) < 0 {
+                        mods |= MOD_ALT;
+                    }
+                }
+                if let Some((act, act_mods)) = classify_win_combo(k.vkCode, mods) {
+                    if let Ok(mut s) = STATE.lock() {
+                        s.other = true;
+                    }
+                    EATEN[vki].store(true, Ordering::SeqCst);
+                    mask_start();
                     let h = HWND(TARGET.load(Ordering::SeqCst) as *mut _);
                     unsafe {
-                        let _ = PostMessageW(Some(h), MSG.load(Ordering::SeqCst), WPARAM(100), LPARAM(0));
+                        let _ = PostMessageW(Some(h), MSG.load(Ordering::SeqCst), WPARAM(act), LPARAM(act_mods as isize));
                     }
                     return LRESULT(1);
                 }
-            }
-        }
-        if let (true, false, Some(code)) = (down, injected, ours) {
-            // Win really held now (a release lost at Win+L must never turn plain digits into bar clicks)
-            let win_down = STATE.lock().map(|s| s.down).unwrap_or(false) && unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 };
-            let other_mod = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 || GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 || GetAsyncKeyState(VK_MENU.0 as i32) < 0 };
-            if win_down && !other_mod {
-                if let Ok(mut s) = STATE.lock() {
-                    s.other = true;
-                }
-                EATEN.store(k.vkCode, Ordering::SeqCst);
-                // Windows never saw this key, so it would take the Win release as "Win alone" and open its Start
-                mask_start();
-                let h = HWND(TARGET.load(Ordering::SeqCst) as *mut _);
-                unsafe {
-                    let _ = PostMessageW(Some(h), MSG.load(Ordering::SeqCst), WPARAM(code), LPARAM(0));
-                }
-                return LRESULT(1);
             }
         }
         let d = STATE.lock().map(|mut s| s.feed_at(k.vkCode, down, injected, k.time)).unwrap_or(Decision::Pass);
@@ -172,6 +229,7 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 /// Install the hook on this thread (it must pump messages); `msg` is posted to `target` when Win is tapped alone.
 pub fn install(target: HWND, msg: u32) -> Option<HHOOK> {
+    reset_state();
     TARGET.store(target.0 as isize, Ordering::SeqCst);
     MSG.store(msg, Ordering::SeqCst);
     unsafe {
@@ -312,6 +370,34 @@ mod tests {
         // the right Win key alone opens like the left one
         w.feed(0x5C, true, false);
         assert_eq!(w.feed(0x5C, false, false), Decision::OpenLauncher);
+        // LWin + RWin together is not a single Win tap
+        w.feed(0x5B, true, false);
+        w.feed(0x5C, true, false);
+        assert_eq!(w.feed(0x5C, false, false), Decision::Pass);
+        assert_eq!(w.feed(0x5B, false, false), Decision::Pass);
+    }
+
+    #[test]
+    fn taskbar_win_combos_classified_accurately() {
+        // Win+1..9 and Win+0 with plain / Shift / Ctrl / Alt / Ctrl+Shift
+        for (vk, slot) in [(0x31, 1), (0x35, 5), (0x39, 9), (0x30, 10)] {
+            for mods in [0, MOD_SHIFT, MOD_CTRL, MOD_ALT, MOD_CTRL | MOD_SHIFT] {
+                assert_eq!(classify_win_combo(vk, mods), Some((slot, mods)));
+            }
+            assert_eq!(classify_win_combo(vk, MOD_ALT | MOD_CTRL), None);
+        }
+        // Named taskbar shortcuts
+        assert_eq!(classify_win_combo(0x53, 0), Some((ACT_SEARCH, 0)));
+        assert_eq!(classify_win_combo(0x41, 0), Some((ACT_QUICK, 0)));
+        assert_eq!(classify_win_combo(0x54, 0), Some((ACT_BAR_FOCUS, 0)));
+        assert_eq!(classify_win_combo(0x42, 0), Some((ACT_TRAY_FOCUS, 0)));
+        assert_eq!(classify_win_combo(0x4E, 0), Some((ACT_CALENDAR, 0)));
+        assert_eq!(classify_win_combo(0x58, 0), Some((ACT_WINX, 0)));
+        // Windows shortcuts must pass through untouched
+        assert_eq!(classify_win_combo(0x53, MOD_SHIFT), None); // Win+Shift+S Snipping Tool
+        assert_eq!(classify_win_combo(0x45, 0), None);         // Win+E Explorer
+        assert_eq!(classify_win_combo(0x44, MOD_CTRL), None);  // Win+Ctrl+D Virtual desktop
+        assert_eq!(classify_win_combo(0x54, MOD_SHIFT), None); // Win+Shift+T
     }
 }
 

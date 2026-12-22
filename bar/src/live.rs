@@ -223,7 +223,7 @@ const T_DND_HOVER: usize = 16;
 /// (an island set to hide there goes away at once, so the choice shows on the bar itself).
 fn page_island(k: PanelKind) -> Option<usize> {
     match k {
-        PanelKind::Start | PanelKind::Launcher | PanelKind::Menu(_) | PanelKind::Preview(_) | PanelKind::BarMenu(BarMenu::Start) => Some(APPS),
+        PanelKind::Start | PanelKind::Launcher | PanelKind::Menu(_) | PanelKind::Preview(_) | PanelKind::ThumbMenu(_) | PanelKind::DockOverflow | PanelKind::BarMenu(BarMenu::Start) => Some(APPS),
         PanelKind::Quick | PanelKind::Tray | PanelKind::Calendar | PanelKind::BarMenu(BarMenu::Clock | BarMenu::Status | BarMenu::Lang) => Some(STATUS),
         PanelKind::WsMenu(_) => Some(LEFT),
         _ => None,
@@ -330,12 +330,20 @@ fn start_anim() {
 }
 
 /// A DWM live thumbnail of `src` drawn into `dst` at `r` (window coordinates), keeping its shape.
+/// Skips hung or 0x0 windows so they never block or leave a blank stretched frame over the fallback icon.
 fn thumbnail(dst: HWND, src: HWND, r: R) -> Option<isize> {
     use windows::Win32::Graphics::Dwm::*;
     unsafe {
+        if !IsWindow(Some(src)).as_bool() || IsHungAppWindow(src).as_bool() {
+            return None;
+        }
         let th = DwmRegisterThumbnail(dst, src).ok()?;
         let sz = DwmQueryThumbnailSourceSize(th).unwrap_or_default();
-        let (sw, sh) = (sz.cx.max(1) as f32, sz.cy.max(1) as f32);
+        if sz.cx <= 0 || sz.cy <= 0 {
+            let _ = DwmUnregisterThumbnail(th);
+            return None;
+        }
+        let (sw, sh) = (sz.cx as f32, sz.cy as f32);
         let k = (r.w / sw).min(r.h / sh);
         let (w, h) = (sw * k, sh * k);
         let (x, y) = (r.x + (r.w - w) / 2.0, r.y + (r.h - h) / 2.0);
@@ -397,6 +405,8 @@ enum PanelKind {
     Launcher,
     Quick,
     Tray,
+    /// overflowed dock apps popup
+    DockOverflow,
     /// right-click menu of dock item i
     Menu(usize),
     /// right-click menu of workspace i
@@ -404,6 +414,8 @@ enum PanelKind {
     Settings,
     /// window previews of dock item i (never takes the focus)
     Preview(usize),
+    /// right-click menu for a single window from a preview card
+    ThumbMenu(isize),
     /// a menu of the bar itself (language list, empty bar, clock)
     BarMenu(BarMenu),
     /// the tooltip of a bar item (never takes the focus)
@@ -510,6 +522,7 @@ fn panel_from(kind: PanelKind) -> Option<Hit> {
         PanelKind::Launcher => Hit::Search,
         PanelKind::Quick => Hit::Quick,
         PanelKind::Tray => Hit::Tray,
+        PanelKind::DockOverflow => Hit::DockOverflow,
         PanelKind::Calendar => Hit::Clock,
         PanelKind::Menu(i) => Hit::Dock(i),
         PanelKind::WsMenu(i) => Hit::Workspace(i),
@@ -519,7 +532,7 @@ fn panel_from(kind: PanelKind) -> Option<Hit> {
         PanelKind::BarMenu(BarMenu::Status) => Hit::Quick,
         // a window preview holds DWM's live pictures (they cannot grow): it only fades, like a tooltip
         // the Settings window opens from Start's footer or the bar's menu: it fades in the middle of the screen
-        PanelKind::BarMenu(BarMenu::Bar) | PanelKind::Preview(_) | PanelKind::Tip(_) | PanelKind::Settings => return None,
+        PanelKind::BarMenu(BarMenu::Bar) | PanelKind::Preview(_) | PanelKind::ThumbMenu(_) | PanelKind::Tip(_) | PanelKind::Settings => return None,
     })
 }
 
@@ -577,6 +590,8 @@ struct App {
     closing: Option<Panel>,
     /// a pinned app being dragged to a new place on the bar: (bar, app id, start x, moved yet)
     drag_pin: Option<(usize, String, f32, bool)>,
+    /// an unpinned running app being reordered along the bar: (bar, dock key, start along, moved yet)
+    drag_run: Option<(usize, String, f32, bool)>,
     /// an island carried by the pointer: (bar, island, where the press was, the press inside the island, moved)
     drag_isl: Option<(usize, usize, (f32, f32), (f32, f32), bool)>,
     /// the bar item whose tooltip waits for T_TIP
@@ -592,6 +607,9 @@ struct App {
     cal_fail: Option<std::time::Instant>,
     /// the self-test's own maximized window (test copies on a hidden desktop only)
     test_win: isize,
+    show_desk: crate::showdesk::ShowDesktop,
+    /// bar island HWND currently holding keyboard focus (WS_EX_NOACTIVATE temporarily cleared)
+    focus_hwnd: isize,
 }
 
 thread_local! {
@@ -719,6 +737,9 @@ fn destroy_surface(mut surf: Surface) {
 }
 
 fn destroy_panel(p: Panel) {
+    if matches!(p.kind, PanelKind::Preview(_)) {
+        dnd::revoke(p.surf.hwnd);
+    }
     unsafe {
         for th in p.thumbs {
             let _ = windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail(th);
@@ -886,12 +907,18 @@ impl App {
             let first = |k: usize| if k == LEFT && self.m.cfg.left >= 2 { 0.0 } else { 1.0 };
             let (fold, maxed) = old.iter().find(|o| o.0 == mon.handle).map(|o| (o.1, o.2)).unwrap_or(([0, 1, 2].map(|k| (first(k), first(k), now)), false));
             let s = mon.scale();
-            let strip = ((ISL_H + EDGE * 2.0) * s).ceil() as i32;
+            let strip = crate::baropts::strip_height(&self.m.cfg, s);
             let (x, w) = (mon.rect.left, mon.rect.right - mon.rect.left);
             // the islands lie on a strip of the whole screen: any island can be dragged to any screen edge
-            // (Sajjad 2026-11-29/30); the full bar keeps its bottom band
+            // (Sajjad 2026-11-29/30); the full bar keeps its top or bottom band
             let whole = !self.m.cfg.full;
-            let (y, h) = if whole { (mon.rect.top, mon.rect.bottom - mon.rect.top) } else { (mon.rect.bottom - strip, strip) };
+            let (y, h) = if whole {
+                (mon.rect.top, mon.rect.bottom - mon.rect.top)
+            } else if self.m.cfg.full_top {
+                (mon.rect.top, strip)
+            } else {
+                (mon.rect.bottom - strip, strip)
+            };
             self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold, maxed, moving: false, fill: None, fill_new: false });
         }
         self.last_rebuild = Some(std::time::Instant::now());
@@ -931,11 +958,13 @@ impl App {
             return None;
         }
         let s = b.mon.scale();
+        let sm = crate::baropts::size_metrics(c.icon_size);
         if c.full {
-            return Some((crate::ui::FULL_H * s).ceil() as i32);
+            let px = (sm.full_h * s).ceil() as i32;
+            return Some(if c.full_top { -px } else { px });
         }
         let bottom = [LEFT, APPS, STATUS].iter().any(|&k| !(k == LEFT && c.left >= 2) && c.isl_pos[k].is_none_or(|p| p.0 == Edge::Bottom));
-        bottom.then(|| ((ISL_H + EDGE * 2.0) * s).ceil() as i32)
+        bottom.then(|| ((sm.isl_h + EDGE * 2.0) * s).ceil() as i32)
     }
 
     /// "Reserve space" with a maximized app on a monitor: the strip under its islands shows a heavily blurred wash
@@ -943,7 +972,7 @@ impl App {
     /// The full-width bar fills its strip itself. No maximized app or Full screen: no strip window.
     fn fill_sync(&mut self) {
         let panel_open = self.panel.is_some() || self.closing.is_some();
-        let px: Vec<Option<i32>> = self.bars.iter().map(|b| if self.m.cfg.full { None } else { self.strip_px(b) }).collect();
+        let px: Vec<Option<i32>> = self.bars.iter().map(|b| if self.m.cfg.full { None } else { self.strip_px(b).filter(|&p| p > 0) }).collect();
         let mut pt = POINT { x: i32::MIN / 2, y: i32::MIN / 2 };
         unsafe {
             let _ = GetCursorPos(&mut pt);
@@ -1038,7 +1067,12 @@ impl App {
         let monitor = if multi { Some(b.mon.handle) } else { None };
         let old_keys: Vec<String> = b.dock.iter().map(|d| d.key.clone()).collect();
         let mut lost = false;
-        b.dock = dock(&self.m.cfg.pins, &self.m.apps, &self.m.windows, self.m.fg, monitor);
+        b.dock = if self.m.cfg.never_combine {
+            crate::baropts::dock_uncombined(&self.m.cfg.pins, &self.m.apps, &self.m.windows, self.m.fg, monitor)
+        } else {
+            dock(&self.m.cfg.pins, &self.m.apps, &self.m.windows, self.m.fg, monitor)
+        };
+        dnd::apply_run_order(&mut b.dock, &self.m.run_order);
         // the tiles moved (a window opened or closed): the hover follows the pointer, not the old index
         let moved = b.dock.iter().map(|d| &d.key).ne(old_keys.iter());
         if moved && matches!(b.hover, Some(Hit::Dock(_))) {
@@ -1159,6 +1193,7 @@ impl App {
                 Some(PanelKind::Start) if self.m.start_view == StartView::Search => Some(Hit::Search),
                 Some(PanelKind::Start) => Some(Hit::Start),
                 Some(PanelKind::Launcher) => Some(Hit::Search),
+                Some(PanelKind::DockOverflow) => Some(Hit::DockOverflow),
                 _ => None,
             };
             self.m.draw_only = Some(pill);
@@ -1483,7 +1518,7 @@ impl App {
         if page_island(kind).is_some() {
             self.fold_check();
         }
-        if matches!(kind, PanelKind::Start | PanelKind::Launcher | PanelKind::Settings) {
+        if matches!(kind, PanelKind::Start | PanelKind::Launcher | PanelKind::Settings | PanelKind::DockOverflow) {
             self.mark_page_buttons();
         }
         // how long a page takes from the click (or key) to its first frame on screen
@@ -1493,12 +1528,17 @@ impl App {
     }
 
     fn open_panel_inner(&mut self, kind: PanelKind, bar: usize) {
+        self.unfocus_bar();
         let Some(b) = self.bars.get(bar) else { return };
         let mon = b.mon.clone();
         let (x, y) = (mon.rect.left, mon.rect.top);
         // the window is made tiny and hidden; the first paint measures the panel and sizes the window to it,
         // so the blur behind covers the panel only (Sajjad: nothing else on the screen may blur)
-        let ex = if matches!(kind, PanelKind::Preview(_) | PanelKind::Tip(_)) { WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT } else { WS_EX_TOOLWINDOW | WS_EX_TOPMOST };
+        let ex = match kind {
+            PanelKind::Tip(_) => WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            PanelKind::Preview(_) => WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            _ => WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        };
         let Some(hwnd) = create_window(PANEL_CLASS, ex, x, y, 1, 1) else { return };
         // window previews keep DWM's acrylic: DWM draws its live thumbnails into that window, and whether they
         // lie above a backdrop visual was never seen on a real screen
@@ -1522,6 +1562,8 @@ impl App {
         let m = &mut self.m;
         m.hover = None;
         m.pressed = None;
+        m.panel_focus = None;
+        m.panel_focus_snap = true;
         m.plate = None;
         m.ctx = None;
         m.armed = None;
@@ -1535,6 +1577,13 @@ impl App {
         m.flast = None;
         if kind == PanelKind::Tray {
             m.tray_pin_mode = false;
+        }
+        if kind == PanelKind::DockOverflow {
+            m.ovf_scroll = 0.0;
+        }
+        if matches!(kind, PanelKind::Preview(_)) {
+            m.prev_scroll = 0.0;
+            dnd::register_preview(hwnd);
         }
         if kind == PanelKind::Quick {
             m.ai_last = rtbcore::aiwall::last_saved();
@@ -2063,9 +2112,14 @@ impl App {
                 let anchor = hit_rect(Hit::Tray).unwrap_or(shift(b.lay.rest[STATUS]));
                 draw_tray(cv, &t, &mut self.m, &mut p.surf.icons, anchor, s)
             }
+            PanelKind::DockOverflow => {
+                let anchor = hit_rect(Hit::DockOverflow).unwrap_or(shift(b.lay.rest[APPS]));
+                let start = b.lay.overflow_start.unwrap_or(b.dock.len());
+                crate::overflow::draw_dock_overflow(cv, &t, &mut self.m, &mut p.surf.icons, &b.dock, start, anchor, s)
+            }
             PanelKind::Menu(i) => {
                 let rows = b.dock.get(i).map(|d| dock_menu(d, &self.m)).unwrap_or_default();
-                let anchor = hit_rect(Hit::Dock(i)).unwrap_or(shift(b.lay.rest[APPS]));
+                let anchor = hit_rect(Hit::Dock(i)).or_else(|| hit_rect(Hit::DockOverflow)).unwrap_or(shift(b.lay.rest[APPS]));
                 let (r, hs) = draw_menu(cv, &t, &self.m, &rows, anchor, w, s, p.hover);
                 (r, hs, vec![])
             }
@@ -2103,12 +2157,35 @@ impl App {
             }
             PanelKind::Preview(i) => {
                 let d = b.dock.get(i).cloned().unwrap_or_default();
-                let anchor = hit_rect(Hit::Dock(i)).unwrap_or(shift(b.lay.rest[APPS]));
-                let (r, hs, fr) = draw_preview(cv, &t, &mut self.m, &mut p.surf.icons, &d, anchor, w, s, p.hover);
-                frames = fr.into_iter().zip(d.windows.iter().copied()).collect::<Vec<(R, isize)>>();
+                let anchor = hit_rect(Hit::Dock(i)).or_else(|| hit_rect(Hit::DockOverflow)).unwrap_or(shift(b.lay.rest[APPS]));
+                let (r, hs, fr) = crate::preview::draw_preview_grid(cv, &t, &mut self.m, &mut p.surf.icons, &d, anchor, w, h, s, p.hover);
+                frames = fr;
+                (r, hs, vec![])
+            }
+            PanelKind::ThumbMenu(hw) => {
+                let rows = crate::preview::thumb_menu(hw);
+                let anchor = shift(self.menu_at);
+                let (r, hs) = draw_menu(cv, &t, &self.m, &rows, anchor, w, s, p.hover);
                 (r, hs, vec![])
             }
         };
+        // Gliding keyboard focus ring on panels, menus, and in-page context menus (G6)
+        if let Some(fh) = self.m.panel_focus {
+            if let Some((fr, _)) = hits.iter().find(|(_, hh)| *hh == fh) {
+                if self.m.panel_focus_snap {
+                    crate::kbnav::snap_focus_ring(&mut self.m.fx, "kbp", *fr);
+                    self.m.panel_focus_snap = false;
+                }
+                let ring_rad = match fh {
+                    Hit::Menu(_) | Hit::Ctx(_) => 10.0 * s,
+                    Hit::Thumb(_) | Hit::ThumbClose(_) => 8.0 * s,
+                    _ => 12.0 * s,
+                };
+                if crate::kbnav::draw_focus_ring(cv, &t, &mut self.m.fx, "kbp", *fr, ring_rad, s) {
+                    start_anim();
+                }
+            }
+        }
         cv.offset(0.0, 0.0);
         if layer {
             cv.pop_layer();
@@ -2160,7 +2237,7 @@ impl App {
             PanelKind::Settings => 24.0,
             PanelKind::Quick | PanelKind::Calendar => 20.0,
             PanelKind::Preview(_) => 16.0,
-            PanelKind::Tray | PanelKind::Menu(_) | PanelKind::WsMenu(_) | PanelKind::BarMenu(_) => 14.0,
+            PanelKind::Tray | PanelKind::DockOverflow | PanelKind::Menu(_) | PanelKind::ThumbMenu(_) | PanelKind::WsMenu(_) | PanelKind::BarMenu(_) => 14.0,
             PanelKind::Tip(_) => 8.0,
         } * s;
         if want != p.rect {
@@ -2190,7 +2267,7 @@ impl App {
             }
         }
         // live window previews: DWM draws each window's thumbnail into its frame
-        if !frames.is_empty() && p.thumbs_for != frames {
+        if p.thumbs_for != frames {
             for th in p.thumbs.drain(..) {
                 unsafe {
                     let _ = windows::Win32::Graphics::Dwm::DwmUnregisterThumbnail(th);
@@ -2324,7 +2401,7 @@ impl App {
     fn hiding(&self, i: usize, k: usize) -> bool {
         let c = &self.m.cfg;
         let Some(b) = self.bars.get(i) else { return false };
-        (k == LEFT && c.left >= 2) || (b.maxed && c.gives_way(k))
+        (k == LEFT && c.left >= 2) || c.auto_hide || (b.maxed && c.gives_way(k))
     }
 
     /// The pointer reached island `k` (its handle, or the island on its way out): it slides in.
@@ -2355,7 +2432,7 @@ impl App {
             }
         }
         let page = self.panel.as_ref().and_then(|p| page_island(p.kind).map(|k| (p.bar, k)));
-        let carried = self.m.ddrag.is_some() || self.drag_pin.is_some() || self.m.dock_drop.is_some();
+        let carried = self.m.ddrag.is_some() || self.drag_pin.is_some() || self.drag_run.is_some() || self.m.dock_drop.is_some();
         let now = std::time::Instant::now();
         let mut watch = false;
         let mut moved = false;
@@ -2367,7 +2444,8 @@ impl App {
                 let s = b.mon.scale();
                 let (px, py) = ((pt.x - b.origin.0) as f32, (pt.y - b.origin.1) as f32);
                 let here = b.lay.isl(k).has(px, py) || (b.fold[k].1 >= 1.0 && b.lay.rest[k].inset(-(EDGE * s + 3.0), -(EDGE * s + 3.0)).has(px, py));
-                let keep = !gone && (here || page == Some((i, k)) || (k == APPS && carried));
+                let focused = self.m.bar_focus.is_some_and(|(bi, hh)| bi == i && hit_island(&hh) == Some(k));
+                let keep = !gone && (here || focused || page == Some((i, k)) || (k == APPS && carried));
                 let want = if !hide || keep { 1.0 } else { 0.0 };
                 let b = &mut self.bars[i];
                 if want != b.fold[k].1 {
@@ -2422,6 +2500,368 @@ impl App {
     }
 
     // -----------------------------------------------------------------------------------------------------------
+    /// Release keyboard focus from the bar and restore WS_EX_NOACTIVATE.
+    fn unfocus_bar(&mut self) {
+        let had = self.m.bar_focus.take().is_some();
+        if self.focus_hwnd != 0 {
+            crate::kbnav::set_noactivate(HWND(self.focus_hwnd as *mut _), true);
+            self.focus_hwnd = 0;
+        }
+        if had {
+            self.fold_check();
+            for i in 0..self.bars.len() {
+                self.paint_bar(i);
+            }
+        }
+    }
+
+    /// Focus a bar island (`Win+T` -> APPS, `Win+B` -> STATUS); pressing `Win+T` again cycles items.
+    fn focus_bar(&mut self, bar: usize, island: usize) {
+        self.close_panel();
+        let Some(b) = self.bars.get(bar) else { return };
+        let next_hit = if let Some((bi, cur)) = self.m.bar_focus {
+            if bi == bar && hit_island(&cur) == Some(island) {
+                crate::kbnav::step_bar(&b.lay, Some(cur), 1, Some(island))
+            } else {
+                crate::kbnav::first_bar_hit(&b.lay, island)
+            }
+        } else {
+            self.m.bar_focus_snap = true;
+            crate::kbnav::first_bar_hit(&b.lay, island)
+        };
+        let Some(hit) = next_hit else { return };
+        self.m.bar_focus = Some((bar, hit));
+        self.reveal(bar, island);
+        self.fold_check();
+        // Focus the first island window of this bar (temporarily drop WS_EX_NOACTIVATE)
+        let target_h = self.bars.get(bar).and_then(|b| b.isl.first()).map(|x| x.surf.hwnd);
+        if let Some(h) = target_h {
+            if self.focus_hwnd != 0 && self.focus_hwnd != h.0 as isize {
+                crate::kbnav::set_noactivate(HWND(self.focus_hwnd as *mut _), true);
+            }
+            crate::kbnav::set_noactivate(h, false);
+            self.focus_hwnd = h.0 as isize;
+            unsafe {
+                force_foreground(h);
+                let _ = SetFocus(Some(h));
+            }
+        }
+        start_anim();
+        self.paint_bar(bar);
+    }
+
+    /// Activate a bar item via keyboard (Enter / Space).
+    fn activate_bar_hit(&mut self, i: usize, hit: Hit) {
+        self.unfocus_bar();
+        match hit {
+            Hit::Start => self.open_panel(PanelKind::Start, i),
+            Hit::Search => self.toggle_search(i),
+            Hit::Dock(d) => self.activate_item(i, d, false),
+            Hit::DockOverflow => self.open_panel(PanelKind::DockOverflow, i),
+            Hit::Quick => self.open_panel(PanelKind::Quick, i),
+            Hit::Tray => self.open_panel(PanelKind::Tray, i),
+            Hit::TrayPinned(idx) => {
+                if let Some(ic) = self.m.tray.get(idx).cloned() {
+                    let mut pt = POINT::default();
+                    unsafe { let _ = GetCursorPos(&mut pt); }
+                    let _ = tray::click(ic.owner, ic.uid, tray::Click::Left, pt.x, pt.y);
+                }
+            }
+            Hit::Clock => self.open_calendar(i),
+            Hit::ShowDesktop => self.show_desk.toggle(&self.m.windows),
+            Hit::Lang => {
+                let front = self.app_front();
+                let list = settings::keyboard_layouts();
+                if front != 0 && list.len() > 1 {
+                    let cur = list.iter().position(|(h, _, _)| *h == self.m.kb_hkl).or_else(|| list.iter().position(|(_, l, _)| settings::lang_mark(*l) == self.m.status.kb_mark)).unwrap_or(0);
+                    let (hkl, lang, _) = list[(cur + 1) % list.len()].clone();
+                    let _ = settings::set_keyboard_layout(front, hkl, Mode::Apply);
+                    self.set_mark(settings::lang_mark(lang), hkl);
+                }
+            }
+            Hit::Meter => shell_open("taskmgr.exe"),
+            Hit::Workspace(w) => self.switch_ws(w),
+            Hit::WsAdd => {
+                let idx = self.m.ws.add();
+                self.m.cfg.workspaces = self.m.ws.names();
+                self.m.cfg.save();
+                self.switch_ws(idx);
+            }
+            Hit::Desk(d) => {
+                std::thread::spawn(move || { let _ = rtbcore::vdesk::switch_to(d, Mode::Apply); });
+            }
+            Hit::DeskAdd => {
+                std::thread::spawn(|| { let _ = rtbcore::vdesk::create(Mode::Apply); });
+            }
+            Hit::QSettings => self.open_panel(PanelKind::Settings, i),
+            _ => {}
+        }
+    }
+
+    /// Open the context menu for a focused bar item (Menu key / Shift+F10).
+    fn context_bar_hit(&mut self, i: usize, hit: Hit) {
+        self.unfocus_bar();
+        match hit {
+            Hit::Dock(d) => {
+                let id = self.bars.get(i).and_then(|b| b.dock.get(d)).and_then(|x| x.app_id.clone()).unwrap_or_default();
+                self.m.jump = rtbcore::apps::recent_items(&id, 6);
+                self.m.dmenu = self.dock_menu_info(i, d);
+                self.open_panel(PanelKind::Menu(d), i);
+                self.m.panel_focus = Some(Hit::Menu(0));
+            }
+            Hit::Start => {
+                self.open_panel(PanelKind::BarMenu(BarMenu::Start), i);
+                self.m.panel_focus = Some(Hit::Menu(0));
+            }
+            Hit::Clock => {
+                self.open_panel(PanelKind::BarMenu(BarMenu::Clock), i);
+                self.m.panel_focus = Some(Hit::Menu(0));
+            }
+            Hit::Quick => {
+                self.open_panel(PanelKind::BarMenu(BarMenu::Status), i);
+                self.m.panel_focus = Some(Hit::Menu(0));
+            }
+            Hit::Lang => {
+                self.m.layouts = settings::keyboard_layouts();
+                self.open_panel(PanelKind::BarMenu(BarMenu::Lang), i);
+                self.m.panel_focus = Some(Hit::Menu(0));
+            }
+            Hit::Workspace(w) | Hit::Desk(w) => {
+                self.open_panel(PanelKind::WsMenu(w), i);
+                self.m.panel_focus = Some(Hit::Menu(0));
+            }
+            _ => {
+                self.open_panel(PanelKind::BarMenu(BarMenu::Bar), i);
+                self.m.panel_focus = Some(Hit::Menu(0));
+            }
+        }
+        self.paint_panel();
+    }
+
+    /// Handle Win + [Shift | Ctrl | Alt | Ctrl+Shift] + 1..9, 0 for dock slot `idx` (0..=9).
+    fn dock_win_shortcut(&mut self, bar: usize, idx: usize, mods: usize) {
+        let Some(d) = self.bars.get(bar).and_then(|b| b.dock.get(idx)).cloned() else { return };
+        use rtbcore::winkey::{MOD_ALT, MOD_CTRL, MOD_SHIFT};
+        if mods == (MOD_CTRL | MOD_SHIFT) {
+            self.close_panel();
+            if let Some(tg) = d.app_id.as_ref().and_then(|id| self.m.apps.iter().find(|a| &a.id == id)).map(|a| if a.path.is_empty() { a.launch_target() } else { a.path.clone() }) {
+                shell_bg("runas", util::wide(&tg));
+            }
+        } else if mods == MOD_SHIFT {
+            self.close_panel();
+            if let Some(id) = d.app_id {
+                launch_bg(&id);
+            }
+        } else if mods == MOD_ALT {
+            let id = d.app_id.clone().unwrap_or_default();
+            self.m.jump = rtbcore::apps::recent_items(&id, 6);
+            self.m.dmenu = self.dock_menu_info(bar, idx);
+            self.open_panel(PanelKind::Menu(idx), bar);
+            self.m.panel_focus = self.panel.as_ref().and_then(|p| crate::kbnav::step_linear(&p.hits, None, 1));
+            self.paint_panel();
+        } else if mods == MOD_CTRL {
+            // Cycle windows of this app without minimizing a single window
+            self.close_panel();
+            if d.windows.is_empty() {
+                if let Some(id) = d.app_id {
+                    launch_bg(&id);
+                }
+                return;
+            }
+            let fg = unsafe { GetForegroundWindow().0 as isize };
+            let pos = d.windows.iter().position(|w| *w == fg).map(|p| (p + 1) % d.windows.len()).unwrap_or(0);
+            let h = HWND(d.windows[pos] as *mut _);
+            unsafe {
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindowAsync(h, SW_RESTORE);
+                }
+                if !IsHungAppWindow(h).as_bool() {
+                    SwitchToThisWindow(h, true);
+                }
+            }
+        } else {
+            self.close_panel();
+            self.activate_item(bar, idx, false);
+        }
+    }
+
+    /// Keyboard navigation for in-page context menus (`m.ctx`), all bar/app menus, and all panels (G6).
+    fn handle_panel_kb(&mut self, k: VIRTUAL_KEY, shift: bool) -> bool {
+        let Some(kind) = self.kind() else { return false };
+        // 1. In-page context menu (`m.ctx`): Arrows / Tab / Enter / Space / Esc
+        if self.m.ctx.is_some() {
+            let ctx_hits: Vec<(R, Hit)> = self
+                .panel
+                .as_ref()
+                .map(|p| p.hits.iter().copied().filter(|(_, hh)| matches!(hh, Hit::Ctx(_))).collect())
+                .unwrap_or_default();
+            match k {
+                VK_UP | VK_DOWN | VK_TAB => {
+                    let delta = if k == VK_UP || (k == VK_TAB && shift) { -1 } else { 1 };
+                    let cur = self.m.panel_focus.filter(|h| matches!(h, Hit::Ctx(_)));
+                    if cur.is_none() {
+                        self.m.panel_focus_snap = true;
+                    }
+                    self.m.panel_focus = crate::kbnav::step_linear(&ctx_hits, cur, delta);
+                    self.paint_panel();
+                    return true;
+                }
+                VK_RETURN | VK_SPACE => {
+                    let target = self.m.panel_focus.and_then(|h| match h { Hit::Ctx(i) => Some(i), _ => None })
+                        .or_else(|| ctx_hits.first().and_then(|(_, h)| match h { Hit::Ctx(i) => Some(*i), _ => None }));
+                    self.m.panel_focus = None;
+                    if let Some(idx) = target {
+                        self.ctx_click(idx);
+                    } else {
+                        self.m.ctx = None;
+                        self.paint_panel();
+                    }
+                    return true;
+                }
+                VK_ESCAPE => {
+                    self.m.ctx = None;
+                    self.m.panel_focus = None;
+                    self.paint_panel();
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        // Start & Search keep their existing rich navigation (only Space/Tab handled there)
+        if matches!(kind, PanelKind::Start | PanelKind::Launcher) {
+            return false;
+        }
+
+        let hits = self.panel.as_ref().map(|p| p.hits.clone()).unwrap_or_default();
+        let is_menu = matches!(kind, PanelKind::Menu(_) | PanelKind::ThumbMenu(_) | PanelKind::WsMenu(_) | PanelKind::BarMenu(_));
+        match k {
+            VK_ESCAPE => {
+                if kind == PanelKind::Quick && self.m.qpage != QPage::None {
+                    self.panel_click(Hit::QBack, 0.0);
+                    self.m.panel_focus = None;
+                } else {
+                    self.close_panel();
+                }
+                true
+            }
+            VK_TAB => {
+                if self.m.panel_focus.is_none() {
+                    self.m.panel_focus_snap = true;
+                }
+                self.m.panel_focus = crate::kbnav::step_linear(&hits, self.m.panel_focus, if shift { -1 } else { 1 });
+                if let Some(p) = self.panel.as_mut() {
+                    p.hover = self.m.panel_focus;
+                }
+                self.m.hover = self.m.panel_focus;
+                self.paint_panel();
+                true
+            }
+            VK_HOME | VK_END => {
+                let ord = crate::kbnav::ordered_panel_hits(&hits);
+                if self.m.panel_focus.is_none() {
+                    self.m.panel_focus_snap = true;
+                }
+                self.m.panel_focus = if k == VK_HOME { ord.first() } else { ord.last() }.map(|(_, h)| *h);
+                if let Some(p) = self.panel.as_mut() {
+                    p.hover = self.m.panel_focus;
+                }
+                self.m.hover = self.m.panel_focus;
+                self.paint_panel();
+                true
+            }
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+                // Left/Right on a focused slider adjusts it by 5%
+                if matches!(k, VK_LEFT | VK_RIGHT) {
+                    if let Some(Hit::QSlider(idx)) = self.m.panel_focus {
+                        if let Some(sr) = self.panel.as_ref().and_then(|p| p.sliders.get(idx).copied()).filter(|r| r.w > 1.0) {
+                            let cur = match (kind, idx) {
+                                (PanelKind::Settings, 0) => self.m.cfg.strength as f32 / 100.0,
+                                (PanelKind::Settings, 1) => self.m.cfg.transp as f32 / 100.0,
+                                (PanelKind::Quick, 0) => self.m.status.brightness.unwrap_or(50) as f32 / 100.0,
+                                (PanelKind::Quick, 1) => self.m.status.volume as f32 / 100.0,
+                                _ => 0.5,
+                            };
+                            let next = (cur + if k == VK_RIGHT { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
+                            self.panel_click(Hit::QSlider(idx), sr.x + sr.w * next);
+                            if kind == PanelKind::Settings {
+                                self.m.cfg.save();
+                            }
+                            return true;
+                        }
+                    }
+                }
+                let dir = match k {
+                    VK_LEFT => crate::kbnav::Dir::Left,
+                    VK_RIGHT => crate::kbnav::Dir::Right,
+                    VK_UP => crate::kbnav::Dir::Up,
+                    _ => crate::kbnav::Dir::Down,
+                };
+                if self.m.panel_focus.is_none() {
+                    self.m.panel_focus_snap = true;
+                }
+                self.m.panel_focus = if is_menu {
+                    crate::kbnav::step_linear(&hits, self.m.panel_focus, if k == VK_UP || k == VK_LEFT { -1 } else { 1 })
+                } else {
+                    crate::kbnav::step_spatial(&hits, self.m.panel_focus, dir)
+                };
+                if let Some(p) = self.panel.as_mut() {
+                    p.hover = self.m.panel_focus;
+                }
+                self.m.hover = self.m.panel_focus;
+                self.paint_panel();
+                true
+            }
+            VK_RETURN | VK_SPACE => {
+                let target = self.m.panel_focus.or_else(|| crate::kbnav::step_linear(&hits, None, 1));
+                if let Some(hit) = target {
+                    let cx = hits.iter().find(|(_, hh)| *hh == hit).map(|(r, _)| r.cx()).unwrap_or(0.0);
+                    self.panel_click(hit, cx);
+                }
+                true
+            }
+            VK_APPS | VK_F10 if k == VK_APPS || shift => {
+                let Some(hit) = self.m.panel_focus else { return true };
+                let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+                let rect = hits.iter().find(|(_, hh)| *hh == hit).map(|(r, _)| *r).unwrap_or_default();
+                match (kind, hit) {
+                    (PanelKind::DockOverflow, Hit::Dock(d)) => {
+                        let id = self.bars.get(bar).and_then(|b| b.dock.get(d)).and_then(|x| x.app_id.clone()).unwrap_or_default();
+                        self.m.jump = rtbcore::apps::recent_items(&id, 6);
+                        self.m.dmenu = self.dock_menu_info(bar, d);
+                        self.open_panel(PanelKind::Menu(d), bar);
+                        self.m.panel_focus = Some(Hit::Menu(0));
+                        self.paint_panel();
+                    }
+                    (PanelKind::Tray, Hit::Dock(idx)) => {
+                        if let Some(ic) = self.m.tray.get(idx).cloned() {
+                            let (ox, oy) = self.panel.as_ref().map(|p| p.origin).unwrap_or((0, 0));
+                            self.close_panel();
+                            let _ = tray::click(ic.owner, ic.uid, tray::Click::Right, ox + rect.cx() as i32, oy + rect.cy() as i32);
+                        }
+                    }
+                    (PanelKind::Preview(i), Hit::Thumb(idx)) => {
+                        if let Some(hw) = self.bars.get(bar).and_then(|b| b.dock.get(i)).and_then(|d| d.windows.get(idx).copied()) {
+                            let (bx, by) = self.bars.get(bar).map(|b| b.origin).unwrap_or((0, 0));
+                            let (px, py) = self.panel.as_ref().map(|p| p.origin).unwrap_or((0, 0));
+                            self.menu_at = R::new(rect.cx() + (px - bx) as f32, rect.cy() + (py - by) as f32, 1.0, 1.0);
+                            self.open_panel(PanelKind::ThumbMenu(hw), bar);
+                            self.m.panel_focus = Some(Hit::Menu(0));
+                            self.paint_panel();
+                        }
+                    }
+                    _ => {
+                        self.m.ctx = self.ctx_for(hit, R::new(rect.x + 8.0, rect.cy(), 0.0, 0.0));
+                        self.m.panel_focus = None;
+                        self.paint_panel();
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     // actions (real: they run only from the user's own clicks and keys)
 
     /// A tile clicked. `page_was_open`: a page was in front, so the app is brought forward, never minimized.
@@ -4310,7 +4750,9 @@ impl App {
                             if IsIconic(h).as_bool() {
                                 let _ = ShowWindowAsync(h, SW_RESTORE);
                             }
-                            SwitchToThisWindow(h, true);
+                            if !IsHungAppWindow(h).as_bool() {
+                                SwitchToThisWindow(h, true);
+                            }
                         }
                     }
                 }
@@ -4332,6 +4774,26 @@ impl App {
             Hit::TrayPinToggle if kind == Some(PanelKind::Tray) => {
                 self.m.tray_pin_mode = !self.m.tray_pin_mode;
                 self.paint_panel();
+                return;
+            }
+            Hit::Dock(i) if kind == Some(PanelKind::DockOverflow) => {
+                let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                self.close_panel();
+                if shift && ctrl {
+                    if let Some(d) = self.bars.get(bar).and_then(|b| b.dock.get(i)).cloned() {
+                        if let Some(tg) = d.app_id.as_ref().and_then(|id| self.m.apps.iter().find(|a| &a.id == id)).map(|a| if a.path.is_empty() { a.launch_target() } else { a.path.clone() }) {
+                            shell_bg("runas", util::wide(&tg));
+                        }
+                    }
+                } else if shift {
+                    if let Some(id) = self.bars.get(bar).and_then(|b| b.dock.get(i)).and_then(|x| x.app_id.clone()) {
+                        launch_bg(&id);
+                    }
+                } else {
+                    self.activate_item(bar, i, true);
+                }
                 return;
             }
             Hit::Dock(i) if kind == Some(PanelKind::Tray) => {
@@ -4395,6 +4857,7 @@ impl App {
         let (kind, bar) = (p.kind, p.bar);
         let rows = match kind {
             PanelKind::Menu(i) => self.bars.get(bar).and_then(|b| b.dock.get(i)).map(|d| dock_menu(d, &self.m)).unwrap_or_default(),
+            PanelKind::ThumbMenu(hw) => crate::preview::thumb_menu(hw),
             PanelKind::WsMenu(_) => ws_menu(&self.m),
             PanelKind::BarMenu(k) => bar_menu(k, &self.m),
             _ => vec![],
@@ -4553,7 +5016,7 @@ impl App {
                 return;
             }
             MenuAct::TaskManager => shell_open("taskmgr.exe"),
-            MenuAct::ShowDesktop => show_desktop(),
+            MenuAct::ShowDesktop => self.show_desk.toggle(&self.m.windows),
             MenuAct::BarSettings => {
                 self.open_panel(PanelKind::Settings, bar);
                 return;
@@ -4578,6 +5041,11 @@ impl App {
                 std::thread::spawn(|| {
                     let _ = rtbcore::vdesk::task_view(Mode::Apply);
                 });
+            }
+            MenuAct::WinRestore | MenuAct::WinMin | MenuAct::WinMax | MenuAct::WinOnTop(_) | MenuAct::WinClose => {
+                if let PanelKind::ThumbMenu(hw) = kind {
+                    crate::preview::exec_thumb_act(hw, act);
+                }
             }
             MenuAct::DeleteWorkspace => {
                 if let PanelKind::WsMenu(i) = kind {
@@ -4791,6 +5259,27 @@ impl App {
             }
             14 => {
                 c.magnify = !c.magnify;
+            }
+            40 => {
+                c.show_desktop = !c.show_desktop;
+            }
+            41 => {
+                c.auto_hide = !c.auto_hide;
+                refold = true;
+                restrip = true;
+            }
+            42 => {
+                c.full_top = v == 1;
+                rebuild = true;
+                restrip = true;
+            }
+            43 => {
+                c.never_combine = v == 1;
+            }
+            44 => {
+                c.icon_size = v.min(2);
+                rebuild = true;
+                restrip = true;
             }
             35 => {
                 // one bar along the bottom (islands dragged elsewhere come down into it; their places are kept for
@@ -5971,19 +6460,75 @@ unsafe extern "system" fn mag_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 
 unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = match m {
+        WM_KILLFOCUS => with_app(|a| {
+            if a.m.bar_focus.is_some() {
+                a.unfocus_bar();
+            }
+        })
+        .is_some(),
+        WM_KEYDOWN | WM_SYSKEYDOWN if with_app(|a| a.m.bar_focus.is_some()).unwrap_or(false) => with_app(|a| {
+            let Some((bi, cur)) = a.m.bar_focus else { return };
+            let k = VIRTUAL_KEY(wp.0 as u16);
+            let (_, shift) = key_mods();
+            match k {
+                VK_ESCAPE => a.unfocus_bar(),
+                VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
+                    let delta = if matches!(k, VK_LEFT | VK_UP) { -1 } else { 1 };
+                    if let Some(b) = a.bars.get(bi) {
+                        if let Some(next) = crate::kbnav::step_bar(&b.lay, Some(cur), delta, None) {
+                            a.m.bar_focus = Some((bi, next));
+                            if let Some(isl) = hit_island(&next) {
+                                a.reveal(bi, isl);
+                            }
+                            a.fold_check();
+                            start_anim();
+                            a.paint_bar(bi);
+                        }
+                    }
+                }
+                VK_TAB => {
+                    let delta = if shift { -1 } else { 1 };
+                    if let Some(b) = a.bars.get(bi) {
+                        if let Some(next) = crate::kbnav::step_bar(&b.lay, Some(cur), delta, None) {
+                            a.m.bar_focus = Some((bi, next));
+                            if let Some(isl) = hit_island(&next) {
+                                a.reveal(bi, isl);
+                            }
+                            a.fold_check();
+                            start_anim();
+                            a.paint_bar(bi);
+                        }
+                    }
+                }
+                VK_RETURN | VK_SPACE => a.activate_bar_hit(bi, cur),
+                VK_APPS | VK_F10 if k == VK_APPS || shift => a.context_bar_hit(bi, cur),
+                _ => {}
+            }
+        })
+        .is_some(),
         // a pinned app can be dragged to a new place (like Windows)
         WM_LBUTTONDOWN => with_app(|a| {
             let (x, y) = lparam_xy(lp);
             let Some((i, ox, oy)) = a.bar_of(h) else { return };
             if let Some(Hit::Dock(d)) = a.bars[i].lay.hit(x + ox, y + oy) {
-                if let Some(id) = a.bars[i].dock.get(d).filter(|x| x.pinned).and_then(|x| x.app_id.clone()) {
-                    dnd::reset();
+                if let Some(item) = a.bars[i].dock.get(d).cloned() {
                     let along = a.bars[i].lay.along(APPS, x + ox, y + oy);
-                    a.drag_pin = Some((i, id, along, false));
-                    unsafe {
-                        SetCapture(h);
+                    if item.pinned {
+                        if let Some(id) = item.app_id {
+                            dnd::reset();
+                            a.drag_pin = Some((i, id, along, false));
+                            unsafe {
+                                SetCapture(h);
+                            }
+                            return;
+                        }
+                    } else {
+                        a.drag_run = Some((i, item.key, along, false));
+                        unsafe {
+                            SetCapture(h);
+                        }
+                        return;
                     }
-                    return;
                 }
             }
             // an island can be carried anywhere on the screen (Sajjad 2026-11-29); it starts after a few pixels,
@@ -6004,6 +6549,9 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if let Some((_, _, _, _, moved)) = a.drag_isl.take() {
                 if moved {
                     a.m.cfg.save();
+                    a.reserve_strip();
+                    a.fill_sync();
+                    a.fold_check();
                     a.paint_all();
                 }
             }
@@ -6011,6 +6559,12 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 a.m.ddrag = None;
                 if moved {
                     a.m.cfg.save();
+                    a.paint_all();
+                }
+            }
+            if let Some((_, _, _, moved)) = a.drag_run.take() {
+                a.m.ddrag = None;
+                if moved {
                     a.paint_all();
                 }
             }
@@ -6052,6 +6606,45 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if edge != was {
                 // a new shape: the pointer holds it at its middle from now on
                 a.drag_isl = Some((i, k, p0, (f32::NAN, f32::NAN), true));
+            }
+            a.paint_bar(i);
+        })
+        .is_some(),
+        WM_MOUSEMOVE if with_app(|a| a.drag_run.is_some()).unwrap_or(false) => with_app(|a| {
+            let (x, y) = lparam_xy(lp);
+            let Some((i, ox, oy)) = a.bar_of(h) else { return };
+            let (x, y) = (x + ox, y + oy);
+            let Some((bi, key, x0, moved)) = a.drag_run.clone() else { return };
+            if bi != i {
+                return;
+            }
+            let av = a.bars[i].lay.edge[APPS].vertical();
+            let along = if av { y } else { x };
+            if !moved && (along - x0).abs() < 8.0 {
+                return;
+            }
+            a.drag_run = Some((bi, key.clone(), x0, true));
+            if !moved {
+                a.close_panel();
+            }
+            a.bars[i].preview_wait = None;
+            a.m.ddrag = Some((key.clone(), along, false));
+            {
+                let b = &mut a.bars[i];
+                if b.mag.1 > 0.0 {
+                    b.mag = (ease_val(&b.mag, MAG_S).0, 0.0, std::time::Instant::now());
+                    b.moving = true;
+                }
+            }
+            start_anim();
+            let lay_hits = a.bars[i].lay.hits.clone();
+            let over = lay_hits
+                .iter()
+                .find(|(r, hh)| matches!(hh, Hit::Dock(_)) && if av { y >= r.y && y < r.b() && x >= r.x - 20.0 && x < r.r() + 20.0 } else { x >= r.x && x < r.r() && y >= r.y - 20.0 && y < r.b() + 20.0 })
+                .and_then(|(_, hh)| if let Hit::Dock(k) = hh { Some(*k) } else { None });
+            if let Some(target_key) = over.and_then(|k| a.bars[i].dock.get(k)).filter(|d| !d.pinned).map(|d| d.key.clone()) {
+                let dock_snap = a.bars[i].dock.clone();
+                dnd::move_run_item(&dock_snap, &mut a.m.run_order, &key, &target_key);
             }
             a.paint_bar(i);
         })
@@ -6253,6 +6846,19 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     if moved {
                         // let go: it stays there from now on (saved), no click
                         a.m.cfg.save();
+                        a.reserve_strip();
+                        a.fill_sync();
+                        a.fold_check();
+                        a.paint_all();
+                        return;
+                    }
+                }
+                if let Some((_, _, _, moved)) = a.drag_run.take() {
+                    a.m.ddrag = None;
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    if moved {
                         a.paint_all();
                         return;
                     }
@@ -6304,6 +6910,13 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         a.activate_item(i, d, page_open);
                     }
                 }
+                Hit::DockOverflow => {
+                    if open == Some((PanelKind::DockOverflow, i)) {
+                        a.close_panel();
+                    } else {
+                        a.open_panel(PanelKind::DockOverflow, i);
+                    }
+                }
                 Hit::Quick => {
                     if open == Some((PanelKind::Quick, i)) {
                         a.close_panel();
@@ -6353,6 +6966,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     } else {
                         a.open_calendar(i);
                     }
+                }
+                Hit::ShowDesktop => {
+                    a.close_panel();
+                    a.show_desk.toggle(&a.m.windows);
                 }
                 Hit::Meter => {
                     // a toggle: the task manager opens, and a second click closes it
@@ -6569,6 +7186,19 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             unsafe {
                 let _ = KillTimer(Some(h), T_DND_HOVER);
             }
+            if let Some(hw) = a.m.dnd_hover_preview.take() {
+                a.close_panel();
+                let target = HWND(hw as *mut _);
+                unsafe {
+                    if IsIconic(target).as_bool() {
+                        let _ = ShowWindowAsync(target, SW_RESTORE);
+                    }
+                    if !IsHungAppWindow(target).as_bool() {
+                        force_foreground(target);
+                    }
+                }
+                return;
+            }
             if let Some((bar, d)) = a.m.dnd_hover_dock {
                 if let Some(wins) = a.bars.get(bar).and_then(|b| b.dock.get(d)).map(|x| x.windows.clone()) {
                     if wins.len() == 1 {
@@ -6659,7 +7289,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             let on_panel = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
             let on_tile = a.bars.iter().any(|b| matches!(b.hover, Some(Hit::Dock(d)) if b.dock.get(d).is_some_and(|x| !x.windows.is_empty())));
-            if !on_panel && !on_tile {
+            let dnd_active = a.m.dnd_hover_dock.is_some() || a.m.dnd_hover_preview.is_some();
+            if !on_panel && !on_tile && !dnd_active {
                 a.close_panel();
                 unsafe {
                     let _ = KillTimer(Some(h), T_PREVIEW_CLOSE);
@@ -6930,29 +7561,41 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
         })
         .is_some(),
-        // Win+1..9: the n-th button of the bar on the active window's monitor
+        // Win+1..9, Win+0 (+ Shift/Ctrl/Alt/Ctrl+Shift), Win+S/A/T/B/N/X
         WM_WINKEY if wp.0 > 0 => with_app(|a| {
             let fg = unsafe { GetForegroundWindow() };
             let mon = monitors::of_window(fg).map(|m| m.handle);
             let bar = a.bars.iter().position(|b| Some(b.mon.handle) == mon).unwrap_or(0);
-            if wp.0 == 100 || wp.0 == 101 {
-                // Win+S: our search; Win+A: our Quick Settings (toggles like Windows)
-                if wp.0 == 100 {
-                    a.toggle_search(bar);
-                    return;
+            use rtbcore::winkey::*;
+            match wp.0 {
+                ACT_SEARCH => a.toggle_search(bar),
+                ACT_QUICK => {
+                    if a.kind() == Some(PanelKind::Quick) {
+                        a.close_panel();
+                    } else {
+                        a.open_panel(PanelKind::Quick, bar);
+                    }
                 }
-                let kind = PanelKind::Quick;
-                if a.kind() == Some(kind) {
-                    a.close_panel();
-                } else {
-                    a.open_panel(kind, bar);
+                ACT_BAR_FOCUS => a.focus_bar(bar, APPS),
+                ACT_TRAY_FOCUS => a.focus_bar(bar, STATUS),
+                ACT_CALENDAR => {
+                    if a.kind() == Some(PanelKind::Calendar) {
+                        a.close_panel();
+                    } else {
+                        a.open_calendar(bar);
+                    }
                 }
-                return;
-            }
-            let n = wp.0 - 1;
-            if a.bars.get(bar).is_some_and(|b| n < b.dock.len()) {
-                a.close_panel();
-                a.activate_item(bar, n, false);
+                ACT_WINX => {
+                    if a.kind() == Some(PanelKind::BarMenu(BarMenu::Start)) {
+                        a.close_panel();
+                    } else {
+                        a.open_panel(PanelKind::BarMenu(BarMenu::Start), bar);
+                        a.m.panel_focus = Some(Hit::Menu(0));
+                        a.paint_panel();
+                    }
+                }
+                1..=10 => a.dock_win_shortcut(bar, wp.0 - 1, lp.0 as usize),
+                _ => {}
             }
         })
         .is_some(),
@@ -7465,6 +8108,15 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 return;
             }
+            // Middle-click on an overflowed dock tile opens a new window
+            if let (PanelKind::DockOverflow, Some(Hit::Dock(d))) = (p.kind, hit) {
+                let bar = p.bar;
+                if let Some(id) = a.bars.get(bar).and_then(|b| b.dock.get(d)).and_then(|x| x.app_id.clone()) {
+                    launch_bg(&id);
+                }
+                a.close_panel();
+                return;
+            }
             // Middle-click on a preview thumbnail closes that window cleanly
             if let (PanelKind::Preview(i), Some(Hit::Thumb(k))) = (p.kind, hit) {
                 if let Some(hw) = a.bars.get(p.bar).and_then(|b| b.dock.get(i)).and_then(|d| d.windows.get(k).copied()) {
@@ -7480,6 +8132,25 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let (x, y) = panel_xy(a, lp);
             let Some(p) = a.panel.as_ref() else { return };
             let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
+            // right-click on a preview card opens its window context menu (Restore/Min/Max/Keep on top/Close)
+            if let (PanelKind::Preview(i), Some(Hit::Thumb(k))) = (p.kind, hit) {
+                let bar = p.bar;
+                if let Some(hw) = a.bars.get(bar).and_then(|b| b.dock.get(i)).and_then(|d| d.windows.get(k).copied()) {
+                    let (bx, by) = a.bars.get(bar).map(|b| b.origin).unwrap_or((0, 0));
+                    let (px, py) = p.origin;
+                    a.menu_at = R::new(x + (px - bx) as f32, y + (py - by) as f32, 1.0, 1.0);
+                    a.open_panel(PanelKind::ThumbMenu(hw), bar);
+                }
+                return;
+            }
+            // right-click on an overflowed dock tile opens its dock context menu
+            if let (PanelKind::DockOverflow, Some(Hit::Dock(d))) = (p.kind, hit) {
+                let bar = p.bar;
+                a.m.jump = a.bars.get(bar).and_then(|b| b.dock.get(d)).and_then(|x| x.app_id.as_ref()).map(|id| rtbcore::apps::recent_items(id, 6)).unwrap_or_default();
+                a.m.dmenu = a.dock_menu_info(bar, d);
+                a.open_panel(PanelKind::Menu(d), bar);
+                return;
+            }
             // a tray icon: its app's own right-click menu (many tray apps have only that)
             if let (PanelKind::Tray, Some(Hit::Dock(i))) = (p.kind, hit) {
                 if let Some(ic) = a.m.tray.get(i).cloned() {
@@ -7493,6 +8164,28 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 return;
             }
             a.m.ctx = hit.and_then(|hh| a.ctx_for(hh, R::new(x, y, 0.0, 0.0)));
+            a.paint_panel();
+        })
+        .is_some(),
+        WM_MOUSEWHEEL if with_app(|a| matches!(a.kind(), Some(PanelKind::Preview(_)))).unwrap_or(false) => with_app(|a| {
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            let Some((bar, i)) = a.panel.as_ref().and_then(|p| match p.kind {
+                PanelKind::Preview(i) => Some((p.bar, i)),
+                _ => None,
+            }) else { return };
+            if let Some(b) = a.bars.get(bar) {
+                let n = b.dock.get(i).map(|d| d.windows.len()).unwrap_or(0);
+                let s = b.mon.scale();
+                let (w, h) = ((b.mon.rect.right - b.mon.rect.left) as f32, (b.mon.rect.bottom - b.mon.rect.top) as f32);
+                crate::preview::scroll_step(&mut a.m, delta, n, w, h, s);
+                a.paint_panel();
+            }
+        })
+        .is_some(),
+        WM_MOUSEWHEEL if with_app(|a| a.kind() == Some(PanelKind::DockOverflow)).unwrap_or(false) => with_app(|a| {
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
+            a.m.ovf_scroll -= delta / 120.0 * 48.0 * s;
             a.paint_panel();
         })
         .is_some(),
@@ -7692,6 +8385,10 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     }
                 }
                 a.paint_panel();
+                return;
+            }
+            // Keyboard navigation for in-page menus, all bar/dock menus, and all panels (G6)
+            if a.handle_panel_kb(k, shift) {
                 return;
             }
             // the Settings window: Up and Down move through its sections
@@ -7908,7 +8605,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
 pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bool, standalone: bool, launch: (Vec<String>, String)) -> Result<(), String> {
     taskbar::log(&format!("starting {} ({})", env!("CARGO_PKG_VERSION"), if standalone { "settings only" } else { "bar" }));
     let _com = util::Com::init();
-    dnd::init();
+    let _ole = dnd::init();
     let _ = LAUNCH.set(launch);
     // Settings only: no taskbar, no Win key, no tray, no pipe (the bar it starts takes those)
     let (target, win_key) = if standalone { (None, false) } else { (target, win_key) };
@@ -8114,7 +8811,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
             }
         });
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some() };
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_run: None, drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some(), show_desk: crate::showdesk::ShowDesktop::default(), focus_hwnd: 0 };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
