@@ -2456,9 +2456,13 @@ impl Model {
     pub fn mark(&mut self, what: &str) {
         self.steps.mark(what, &self.cfg);
     }
-    /// The change is done: a message with its Undo.
+    /// The change is done: a message with its Undo (none when nothing changed after all).
     pub fn done(&mut self, text: String) {
+        let n = self.steps.len();
         self.steps.tidy(&self.cfg);
+        if self.steps.len() < n {
+            return;
+        }
         self.toast = Some((text, std::time::Instant::now(), true));
     }
 

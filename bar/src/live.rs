@@ -2489,7 +2489,9 @@ impl App {
         for i in 0..self.bars.len() {
             self.paint_bar(i);
         }
-        if blur_flip {
+        // the open media card's time moves on while something plays
+        let plays = self.kind() == Some(PanelKind::Quick) && self.m.qpage == QPage::None && self.m.status.media_all.iter().any(|x| x.status == "playing");
+        if blur_flip || plays {
             self.paint_panel();
         }
     }
@@ -3942,10 +3944,6 @@ impl App {
             self.start_done("Page size changed".into());
         } else if let Some((name, ..)) = self.m.fsz.take() {
             self.start_done(format!("{name} has its own width"));
-        }
-        // a press without a pull changed nothing
-        if !self.m.steps.can().0 {
-            self.m.toast = None;
         }
         self.paint_panel();
     }
@@ -8109,7 +8107,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         if let Some(Hit::Ctx(k)) = a.m.panel_focus.filter(|h| matches!(h, Hit::Ctx(k) if *k >= at)) {
                             a.m.panel_focus = Some(Hit::Ctx(k + n));
                         }
-                        a.m.pressed = a.m.pressed.map(|h| if let Hit::Ctx(k) = h { if k >= at { Hit::Ctx(k + n) } else { h } } else { h });
+                        a.m.pressed = a.m.pressed.map(|h| match h {
+                            Hit::Ctx(k) if k >= at => Hit::Ctx(k + n),
+                            Hit::CtxChip(k, c) if k >= at => Hit::CtxChip(k + n, c),
+                            _ => h,
+                        });
                         paint = true;
                     }
                 }
@@ -9034,6 +9036,14 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 start_anim();
                 a.paint_panel();
+                return;
+            }
+            // Esc while an edge is pulled: it stays where it is (Undo takes it back), the page stays open
+            if k == VK_ESCAPE && (a.m.rsz.is_some() || a.m.fsz.is_some()) {
+                a.pull_end();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
                 return;
             }
             if k == VK_ESCAPE && a.m.sdrag.as_ref().is_some_and(|d| d.moved) {
