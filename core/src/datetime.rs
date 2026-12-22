@@ -145,6 +145,10 @@ pub struct ClockText {
     pub time24_fa: String,
     /// "۱۴۰۵/۰۹/۰۶": the bar's date, year/month/day as numbers
     pub jalali_short: String,
+    /// "2026/11/27"
+    pub gregorian_numeric: String,
+    /// hour (0 to 23), minute, second
+    pub hms: (u32, u32, u32),
 }
 
 /// All clock strings for a local date and time.
@@ -153,8 +157,8 @@ pub fn clock_text(gy: i64, gm: i64, gd: i64, h: u32, mi: u32) -> ClockText {
     let time = format!("{h12}:{m:02}");
     let (jy, jm, jd) = to_jalali(gy, gm, gd).unwrap_or((0, 1, 1));
     let wd = weekday(gy, gm, gd);
-    let jalali = to_persian_digits(&format!("{jd} {} {jy}", FA_MONTHS[(jm - 1) as usize]));
-    let gregorian = format!("{} {gd}, {gy}", EN_MONTHS[(gm - 1) as usize]);
+    let jalali = to_persian_digits(&format!("{jd} {} {jy}", FA_MONTHS[(jm - 1).clamp(0, 11) as usize]));
+    let gregorian = format!("{} {gd}, {gy}", EN_MONTHS[(gm - 1).clamp(0, 11) as usize]);
     ClockText {
         time_fa: to_persian_digits(&time),
         ampm: if pm { "PM" } else { "AM" }.into(),
@@ -164,6 +168,8 @@ pub fn clock_text(gy: i64, gm: i64, gd: i64, h: u32, mi: u32) -> ClockText {
         jalali_numeric: format!("{jy}/{jm:02}/{jd:02}"),
         time24_fa: to_persian_digits(&format!("{h:02}:{mi:02}")),
         jalali_short: to_persian_digits(&format!("{jy}/{jm:02}/{jd:02}")),
+        gregorian_numeric: format!("{gy}/{gm:02}/{gd:02}"),
+        hms: (h, mi, 0),
         time,
         jalali,
         gregorian,
@@ -173,7 +179,9 @@ pub fn clock_text(gy: i64, gm: i64, gd: i64, h: u32, mi: u32) -> ClockText {
 /// Clock strings for now (local time).
 pub fn now() -> ClockText {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    clock_text(t.wYear as i64, t.wMonth as i64, t.wDay as i64, t.wHour as u32, t.wMinute as u32)
+    let mut c = clock_text(t.wYear as i64, t.wMonth as i64, t.wDay as i64, t.wHour as u32, t.wMinute as u32);
+    c.hms.2 = t.wSecond as u32;
+    c
 }
 
 impl ClockText {

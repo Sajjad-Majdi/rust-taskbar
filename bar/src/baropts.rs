@@ -30,7 +30,7 @@ pub fn size_metrics(icon_size: u8) -> SizeMetrics {
     match icon_size {
         SIZE_SMALL => SizeMetrics { isl_h: 44.0, full_h: 40.0, tile: 36.0, icon: 22.0, min_tile: 30.0 },
         SIZE_LARGE => SizeMetrics { isl_h: 64.0, full_h: 56.0, tile: 52.0, icon: 34.0, min_tile: 38.0 },
-        _ => SizeMetrics { isl_h: ISL_H, full_h: FULL_H, tile: TILE, icon: ICON, min_tile: crate::overflow::MIN_TILE },
+        SIZE_NORMAL.. => SizeMetrics { isl_h: ISL_H, full_h: FULL_H, tile: TILE, icon: ICON, min_tile: crate::overflow::MIN_TILE },
     }
 }
 

@@ -1021,6 +1021,18 @@ fn compositor() -> windows::core::Result<Compositor> {
     })
 }
 
+/// The graphics device was lost: the next backdrop makes a new compositor. The dispatcher queue stays (its thread has
+/// one for good).
+pub fn forget_compositor() {
+    COMP.with(|c| {
+        if let Some(c) = c.borrow_mut().as_mut() {
+            if let Ok(n) = Compositor::new() {
+                c.comp = n;
+            }
+        }
+    });
+}
+
 /// The blurred screen behind a window, shown only inside one rounded shape: the body of liquid glass.
 ///
 /// DWM's own acrylic (SetWindowCompositionAttribute) cannot do this: it fills the whole window rectangle, and a

@@ -106,6 +106,8 @@ pub struct Config {
     pub isl_pos: [Option<(Edge, f32)>; 3],
     /// what the user changed about the Start page (startcfg.rs)
     pub st: StartOpts,
+    /// the clock's form, the small signs, an app's call (barmore.rs)
+    pub more: crate::barmore::BarMore,
 }
 
 /// The screen edge an island touches. At the left and right edges an island stands upright (its items top to
@@ -200,7 +202,7 @@ fn size_from_json(f: &Value, old_file: bool) -> Option<(String, u8)> {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_groups: None, start_folders: vec![], folder_size: HashMap::new(), start_sorted: 0, start_order: vec![], start_hidden: default_hidden(), start_all_right: false, old_glass: false, quick_order: vec![], tray_pins: vec![], show_desktop: true, auto_hide: false, full_top: false, never_combine: false, icon_size: 1, isl_pos: [None; 3], st: StartOpts::default() }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_groups: None, start_folders: vec![], folder_size: HashMap::new(), start_sorted: 0, start_order: vec![], start_hidden: default_hidden(), start_all_right: false, old_glass: false, quick_order: vec![], tray_pins: vec![], show_desktop: true, auto_hide: false, full_top: false, never_combine: false, icon_size: 1, isl_pos: [None; 3], st: StartOpts::default(), more: Default::default() }
     }
 }
 
@@ -317,6 +319,7 @@ impl Config {
                 Some("large") => 2,
                 _ => d.icon_size,
             },
+            more: crate::barmore::BarMore::from_json(&v["more"]),
             isl_pos: [0, 1, 2].map(|k| {
                 let p = &v["island_places"][k];
                 if let (Some(e), Some(at)) = (p["edge"].as_str().and_then(Edge::from_name), p["at"].as_f64()) {
@@ -423,6 +426,9 @@ impl Config {
         }
         if self.icon_size != 1 {
             v["icon_size"] = json!(["small", "normal", "large"][self.icon_size.min(2) as usize]);
+        }
+        if let Some(x) = self.more.json() {
+            v["more"] = x;
         }
         if self.isl_pos.iter().any(Option::is_some) {
             v["island_places"] = json!(self.isl_pos.map(|p| p.map(|(e, at)| json!({"edge": e.name(), "at": at})).unwrap_or(Value::Null)));
@@ -1389,7 +1395,7 @@ pub fn lost_pin_name(id: &str) -> String {
     tail.rsplit('.').next().filter(|t| !t.is_empty()).unwrap_or(tail).to_string()
 }
 
-    /// Pinned apps in the user's order, then open apps that are not pinned, in opening order.
+/// Pinned apps in the user's order, then open apps that are not pinned, in opening order.
 /// `monitor`: only windows on that monitor count (each bar shows its own screen's windows).
 pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor: Option<isize>) -> Vec<DockItem> {
     let mut wins: Vec<&WinInfo> = wins.iter().filter(|w| monitor.is_none_or(|m| w.monitor == m)).collect();
@@ -1516,12 +1522,16 @@ pub struct Status {
     pub ras_vpns: Vec<rtbcore::rasvpn::RasProfile>,
     pub media: Option<media::Track>,
     pub media_all: Vec<media::Track>,
-    /// Cached decoded album art for the active media track (key = "app|title|artist")
-    pub media_art: Option<(String, rtbcore::icons::Image)>,
+    /// decoded album art of every player that has one (key = "app|title|artist")
+    pub media_art: Vec<(String, rtbcore::icons::Image)>,
     /// airplane mode, hotspot, energy saver, night light
     pub quick: rtbcore::quick::Quick,
     /// Do Not Disturb / Focus Assist (synced with Windows via WNF)
     pub dnd: Option<bool>,
+    /// Windows waits for a restart to finish its updates
+    pub restart_due: bool,
+    /// unread notifications in Windows' own centre (None: not counted, or not allowed)
+    pub unread: Option<u32>,
 }
 
 /// Full read (about 100-150 ms; run off the UI thread, COM initialised).
@@ -1556,7 +1566,8 @@ pub fn read_status_light(prev: &Status) -> Status {
     }
 }
 
-static MEDIA_ART_CACHE: std::sync::Mutex<Option<(String, Option<rtbcore::icons::Image>)>> = std::sync::Mutex::new(None);
+/// The covers of the tracks playing now (a few at most), so a cover is read and decoded once per track.
+static MEDIA_ART_CACHE: std::sync::Mutex<Vec<(String, Option<rtbcore::icons::Image>)>> = std::sync::Mutex::new(vec![]);
 
 fn load_media_art(tr: &media::Track) -> Option<(String, rtbcore::icons::Image)> {
     if !tr.has_art || tr.title.is_empty() {
@@ -1564,15 +1575,18 @@ fn load_media_art(tr: &media::Track) -> Option<(String, rtbcore::icons::Image)> 
     }
     let key = crate::qextra::media_art_key(tr);
     if let Ok(g) = MEDIA_ART_CACHE.lock() {
-        if let Some((k, img)) = g.as_ref() {
-            if k == &key {
-                return img.clone().map(|i| (key, i));
-            }
+        if let Some((_, img)) = g.iter().find(|x| x.0 == key) {
+            return img.clone().map(|i| (key, i));
         }
     }
     let img = media::art_for(Some(&tr.app)).ok().and_then(|b| rtbcore::icons::decode_bytes(&b, 100));
     if let Ok(mut g) = MEDIA_ART_CACHE.lock() {
-        *g = Some((key.clone(), img.clone()));
+        // one cover per player: the track before goes
+        g.retain(|x| !x.0.starts_with(&format!("{}|", tr.app)));
+        g.push((key.clone(), img.clone()));
+        if g.len() > 6 {
+            g.remove(0);
+        }
     }
     img.map(|i| (key, i))
 }
@@ -1589,8 +1603,7 @@ pub fn read_status() -> Status {
     let online = wf.connected || !ups.iter().all(|(n, d)| n.to_lowercase().contains("loopback") || d.to_lowercase().contains("loopback"));
     let media_cur = media::current().ok().flatten();
     let media_all = media::all().unwrap_or_default();
-    let art_target = media_cur.as_ref().filter(|t| !t.title.is_empty()).or_else(|| media_all.iter().find(|t| !t.title.is_empty()));
-    let media_art = art_target.and_then(load_media_art);
+    let media_art: Vec<_> = if media_all.is_empty() { media_cur.iter().filter_map(load_media_art).collect() } else { media_all.iter().take(6).filter_map(load_media_art).collect() };
     Status {
         kb_mark: settings::keyboard_language().1,
         quick: rtbcore::quick::read(),
@@ -1616,6 +1629,8 @@ pub fn read_status() -> Status {
         media_art,
         background: settings::background(),
         dnd: rtbcore::dnd_focus::is_on(),
+        restart_due: settings::power_state().0,
+        unread: crate::signs::COUNT.load(std::sync::atomic::Ordering::SeqCst).then(rtbcore::notifs::unread).flatten(),
         light: false,
     }
 }
@@ -2147,10 +2162,17 @@ pub struct Model {
     pub draw_only: Option<crate::gfx::R>,
     /// the search whose file results are still wanted
     pub search_gen: u64,
-    /// a pinned icon dragged off the bar
+    /// the open apps that are not pinned, in the order the user dragged them to (dock keys)
     pub run_order: Vec<String>,
     /// window handle currently hovered by an external file drag over a preview card (G13)
     pub dnd_hover_preview: Option<isize>,
+    /// USB drives plugged in, printers with a job, a few words at the tray's place (signs.rs)
+    pub usb: Vec<rtbcore::hwstatus::UsbDevice>,
+    pub prints: Vec<rtbcore::hwstatus::PrintQueue>,
+    pub sign_say: Option<String>,
+    /// windows that ask for attention, and since when
+    pub calls: HashMap<isize, std::time::Instant>,
+    /// active ITaskbarList3 progress bars and overlay icons by window handle
     pub win_badges: HashMap<isize, rtbcore::tray::WinBadge>,
     /// live dynamic window icons (WM_SETICON overriding class icon, e.g. Windscribe connected badge)
     pub live_icons: HashMap<isize, isize>,
@@ -2281,6 +2303,10 @@ impl Model {
             tray_pin_mode: false,
             dnd_hover_dock: None,
             dnd_hover_preview: None,
+            usb: vec![],
+            prints: vec![],
+            sign_say: None,
+            calls: HashMap::new(),
             run_order: vec![],
             icon_req_tx: None,
             fxh: std::cell::RefCell::new(Fx::default()),

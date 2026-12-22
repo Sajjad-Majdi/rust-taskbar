@@ -57,6 +57,7 @@ const WM_METER: u32 = WM_APP + 28;
 /// background live window-icon worker produced updated WM_SETICON handles
 const WM_LIVE_ICONS: u32 = WM_APP + 29;
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const PBT_APMSUSPEND_CODE: usize = 0x4;
 const PBT_APMRESUMESUSPEND_CODE: usize = 0x7;
 const PBT_APMRESUMEAUTOMATIC_CODE: usize = 0x12;
 const WM_WTSSESSION_CHANGE_MSG: u32 = 0x02B1;
@@ -76,6 +77,13 @@ static NEW_APPS: Mutex<Option<Vec<(String, u64)>>> = Mutex::new(None);
 const WM_AISEARCH: u32 = WM_APP + 31;
 /// async jump list loaded for the open dock right-click menu
 const WM_JUMPLIST: u32 = WM_APP + 32;
+/// months of occasions a worker read: ((year, month), its events or never fetched)
+#[allow(clippy::type_complexity)]
+static CAL_MONTHS: Mutex<Vec<((i64, i64), Option<Vec<rtbcore::timeir::Event>>)>> = Mutex::new(Vec::new());
+/// news for the small signs (signs::NEWS): USB drives, printers, unread notifications, words to say
+const WM_SIGNS: u32 = WM_APP + 33;
+/// the recent files of the app whose in-page menu is open: (app id, name and path of each)
+static CTX_RECENT: Mutex<Option<(String, Vec<(String, String)>)>> = Mutex::new(None);
 /// AI search's answer: (the text it was asked for, picks + note + who answered, or why not)
 type AiReply = (String, Result<(Vec<search::Hit>, String, String), String>);
 static AI_SEARCH: Mutex<Option<AiReply>> = Mutex::new(None);
@@ -87,8 +95,63 @@ static AI_SIGNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 enum QJob {
     Load(QPage, bool),
     Act(QPage, String, Box<dyn FnOnce() -> Result<String, String> + Send>),
-    /// an app's volume (and mute) in the mixer: only the newest of a drag is applied
-    Mix(u32, u32, bool),
+}
+
+/// Hand news to the small signs (signs::NEWS) from any thread.
+fn tell_signs(f: impl FnOnce(&mut crate::signs::News)) {
+    if let Ok(mut g) = crate::signs::NEWS.lock() {
+        f(&mut g);
+    }
+    let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+    unsafe {
+        let _ = PostMessageW(Some(h), WM_SIGNS, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Read the USB drives on a worker.
+fn read_usb() {
+    std::thread::spawn(|| {
+        let v = rtbcore::hwstatus::usb_devices();
+        tell_signs(|x| x.usb = Some(v));
+    });
+}
+
+/// An app's volume (and mute) in the mixer, on a thread of its own: the page's worker may wait seconds for a Wi-Fi
+/// scan or a pairing. Only the newest of a drag is applied.
+fn mix(pid: u32, level: u32, mute: bool) {
+    type Last = (Mutex<Vec<(u32, u32, bool)>>, std::sync::Condvar);
+    static MIX: std::sync::OnceLock<Arc<Last>> = std::sync::OnceLock::new();
+    let q = MIX.get_or_init(|| {
+        let q: Arc<Last> = Arc::new((Mutex::new(vec![]), std::sync::Condvar::new()));
+        let w = q.clone();
+        std::thread::spawn(move || {
+            let _c = util::Com::init();
+            // a test copy never changes the PC
+            let mode = if std::env::var("RTB_SELFTEST").is_ok() { Mode::DryRun } else { Mode::Apply };
+            loop {
+                let todo = {
+                    let Ok(mut g) = w.0.lock() else { return };
+                    while g.is_empty() {
+                        g = match w.1.wait(g) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    std::mem::take(&mut *g)
+                };
+                for (pid, level, mute) in todo {
+                    let _ = audio::set_session_volume(pid, level, mode);
+                    let _ = audio::set_session_mute(pid, mute, mode);
+                }
+            }
+        });
+        q
+    });
+    if let Ok(mut g) = q.0.lock() {
+        g.retain(|x| x.0 != pid);
+        g.push((pid, level, mute));
+        q.1.notify_one();
+    }
 }
 type QSlot = Arc<Mutex<Option<(QPage, QData, Option<(String, String, bool)>)>>>;
 
@@ -140,9 +203,9 @@ fn q_worker(rx: std::sync::mpsc::Receiver<QJob>, slot: QSlot) {
     let mut queued: std::collections::VecDeque<QJob> = Default::default();
     loop {
         let Some(mut job) = queued.pop_front().or_else(|| rx.recv().ok()) else { break };
-        // a burst of reads or of one app's volume: only the last one (any other job waits its turn)
+        // a burst of reads: only the last one (any other job waits its turn)
         loop {
-            let same = |a: &QJob, b: &QJob| matches!((a, b), (QJob::Load(..), QJob::Load(..))) || matches!((a, b), (QJob::Mix(x, ..), QJob::Mix(y, ..)) if x == y);
+            let same = |a: &QJob, b: &QJob| matches!((a, b), (QJob::Load(..), QJob::Load(..)));
             match rx.try_recv() {
                 Ok(next) if queued.is_empty() && same(&job, &next) => job = next,
                 Ok(next) => queued.push_back(next),
@@ -155,10 +218,6 @@ fn q_worker(rx: std::sync::mpsc::Receiver<QJob>, slot: QSlot) {
             other => other,
         };
         match job {
-            QJob::Mix(pid, level, mute) => {
-                let _ = audio::set_session_volume(pid, level, Mode::Apply);
-                let _ = audio::set_session_mute(pid, mute, Mode::Apply);
-            }
             QJob::Load(p, nearby) => {
                 let load = |p, n| std::panic::catch_unwind(|| q_load(p, n)).unwrap_or_default();
                 let mut first = load(p, false);
@@ -220,13 +279,19 @@ const T_FILL: usize = 14;
 const T_ANNOUNCE: usize = 15;
 /// bring a running app forward when external files hover over its dock icon for 550 ms
 const T_DND_HOVER: usize = 16;
+/// a USB device came or went: the list is read once that settles
+const T_USB: usize = 17;
+/// words said at the tray's place go after some seconds
+const T_SAY: usize = 18;
+/// a tray icon was clicked in the overflow popup: it stays for a possible second click
+const T_TRAY_CLOSE: usize = 19;
 
 /// The island a page belongs to: while it is open, that island stays out. The Settings page belongs to none
 /// (an island set to hide there goes away at once, so the choice shows on the bar itself).
 fn page_island(k: PanelKind) -> Option<usize> {
     match k {
         PanelKind::Start | PanelKind::Launcher | PanelKind::Menu(_) | PanelKind::Preview(_) | PanelKind::ThumbMenu(_) | PanelKind::DockOverflow | PanelKind::BarMenu(BarMenu::Start) => Some(APPS),
-        PanelKind::Quick | PanelKind::Tray | PanelKind::Calendar | PanelKind::BarMenu(BarMenu::Clock | BarMenu::Status | BarMenu::Lang) => Some(STATUS),
+        PanelKind::Quick | PanelKind::Tray | PanelKind::Calendar | PanelKind::BarMenu(BarMenu::Clock | BarMenu::Status | BarMenu::Lang | BarMenu::Usb) => Some(STATUS),
         PanelKind::WsMenu(_) => Some(LEFT),
         _ => None,
     }
@@ -532,6 +597,7 @@ fn panel_from(kind: PanelKind) -> Option<Hit> {
         PanelKind::BarMenu(BarMenu::Clock) => Hit::Clock,
         PanelKind::BarMenu(BarMenu::Start) => Hit::Start,
         PanelKind::BarMenu(BarMenu::Status) => Hit::Quick,
+        PanelKind::BarMenu(BarMenu::Usb) => Hit::Sign(crate::signs::USB),
         // a window preview holds DWM's live pictures (they cannot grow): it only fades, like a tooltip
         // the Settings window opens from Start's footer or the bar's menu: it fades in the middle of the screen
         PanelKind::BarMenu(BarMenu::Bar) | PanelKind::Preview(_) | PanelKind::ThumbMenu(_) | PanelKind::Tip(_) | PanelKind::Settings => return None,
@@ -618,6 +684,10 @@ struct App {
     /// the self-test's own maximized window (test copies on a hidden desktop only)
     test_win: isize,
     show_desk: crate::showdesk::ShowDesktop,
+    /// the clock's seconds are shown: the tick keeps to full seconds
+    secs_on: bool,
+    /// a pinned tray icon was double-clicked: the release that comes is not a click of its own
+    tray_dbl: bool,
     /// bar island HWND currently holding keyboard focus (WS_EX_NOACTIVATE temporarily cleared)
     focus_hwnd: isize,
 }
@@ -1083,6 +1153,7 @@ impl App {
             dock(&self.m.cfg.pins, &self.m.apps, &self.m.windows, self.m.fg, monitor)
         };
         dnd::apply_run_order(&mut b.dock, &self.m.run_order);
+        crate::signs::forget_gone(&mut self.m);
         // the tiles moved (a window opened or closed): the hover follows the pointer, not the old index
         let moved = b.dock.iter().map(|d| &d.key).ne(old_keys.iter());
         if moved && matches!(b.hover, Some(Hit::Dock(_))) {
@@ -1169,7 +1240,7 @@ impl App {
                     let _ = SetWindowPos(isl.surf.hwnd, None, b.origin.0 + win.x as i32, b.origin.1 + win.y as i32, win.w as i32, win.h as i32, SWP_NOACTIVATE | SWP_NOZORDER | show);
                 }
                 if let Some(sw) = isl.surf.swap.as_mut() {
-                    let _ = sw.resize(&isl.surf.cv, win.w as u32, win.h as u32);
+                    lost |= sw.resize(&isl.surf.cv, win.w as u32, win.h as u32).is_err();
                 }
             }
             if glassy {
@@ -1274,7 +1345,7 @@ impl App {
                         let _ = SetWindowPos(sh.surf.hwnd, None, b.origin.0 + r.x as i32, b.origin.1 + r.y as i32, r.w as i32, r.h as i32, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
                     }
                     if let Some(sw) = sh.surf.swap.as_mut() {
-                        let _ = sw.resize(&sh.surf.cv, r.w as u32, r.h as u32);
+                        lost |= sw.resize(&sh.surf.cv, r.w as u32, r.h as u32).is_err();
                     }
                     // shown again after a full-screen app: back under the islands
                     restack |= first;
@@ -1390,7 +1461,7 @@ impl App {
                         let _ = SetWindowPos(mw.surf.hwnd, Some(HWND_TOPMOST), b.origin.0 + r.x as i32, b.origin.1 + r.y as i32, r.w as i32, r.h as i32, SWP_NOACTIVATE | SWP_SHOWWINDOW | if first { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOZORDER });
                     }
                     if let Some(sw) = mw.surf.swap.as_mut() {
-                        let _ = sw.resize(&mw.surf.cv, r.w as u32, r.h as u32);
+                        lost |= sw.resize(&mw.surf.cv, r.w as u32, r.h as u32).is_err();
                     }
                 }
                 if restack {
@@ -2153,6 +2224,7 @@ impl App {
                     BarMenu::Clock => hit_rect(Hit::Clock),
                     BarMenu::Start => hit_rect(Hit::Start),
                     BarMenu::Status => hit_rect(Hit::Quick),
+                    BarMenu::Usb => hit_rect(Hit::Sign(crate::signs::USB)),
                     BarMenu::Bar => None,
                 }
                 .unwrap_or(shift(self.menu_at));
@@ -2258,7 +2330,10 @@ impl App {
                 let _ = SetWindowPos(p.surf.hwnd, None, mx + want.x as i32, my + want.y as i32 + rise, want.w as i32, want.h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             if let Some(sw) = p.surf.swap.as_mut() {
-                let _ = sw.resize(&p.surf.cv, want.w as u32, want.h as u32);
+                if sw.resize(&p.surf.cv, want.w as u32, want.h as u32).is_err() {
+                    self.device_lost = true;
+                    return;
+                }
             }
             if p.surf.glass.is_none() {
                 // DWM's acrylic: a rounded region (a backdrop visual has the page's own smooth shape)
@@ -2329,15 +2404,22 @@ impl App {
 
     /// A new graphics device and new windows for everything (the old device was lost).
     fn rebuild_device(&mut self) {
-        self.device_lost = false;
         let Ok(d) = Dev::new() else {
             taskbar::log("graphics device lost; a new one could not be made yet");
-            self.device_lost = true;
             return;
         };
         taskbar::log("graphics device lost: drawing again on a new one");
+        // everything of the dead device goes first, a page that is just closing too (it would report the loss again)
+        self.device_lost = true;
         self.close_panel();
+        self.overflow_tip.hide();
+        for p in [self.panel.take(), self.closing.take()].into_iter().flatten() {
+            destroy_panel(p);
+        }
         self.destroy_bars();
+        crate::gfx::forget_compositor();
+        self.device_lost = false;
+        // (the old one stays in memory, a few hundred bytes with its device let go: it may still be borrowed)
         let dev: &'static Dev = Box::leak(Box::new(d));
         self.dev = dev;
         if let Ok(c) = Canvas::new(dev) {
@@ -2365,6 +2447,15 @@ impl App {
         METER_ACTIVE.store(c.meter || c.meter_cpu || c.meter_ram || c.meter_gpu, Ordering::SeqCst);
         METER_GPU.store(c.meter_gpu, Ordering::SeqCst);
         self.m.clock = datetime::now();
+        // with seconds shown the next tick comes right after the next full second
+        if c.more.clock_secs || self.secs_on {
+            self.secs_on = c.more.clock_secs;
+            let ms = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wMilliseconds as u32;
+            let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                SetTimer(Some(main), T_TICK, if self.secs_on { 1015 - ms.min(999) } else { 1000 }, None);
+            }
+        }
         if let Ok(mut a) = self.acts.lock() {
             a.expire(std::time::Instant::now());
             self.m.activities = a.sorted().into_iter().cloned().collect();
@@ -2388,6 +2479,22 @@ impl App {
         }
         if blur_flip {
             self.paint_panel();
+        }
+    }
+
+    /// Pictures of windows that closed go once there are many (a day with hundreds of windows kept them all).
+    fn forget_old_icons(&mut self) {
+        if self.m.icons.len() < 600 {
+            return;
+        }
+        let open: Vec<String> = self.m.windows.iter().map(|w| w.hwnd.to_string()).collect();
+        // keys: "size|hwnd:handle", "size|liveicon:handle...", "size|overlay:..."
+        let gone = |k: &str| {
+            k.contains("|overlay:") || ["|hwnd:", "|liveicon:"].iter().any(|p| k.split(p).nth(1).is_some_and(|r| !open.contains(&r.split(':').next().unwrap_or("").to_string())))
+        };
+        self.m.icons.retain(|k, _| !gone(k));
+        for i in self.bars.iter_mut().flat_map(|b| b.isl.iter_mut()) {
+            i.surf.icons.0.retain(|k, _| !gone(k));
         }
     }
 
@@ -2456,8 +2563,10 @@ impl App {
                 let s = b.mon.scale();
                 let (px, py) = ((pt.x - b.origin.0) as f32, (pt.y - b.origin.1) as f32);
                 let here = b.lay.isl(k).has(px, py) || (b.fold[k].1 >= 1.0 && b.lay.rest[k].inset(-(EDGE * s + 3.0), -(EDGE * s + 3.0)).has(px, py));
+                // an app on this screen asks for attention: the apps come back for as long as it pulses
+                let calls = k == APPS && self.m.cfg.more.call_shows && b.dock.iter().any(|d| d.attention && d.windows.iter().any(|w| self.m.calls.get(w).is_some_and(|t| t.elapsed().as_secs_f32() < crate::ui::CALL_S)));
                 let focused = self.m.bar_focus.is_some_and(|(bi, hh)| bi == i && hit_island(&hh) == Some(k));
-                let keep = !gone && (here || focused || page == Some((i, k)) || (k == APPS && carried));
+                let keep = !gone && (here || focused || calls || page == Some((i, k)) || (k == APPS && carried));
                 let want = if !hide || keep { 1.0 } else { 0.0 };
                 let b = &mut self.bars[i];
                 if want != b.fold[k].1 {
@@ -2574,12 +2683,13 @@ impl App {
             Hit::Tray => self.open_panel(PanelKind::Tray, i),
             Hit::TrayPinned(idx) => {
                 if let Some(ic) = self.m.tray.get(idx).cloned() {
-                    let mut pt = POINT::default();
-                    unsafe { let _ = GetCursorPos(&mut pt); }
-                    let _ = tray::click(ic.owner, ic.uid, tray::Click::Left, pt.x, pt.y);
+                    let (cx, cy) = self.tray_click_point(ic.owner, ic.uid, ic.guid);
+                    let _ = tray::click(ic.owner, ic.uid, tray::Click::Left, cx, cy);
                 }
             }
             Hit::Clock => self.open_calendar(i),
+            Hit::Sign(k) => self.sign_click(k, i),
+            Hit::Notifs => self.open_notifs(),
             Hit::ShowDesktop => self.show_desk.toggle(&self.m.windows),
             Hit::Lang => {
                 let front = self.app_front();
@@ -2610,16 +2720,91 @@ impl App {
         }
     }
 
+    /// Open the right-click menu of dock item `d`: at once, its jump list comes from a worker a moment later.
+    fn open_dock_menu(&mut self, d: usize, bar: usize) {
+        let id = self.bars.get(bar).and_then(|b| b.dock.get(d)).and_then(|x| x.app_id.clone()).unwrap_or_default();
+        let exe = self.m.apps.iter().find(|x| x.id == id).map(|x| x.path.clone()).unwrap_or_default();
+        self.m.jump_sections.clear();
+        self.jump_seq = self.jump_seq.wrapping_add(1);
+        let _ = self.jump_tx.send((self.jump_seq, id, exe));
+        self.m.dmenu = self.dock_menu_info(bar, d);
+        self.open_panel(PanelKind::Menu(d), bar);
+    }
+
+    /// The first row of the open menu gets the keyboard's ring.
+    fn focus_first_row(&mut self) {
+        self.m.panel_focus_snap = true;
+        self.m.panel_focus = self.panel.as_ref().and_then(|p| crate::kbnav::step_linear(&p.hits, None, 1));
+        self.paint_panel();
+    }
+
+    /// Run a dock item's app as administrator (Windows asks first).
+    fn run_dock_admin(&mut self, bar: usize, d: usize) {
+        let id = self.bars.get(bar).and_then(|b| b.dock.get(d)).and_then(|x| x.app_id.clone());
+        if let Some(tg) = id.and_then(|id| self.m.apps.iter().find(|a| a.id == id)).map(|a| if a.path.is_empty() { a.launch_target() } else { a.path.clone() }) {
+            shell_bg("runas", util::wide(&tg));
+        }
+    }
+
+    /// A click on a small sign (signs.rs).
+    fn sign_click(&mut self, k: u8, bar: usize) {
+        match k {
+            crate::signs::USB => {
+                if self.panel.as_ref().is_some_and(|p| p.kind == PanelKind::BarMenu(BarMenu::Usb) && p.bar == bar) {
+                    self.close_panel();
+                } else {
+                    self.open_panel(PanelKind::BarMenu(BarMenu::Usb), bar);
+                }
+            }
+            crate::signs::PRINT => {
+                self.close_panel();
+                // the printer that waits for the user first
+                let Some(p) = self.m.prints.iter().find(|p| p.stuck).or_else(|| self.m.prints.first()).cloned() else { return };
+                if std::env::var_os("RTB_SELFTEST").is_none() {
+                    std::thread::spawn(move || {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("rundll32.exe").raw_arg(format!("printui.dll,PrintUIEntry /o /n\"{}\"", p.name.replace('"', ""))).spawn();
+                    });
+                }
+            }
+            _ => {
+                self.close_panel();
+                shell_open("ms-settings:windowsupdate");
+            }
+        }
+    }
+
+    /// Windows' own notification centre; what it holds now counts as read.
+    fn open_notifs(&mut self) {
+        self.close_panel();
+        rtbcore::notifs::mark_seen();
+        self.m.status.unread = self.m.status.unread.map(|_| 0);
+        shell_open("ms-actioncenter:");
+        self.paint_all();
+    }
+
+    /// Read the number of unread notifications on a worker.
+    fn count_notifs(&self) {
+        std::thread::spawn(|| {
+            let _c = util::Com::init();
+            let n = rtbcore::notifs::unread();
+            tell_signs(|x| x.unread = Some(n));
+        });
+    }
+
     /// Open the context menu for a focused bar item (Menu key / Shift+F10).
     fn context_bar_hit(&mut self, i: usize, hit: Hit) {
         self.unfocus_bar();
         match hit {
             Hit::Dock(d) => {
-                let id = self.bars.get(i).and_then(|b| b.dock.get(d)).and_then(|x| x.app_id.clone()).unwrap_or_default();
-                self.m.jump = rtbcore::apps::recent_items(&id, 6);
-                self.m.dmenu = self.dock_menu_info(i, d);
-                self.open_panel(PanelKind::Menu(d), i);
-                self.m.panel_focus = Some(Hit::Menu(0));
+                self.open_dock_menu(d, i);
+                self.focus_first_row();
+                return;
+            }
+            Hit::Sign(k) => {
+                self.sign_click(k, i);
+                self.focus_first_row();
+                return;
             }
             Hit::Start => {
                 self.open_panel(PanelKind::BarMenu(BarMenu::Start), i);
@@ -2656,21 +2841,15 @@ impl App {
         use rtbcore::winkey::{MOD_ALT, MOD_CTRL, MOD_SHIFT};
         if mods == (MOD_CTRL | MOD_SHIFT) {
             self.close_panel();
-            if let Some(tg) = d.app_id.as_ref().and_then(|id| self.m.apps.iter().find(|a| &a.id == id)).map(|a| if a.path.is_empty() { a.launch_target() } else { a.path.clone() }) {
-                shell_bg("runas", util::wide(&tg));
-            }
+            self.run_dock_admin(bar, idx);
         } else if mods == MOD_SHIFT {
             self.close_panel();
             if let Some(id) = d.app_id {
                 launch_bg(&id);
             }
         } else if mods == MOD_ALT {
-            let id = d.app_id.clone().unwrap_or_default();
-            self.m.jump = rtbcore::apps::recent_items(&id, 6);
-            self.m.dmenu = self.dock_menu_info(bar, idx);
-            self.open_panel(PanelKind::Menu(idx), bar);
-            self.m.panel_focus = self.panel.as_ref().and_then(|p| crate::kbnav::step_linear(&p.hits, None, 1));
-            self.paint_panel();
+            self.open_dock_menu(idx, bar);
+            self.focus_first_row();
         } else if mods == MOD_CTRL {
             // Cycle windows of this app without minimizing a single window
             self.close_panel();
@@ -2786,10 +2965,16 @@ impl App {
                 // Left/Right on a focused slider adjusts it by 5%
                 if matches!(k, VK_LEFT | VK_RIGHT) {
                     if let Some(Hit::QSlider(idx)) = self.m.panel_focus {
-                        if let Some(sr) = self.panel.as_ref().and_then(|p| p.sliders.get(idx).copied()).filter(|r| r.w > 1.0) {
+                        // the main page's volume is the only slider where nothing has a brightness
+                        let at = if kind == PanelKind::Quick && self.m.qpage == QPage::None && self.m.status.brightness.is_none() { 0 } else { idx };
+                        if let Some(sr) = self.panel.as_ref().and_then(|p| p.sliders.get(at).copied()).filter(|r| r.w > 1.0) {
                             let cur = match (kind, idx) {
                                 (PanelKind::Settings, 0) => self.m.cfg.strength as f32 / 100.0,
                                 (PanelKind::Settings, 1) => self.m.cfg.transp as f32 / 100.0,
+                                (PanelKind::Settings, 2) => self.m.cfg.st.tint.unwrap_or(self.m.cfg.strength) as f32 / 100.0,
+                                (PanelKind::Settings, 3) => self.m.cfg.st.transp.unwrap_or(self.m.cfg.transp) as f32 / 100.0,
+                                (PanelKind::Quick, 0) if self.m.qpage == QPage::Sound => self.m.status.volume as f32 / 100.0,
+                                (PanelKind::Quick, k) if self.m.qpage == QPage::Sound => self.m.qdata.sessions.get(k - 1).map(|x| x.volume).unwrap_or(50) as f32 / 100.0,
                                 (PanelKind::Quick, 0) => self.m.status.brightness.unwrap_or(50) as f32 / 100.0,
                                 (PanelKind::Quick, 1) => self.m.status.volume as f32 / 100.0,
                                 _ => 0.5,
@@ -2838,12 +3023,8 @@ impl App {
                 let rect = hits.iter().find(|(_, hh)| *hh == hit).map(|(r, _)| *r).unwrap_or_default();
                 match (kind, hit) {
                     (PanelKind::DockOverflow, Hit::Dock(d)) => {
-                        let id = self.bars.get(bar).and_then(|b| b.dock.get(d)).and_then(|x| x.app_id.clone()).unwrap_or_default();
-                        self.m.jump = rtbcore::apps::recent_items(&id, 6);
-                        self.m.dmenu = self.dock_menu_info(bar, d);
-                        self.open_panel(PanelKind::Menu(d), bar);
-                        self.m.panel_focus = Some(Hit::Menu(0));
-                        self.paint_panel();
+                        self.open_dock_menu(d, bar);
+                        self.focus_first_row();
                     }
                     (PanelKind::Tray, Hit::Dock(idx)) => {
                         if let Some(ic) = self.m.tray.get(idx).cloned() {
@@ -3418,11 +3599,23 @@ impl App {
             if a.is_some_and(|a| !a.path.is_empty()) {
                 v.push(row("Open file location", g::FOLDER, CtxAct::Locate(id.clone())));
             }
-            // its own recent files, as in its jump list
-            let recent = rtbcore::apps::recent_items(&id, 4);
-            if !recent.is_empty() {
-                v.push(sep());
-                v.extend(recent.into_iter().map(|(n, p)| (n, g::DOC, CtxAct::OpenPath(p))));
+            // its own recent files, as in its jump list: a worker reads them, they join the open menu (WM_RECENT)
+            {
+                let id = id.clone();
+                std::thread::spawn(move || {
+                    let _c = util::Com::init();
+                    let v = rtbcore::apps::recent_items(&id, 4);
+                    if v.is_empty() {
+                        return;
+                    }
+                    if let Ok(mut g) = CTX_RECENT.lock() {
+                        *g = Some((id, v));
+                    }
+                    let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                    unsafe {
+                        let _ = PostMessageW(Some(h), WM_RECENT, WPARAM(0), LPARAM(0));
+                    }
+                });
             }
             v.push(sep());
             let fav = m.cfg.is_fav(&id);
@@ -3979,34 +4172,32 @@ impl App {
         let (jy, jm, jd) = crate::calpage::today_jalali();
         self.m.cal_month = (jy, jm);
         self.m.cal_sel = (jy, jm, jd);
-        self.load_cal_month();
         self.open_panel(PanelKind::Calendar, bar);
-        let cooling = self.cal_fail.is_some_and(|t| t.elapsed().as_secs() < 600);
-        if rtbcore::timeir::stale(jy, jm) && !cooling {
-            std::thread::spawn(|| {
-                let ok = rtbcore::timeir::refresh().is_ok();
-                let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
-                unsafe {
-                    let _ = PostMessageW(Some(h), WM_CALDATA, WPARAM(ok as usize), LPARAM(0));
-                }
-            });
-        }
+        self.count_notifs();
+        self.load_cal_month(true);
     }
 
-    /// The shown month's cached time.ir occasions (and the months around it), into the model.
-    fn load_cal_month(&mut self) {
+    /// The shown month's cached occasions (and the months around it), read on a worker (CAL_MONTHS, WM_CALDATA 2).
+    /// `fetch`: a year never read, or read over a day ago, is read again from the web after that (WM_CALDATA 0 / 1).
+    fn load_cal_month(&mut self, fetch: bool) {
         let (jy, jm) = self.m.cal_month;
-        for d in -1..=1 {
-            let (y, mo) = crate::calpage::add_months(jy, jm, d);
-            match rtbcore::timeir::month(y, mo) {
-                Some(list) => {
-                    self.m.cal_events.insert((y, mo), list);
+        let fetch = fetch && !self.cal_fail.is_some_and(|t| t.elapsed().as_secs() < 600);
+        std::thread::spawn(move || {
+            let post = |w: usize| {
+                let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                unsafe {
+                    let _ = PostMessageW(Some(h), WM_CALDATA, WPARAM(w), LPARAM(0));
                 }
-                None => {
-                    self.m.cal_events.remove(&(y, mo));
-                }
+            };
+            let read: Vec<_> = (-1..=1).map(|d| crate::calpage::add_months(jy, jm, d)).map(|k| (k, rtbcore::timeir::month(k.0, k.1))).collect();
+            if let Ok(mut g) = CAL_MONTHS.lock() {
+                g.extend(read);
             }
-        }
+            post(2);
+            if fetch && rtbcore::timeir::stale(jy, jm) {
+                post(rtbcore::timeir::refresh_year(jy).is_ok() as usize);
+            }
+        });
     }
 
     fn panel_click(&mut self, hit: Hit, x: f32) {
@@ -4016,7 +4207,7 @@ impl App {
             Hit::CalPrev | Hit::CalNext => {
                 let (jy, jm) = self.m.cal_month;
                 self.m.cal_month = crate::calpage::add_months(jy, jm, if hit == Hit::CalNext { 1 } else { -1 });
-                self.load_cal_month();
+                self.load_cal_month(true);
                 self.paint_panel();
                 return;
             }
@@ -4030,7 +4221,7 @@ impl App {
                 let (jy, jm, jd) = crate::calpage::today_jalali();
                 self.m.cal_month = (jy, jm);
                 self.m.cal_sel = (jy, jm, jd);
-                self.load_cal_month();
+                self.load_cal_month(true);
                 self.paint_panel();
                 return;
             }
@@ -4049,9 +4240,13 @@ impl App {
                 self.paint_panel();
                 return;
             }
-            Hit::CalLink(k) => {
+            Hit::CalLink(0) => {
+                self.open_notifs();
+                return;
+            }
+            Hit::CalLink(_) => {
                 self.close_panel();
-                shell_open(if k == 0 { "ms-actioncenter:" } else { "ms-settings:dateandtime" });
+                shell_open("ms-settings:dateandtime");
                 return;
             }
             Hit::Ctx(i) => {
@@ -4738,7 +4933,7 @@ impl App {
             Hit::QMixMute(k) => {
                 if let Some(ss) = self.m.qdata.sessions.get_mut(k) {
                     ss.muted = !ss.muted;
-                    let _ = self.q_tx.send(QJob::Mix(ss.pid, ss.volume, ss.muted));
+                    mix(ss.pid, ss.volume, ss.muted);
                 }
             }
             Hit::QRow(i) => {
@@ -4920,11 +5115,7 @@ impl App {
                 let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                 self.close_panel();
                 if shift && ctrl {
-                    if let Some(d) = self.bars.get(bar).and_then(|b| b.dock.get(i)).cloned() {
-                        if let Some(tg) = d.app_id.as_ref().and_then(|id| self.m.apps.iter().find(|a| &a.id == id)).map(|a| if a.path.is_empty() { a.launch_target() } else { a.path.clone() }) {
-                            shell_bg("runas", util::wide(&tg));
-                        }
-                    }
+                    self.run_dock_admin(bar, i);
                 } else if shift {
                     if let Some(id) = self.bars.get(bar).and_then(|b| b.dock.get(i)).and_then(|x| x.app_id.clone()) {
                         launch_bg(&id);
@@ -4947,14 +5138,21 @@ impl App {
                     }
                     return;
                 }
-                // tray icon i: close popup first so the app's flyout/window can cleanly take foreground
                 if let Some(ic) = self.m.tray.get(i).cloned() {
                     let (cx, cy) = self.tray_click_point(ic.owner, ic.uid, ic.guid);
-                    self.close_panel();
+                    // the popup stays as long as a double click may take (it closes at once when the app's own window
+                    // comes to the front)
+                    self.overflow_tip.hide();
                     let _ = tray::click(ic.owner, ic.uid, tray::Click::Left, cx, cy);
+                    let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                    unsafe {
+                        SetTimer(Some(main), T_TRAY_CLOSE, windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() + 30, None);
+                    }
+                    self.paint_panel();
                 } else {
                     self.close_panel();
                 }
+                return;
             }
             _ => {}
         }
@@ -4969,19 +5167,6 @@ impl App {
         let startup = app.filter(|a| !a.packaged && a.path.to_lowercase().ends_with(".exe")).map(|a| settings::starts_at_signin(&a.path));
         let on_top = d.windows.iter().any(|h| unsafe { GetWindowLongPtrW(HWND(*h as *mut _), GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0);
         crate::model::DockMenuInfo { startup, on_top }
-    }
-
-    /// The open menu's row that does `act` (Ctrl+Shift+click = its "Run as administrator").
-    fn menu_act_named(&mut self, act: MenuAct) {
-        let Some(p) = self.panel.as_ref() else { return };
-        let rows = match p.kind {
-            PanelKind::Menu(i) => self.bars.get(p.bar).and_then(|b| b.dock.get(i)).map(|d| dock_menu(d, &self.m)).unwrap_or_default(),
-            _ => vec![],
-        };
-        match rows.iter().position(|r| r.2 == act) {
-            Some(k) => self.menu_act(k),
-            None => self.close_panel(),
-        }
     }
 
     /// A row of a right-click menu.
@@ -5126,7 +5311,22 @@ impl App {
                 self.m.status.kb_mark = settings::lang_mark((hkl as usize & 0xFFFF) as u16);
                 self.m.kb_hkl = hkl;
             }
+            MenuAct::Uri("ms-actioncenter:") => self.open_notifs(),
             MenuAct::Uri(u) => shell_open(u),
+            MenuAct::Eject(i) => {
+                if let Some(d) = self.m.usb.get(i).cloned() {
+                    let mode = if std::env::var_os("RTB_SELFTEST").is_some() { Mode::DryRun } else { Mode::Apply };
+                    std::thread::spawn(move || {
+                        let r = rtbcore::hwstatus::eject(&d.id, mode);
+                        let say = r.map(|_| format!("{} can be taken out now", d.name)).unwrap_or_else(|e| e);
+                        let now = rtbcore::hwstatus::usb_devices();
+                        tell_signs(|x| {
+                            x.usb = Some(now);
+                            x.say = Some(say);
+                        });
+                    });
+                }
+            }
             MenuAct::Run(cmd, admin) => {
                 if admin {
                     let w = util::wide(cmd);
@@ -5150,7 +5350,8 @@ impl App {
                             let _ = rtbcore::jumplist::open(&it, Mode::Apply);
                         } else {
                             let ext = std::path::Path::new(&it.target).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-                            if !["exe", "com", "bat", "cmd", "msi", "ps1", "vbs", "js", "scr", "pif", "jar", "hta", "wsf"].contains(&ext.as_str()) {
+                            // (a link of the app's own with arguments, "a recent folder", is the app itself)
+                            if !it.args.is_empty() || !["exe", "com", "bat", "cmd", "msi", "ps1", "vbs", "js", "scr", "pif", "jar", "hta", "wsf"].contains(&ext.as_str()) {
                                 let _ = rtbcore::jumplist::open(&it, Mode::Apply);
                             }
                         }
@@ -5427,6 +5628,19 @@ impl App {
                 c.icon_size = v.min(2);
                 rebuild = true;
                 restrip = true;
+            }
+            45..=48 | 70..=75 => {
+                c.more.set(o, v);
+                crate::signs::COUNT.store(c.more.sign_notifs, Ordering::SeqCst);
+                if o == 70 && c.more.sign_notifs {
+                    // turned on: Windows may have to be asked for the right to count (it decides)
+                    std::thread::spawn(|| {
+                        let _c = util::Com::init();
+                        rtbcore::notifs::ask();
+                        let n = rtbcore::notifs::unread();
+                        tell_signs(|x| x.unread = Some(n));
+                    });
+                }
             }
             35 => {
                 // one bar along the bottom (islands dragged elsewhere come down into it; their places are kept for
@@ -6203,7 +6417,7 @@ impl App {
                 set_level(None, Some(v));
             } else if let Some(ss) = self.m.qdata.sessions.get_mut(i - 1) {
                 ss.volume = v;
-                let _ = self.q_tx.send(QJob::Mix(ss.pid, v, ss.muted));
+                mix(ss.pid, v, ss.muted);
             }
             self.paint_panel();
             return;
@@ -6444,16 +6658,6 @@ fn m_reset_qpage(m: &mut Model) {
             }
         }
         _ => {}
-    }
-}
-
-/// Win+D, as the Windows taskbar's "Show desktop" does.
-fn show_desktop() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::*;
-    let key = |vk: VIRTUAL_KEY, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
-    let seq = [key(VK_LWIN, false), key(VK_D, false), key(VK_D, true), key(VK_LWIN, true)];
-    unsafe {
-        SendInput(&seq, size_of::<INPUT>() as i32);
     }
 }
 
@@ -7087,8 +7291,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
                     if m == WM_LBUTTONUP && shift && ctrl {
                         // Ctrl+Shift+click: run as administrator (as Windows does)
-                        a.open_panel(PanelKind::Menu(d), i);
-                        a.menu_act_named(MenuAct::RunAdmin);
+                        a.run_dock_admin(i, d);
                     } else if m == WM_MBUTTONUP || shift {
                         // middle click or Shift+click: a new window
                         if let Some(id) = a.bars[i].dock.get(d).and_then(|x| x.app_id.clone()) {
@@ -7119,6 +7322,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         a.open_panel(PanelKind::Tray, i);
                     }
                 }
+                Hit::TrayPinned(_) if std::mem::take(&mut a.tray_dbl) => {}
                 Hit::TrayPinned(idx) => {
                     a.close_panel();
                     if let Some(ic) = a.m.tray.get(idx).cloned() {
@@ -7153,6 +7357,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         a.open_calendar(i);
                     }
                 }
+                Hit::Sign(k) => a.sign_click(k, i),
+                Hit::Notifs => a.open_notifs(),
                 Hit::ShowDesktop => {
                     a.close_panel();
                     a.show_desk.toggle(&a.m.windows);
@@ -7296,6 +7502,96 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             a.open_panel(PanelKind::Settings, bar);
         })
         .is_some(),
+        // the hidden main window lies on the first screen: another screen's new scaling comes only to the islands on
+        // it. A window that is just being made hears of its screen's scaling too: only a real change counts
+        WM_DPICHANGED if h.0 as isize != MAIN_HWND.load(Ordering::SeqCst) => with_app(|a| {
+            let now = monitors::list();
+            let same = now.len() == a.bars.len() && a.bars.iter().all(|b| now.iter().any(|m| m.handle == b.mon.handle && m.dpi == b.mon.dpi && util::rect_eq(&m.rect, &b.mon.rect)));
+            if !same {
+                a.close_panel();
+                a.request_rebuild();
+            }
+        })
+        .is_some(),
+        WM_DEVICECHANGE => {
+            // DBT_DEVNODES_CHANGED, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE: a burst of them for one stick
+            if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) && matches!(wp.0, 0x7 | 0x8000 | 0x8004) {
+                unsafe {
+                    SetTimer(Some(h), T_USB, 900, None);
+                }
+            }
+            return LRESULT(1);
+        }
+        WM_TIMER if wp.0 == T_USB => {
+            unsafe {
+                let _ = KillTimer(Some(h), T_USB);
+            }
+            read_usb();
+            true
+        }
+        WM_TIMER if wp.0 == T_TRAY_CLOSE => with_app(|a| {
+            unsafe {
+                let _ = KillTimer(Some(h), T_TRAY_CLOSE);
+            }
+            if a.kind() == Some(PanelKind::Tray) {
+                a.close_panel();
+            }
+        })
+        .is_some(),
+        WM_TIMER if wp.0 == T_SAY => with_app(|a| {
+            unsafe {
+                let _ = KillTimer(Some(h), T_SAY);
+            }
+            if a.m.sign_say.take().is_some() && matches!(a.kind(), Some(PanelKind::Tip(Hit::Tray))) {
+                a.close_panel();
+            }
+        })
+        .is_some(),
+        WM_SIGNS => with_app(|a| {
+            let Some(n) = crate::signs::NEWS.lock().ok().map(|mut g| std::mem::take(&mut *g)) else { return };
+            if let Some(v) = n.usb {
+                // the open list of drives is of the drives that were there
+                if v != a.m.usb && a.kind() == Some(PanelKind::BarMenu(BarMenu::Usb)) {
+                    a.close_panel();
+                }
+                a.m.usb = v;
+            }
+            if let Some(v) = n.prints {
+                a.m.prints = v;
+            }
+            if let Some(v) = n.unread {
+                a.m.status.unread = v;
+            }
+            for i in 0..a.bars.len() {
+                a.paint_bar(i);
+            }
+            if a.kind() == Some(PanelKind::Calendar) {
+                a.paint_panel();
+            }
+            if let Some(t) = n.say {
+                a.m.sign_say = Some(t);
+                // never over a page that is open
+                if a.panel.as_ref().is_none_or(|p| matches!(p.kind, PanelKind::Tip(_))) {
+                    let bar = a.bars.iter().position(|b| b.mon.primary).unwrap_or(0);
+                    a.reveal(bar, STATUS);
+                    a.open_panel(PanelKind::Tip(Hit::Tray), bar);
+                }
+                let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                unsafe {
+                    SetTimer(Some(main), T_SAY, 4500, None);
+                }
+            }
+        })
+        .is_some(),
+        // the PC goes to sleep: no page stays open into it, and what was changed is on disk
+        WM_POWERBROADCAST_MSG if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) && wp.0 == PBT_APMSUSPEND_CODE => with_app(|a| {
+            a.close_panel();
+            if let Some(c) = a.closing.take() {
+                destroy_panel(c);
+            }
+            crate::model::flush_config();
+        })
+        .is_some(),
         WM_DISPLAYCHANGE | WM_DPICHANGED if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) => with_app(|a| {
             rtbcore::ddc::invalidate_cache();
             a.close_panel();
@@ -7308,10 +7604,17 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 a.m.tray = tray::icons();
                 a.m.win_badges = tray::badges();
             }
+            // another set of screens than before the sleep (docked or taken off the dock), or a stick pulled out
+            let now = monitors::list();
+            if now.len() != a.bars.len() || a.bars.iter().any(|b| !now.iter().any(|m| m.handle == b.mon.handle && m.dpi == b.mon.dpi && util::rect_eq(&m.rect, &b.mon.rect))) {
+                a.request_rebuild();
+            }
+            rtbcore::ddc::invalidate_cache();
             a.check_maximized();
             a.fill_sync();
             a.paint_all();
             unsafe {
+                SetTimer(Some(h), T_USB, 1500, None);
                 SetTimer(Some(h), T_SETTING, 500, None);
             }
         })
@@ -7496,10 +7799,23 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
         })
         .is_some(),
+        // the second press of a quick double click: only a pinned tray icon knows double clicks, everything else on
+        // the bar takes it as one more press
+        WM_LBUTTONDBLCLK
+            if !with_app(|a| {
+                let (x, y) = lparam_xy(lp);
+                a.bar_of(h).is_some_and(|(i, ox, oy)| matches!(a.bars[i].lay.hit(x + ox, y + oy), Some(Hit::TrayPinned(_))))
+            })
+            .unwrap_or(false) =>
+        {
+            return unsafe { bar_proc(h, WM_LBUTTONDOWN, wp, lp) };
+        }
         WM_LBUTTONDBLCLK => with_app(|a| {
             let (x, y) = lparam_xy(lp);
             let Some((i, ox, oy)) = a.bar_of(h) else { return };
             if let Some(Hit::TrayPinned(idx)) = a.bars[i].lay.hit(x + ox, y + oy) {
+                // the release that follows is part of this double click
+                a.tray_dbl = true;
                 a.close_panel();
                 if let Some(ic) = a.m.tray.get(idx).cloned() {
                     let (cx, cy) = a.tray_click_point(ic.owner, ic.uid, ic.guid);
@@ -7513,15 +7829,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let Some((i, ox, oy)) = a.bar_of(h) else { return };
             match a.bars[i].lay.hit(x + ox, y + oy) {
                 Some(Hit::Dock(d)) => {
-                    let id = a.bars[i].dock.get(d).and_then(|x| x.app_id.clone()).unwrap_or_default();
-                    let exe = a.m.apps.iter().find(|x| x.id == id).map(|x| x.path.clone()).unwrap_or_default();
-                    a.m.jump.clear();
-                    a.m.jump_sections.clear();
-                    a.jump_seq = a.jump_seq.wrapping_add(1);
-                    let _ = a.jump_tx.send((a.jump_seq, id, exe));
-                    a.m.dmenu = a.dock_menu_info(i, d);
-                    a.open_panel(PanelKind::Menu(d), i);
+                    a.open_dock_menu(d, i);
                 }
+                Some(Hit::Sign(k)) => a.sign_click(k, i),
+                Some(Hit::Notifs) => a.open_panel(PanelKind::BarMenu(BarMenu::Clock), i),
                 Some(Hit::Workspace(w) | Hit::Desk(w)) => a.open_panel(PanelKind::WsMenu(w), i),
                 Some(Hit::Clock) => a.open_panel(PanelKind::BarMenu(BarMenu::Clock), i),
                 Some(Hit::Start) => a.open_panel(PanelKind::BarMenu(BarMenu::Start), i),
@@ -7563,6 +7874,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if seq == a.jump_seq && matches!(a.kind(), Some(PanelKind::Menu(_))) {
                 a.m.jump_sections = secs;
                 a.paint_panel();
+                // opened with the keyboard: the ring goes to the first row again (new rows came above it)
+                if a.m.panel_focus.is_some() {
+                    a.focus_first_row();
+                }
             }
         })
         .is_some(),
@@ -7657,6 +7972,13 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     st.bt_radio = cur.bt_radio;
                     st.brightness = cur.brightness;
                     st.media = cur.media.clone();
+                    st.media_all = cur.media_all.clone();
+                    st.media_art = cur.media_art.clone();
+                    st.mic_muted = cur.mic_muted;
+                    st.vpns = cur.vpns.clone();
+                    st.ras_vpns = cur.ras_vpns.clone();
+                    st.restart_due = cur.restart_due;
+                    st.unread = cur.unread;
                     st.background = cur.background.clone();
                     st.light = false;
                 }
@@ -7753,6 +8075,27 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 a.start_done(format!("{name} has its own icon"));
                 a.paint_panel();
             }
+            // the recent files of the app whose menu is open: after its own first rows
+            if let Some((id, v)) = CTX_RECENT.lock().ok().and_then(|mut g| g.take()) {
+                let mut paint = false;
+                if let Some(c) = a.m.ctx.as_mut() {
+                    let mine = c.rows.iter().any(|r| matches!(&r.2, CtxAct::Fav(x, _) if *x == id)) && !c.rows.iter().any(|r| matches!(r.2, CtxAct::OpenPath(_)));
+                    if let (true, Some(at)) = (mine, c.rows.iter().position(|r| r.2 == CtxAct::Separator)) {
+                        let n = v.len() + 1;
+                        let new = std::iter::once((String::new(), 0, CtxAct::Separator)).chain(v.into_iter().map(|(n, p)| (n, g::DOC, CtxAct::OpenPath(p))));
+                        c.rows.splice(at..at, new);
+                        c.armed = c.armed.map(|k| if k >= at { k + n } else { k });
+                        if let Some(Hit::Ctx(k)) = a.m.panel_focus.filter(|h| matches!(h, Hit::Ctx(k) if *k >= at)) {
+                            a.m.panel_focus = Some(Hit::Ctx(k + n));
+                        }
+                        a.m.pressed = a.m.pressed.map(|h| if let Hit::Ctx(k) = h { if k >= at { Hit::Ctx(k + n) } else { h } } else { h });
+                        paint = true;
+                    }
+                }
+                if paint {
+                    a.paint_panel();
+                }
+            }
             if let Some(v) = NEW_APPS.lock().ok().and_then(|mut g| g.take()) {
                 if v != a.m.new_apps {
                     a.m.new_apps = v;
@@ -7844,8 +8187,22 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         })
         .is_some(),
         WM_CALDATA => with_app(|a| {
-            a.cal_fail = if wp.0 == 0 { Some(std::time::Instant::now()) } else { None };
-            a.load_cal_month();
+            match wp.0 {
+                0 => a.cal_fail = Some(std::time::Instant::now()),
+                1 => {
+                    a.cal_fail = None;
+                    a.load_cal_month(false);
+                    return;
+                }
+                _ => {
+                    for (k, list) in CAL_MONTHS.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default() {
+                        match list {
+                            Some(l) => a.m.cal_events.insert(k, l),
+                            None => a.m.cal_events.remove(&k),
+                        };
+                    }
+                }
+            }
             if a.kind() == Some(PanelKind::Calendar) {
                 a.paint_panel();
             }
@@ -7913,6 +8270,22 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 let visible: Vec<isize> = a.m.windows.iter().map(|w| w.hwnd).collect();
                 a.m.ws.sync(&visible, |h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
                 a.m.fg = unsafe { GetForegroundWindow().0 as isize };
+                // the apps that ask for attention, and since when (a new call pulses and brings a hidden bar back)
+                let calling: Vec<isize> = a.m.windows.iter().filter(|w| w.attention).map(|w| w.hwnd).collect();
+                a.m.calls.retain(|k, _| calling.contains(k));
+                let mut called = false;
+                for k in calling {
+                    a.m.calls.entry(k).or_insert_with(|| {
+                        called = true;
+                        std::time::Instant::now()
+                    });
+                }
+                if called {
+                    CALM.store(!settings::animations_on(), Ordering::SeqCst);
+                    a.fold_check();
+                    start_anim();
+                }
+                a.forget_old_icons();
                 // a new app in front, or the shell's language event: the mark follows at once
                 a.refresh_lang();
                 a.check_fullscreen();
@@ -8424,12 +8797,15 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
         })
         .is_some(),
+        // the second press of a quick double click: only a tray icon knows double clicks, everything else takes it
+        // as one more click
+        WM_LBUTTONDBLCLK if !with_app(|a| a.kind() == Some(PanelKind::Tray) && !a.m.tray_pin_mode).unwrap_or(false) => return unsafe { panel_proc(h, WM_LBUTTONDOWN, wp, lp) },
         WM_LBUTTONDBLCLK => with_app(|a| {
             let (x, y) = panel_xy(a, lp);
             let Some(p) = a.panel.as_ref() else { return };
             let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
             if let (PanelKind::Tray, Some(Hit::Dock(i))) = (p.kind, hit) {
-                if !a.m.tray_pin_mode {
+                {
                     if let Some(ic) = a.m.tray.get(i).cloned() {
                         let (cx, cy) = a.tray_click_point(ic.owner, ic.uid, ic.guid);
                         a.close_panel();
@@ -8457,9 +8833,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             // right-click on an overflowed dock tile opens its dock context menu
             if let (PanelKind::DockOverflow, Some(Hit::Dock(d))) = (p.kind, hit) {
                 let bar = p.bar;
-                a.m.jump = a.bars.get(bar).and_then(|b| b.dock.get(d)).and_then(|x| x.app_id.as_ref()).map(|id| rtbcore::apps::recent_items(id, 6)).unwrap_or_default();
-                a.m.dmenu = a.dock_menu_info(bar, d);
-                a.open_panel(PanelKind::Menu(d), bar);
+                a.open_dock_menu(d, bar);
                 return;
             }
             // a tray icon: its app's own right-click menu (many tray apps have only that)
@@ -9149,7 +9523,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
             }
         });
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, jump_tx, jump_slot, jump_seq: 0, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_run: None, drag_tray: None, overflow_tip: crate::trayui::OverflowTip::default(), drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some(), show_desk: crate::showdesk::ShowDesktop::default(), focus_hwnd: 0 };
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, jump_tx, jump_slot, jump_seq: 0, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_run: None, drag_tray: None, overflow_tip: crate::trayui::OverflowTip::default(), drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some(), show_desk: crate::showdesk::ShowDesktop::default(), secs_on: false, tray_dbl: false, focus_hwnd: 0 };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
@@ -9197,6 +9571,12 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
                 std::thread::sleep(std::time::Duration::from_secs(3));
             }
         });
+    }
+    // the small signs: the drives there are now, and the print queues whenever they change
+    crate::signs::COUNT.store(with_app(|a| a.m.cfg.more.sign_notifs).unwrap_or(false), Ordering::SeqCst);
+    if !standalone {
+        read_usb();
+        rtbcore::hwstatus::watch_printers(|v| tell_signs(|x| x.prints = Some(v)));
     }
     // live activities pipe (not for the Settings-only window: the bar it starts serves it)
     let pipe_stop = Arc::new(AtomicBool::new(false));

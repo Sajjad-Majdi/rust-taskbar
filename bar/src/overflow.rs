@@ -39,6 +39,7 @@ fn place_along(aw: f32, min_p: f32, max_p: f32, screen_span: f32, apps_left: boo
 }
 
 /// Fit `n` dock tiles (first `pinned` are pinned) inside `[min_p, max_p]` along an axis of length `screen_span`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn fit_dock(
     n: usize,

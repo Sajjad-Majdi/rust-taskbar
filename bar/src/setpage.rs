@@ -160,13 +160,34 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
             if !c.auto_hide {
                 max.push(Row::Seg(0xE740, "Maximized apps".into(), two((0xE740, "Full screen"), (0xE7FB, "Reserve space"), 39), (c.max_mode == MAX_RESERVE) as usize, "max".into()));
             }
-            vec![Group { name: Some("Bar"), rows: bar }, Group { name: Some("Behavior"), rows: max }]
+            // only where the bar can be away
+            if c.auto_hide || c.max_mode != MAX_RESERVE {
+                max.push(Row::Switch(0xE7ED, "Show the bar when an app calls", c.more.call_shows, Hit::SetOpt(75, 0), "calls"));
+            }
+            vec![Group { name: Some("Bar"), rows: bar }, Group { name: Some("Behaviour"), rows: max }]
         }
         // the live meter; VPN tiles are not set here: each VPN app found shows its own tile in Quick Settings and
         // is moved between its pages by dragging there (Sajjad 2026-11-29)
         2 => start_page(m),
         3 => vec![Group {
-            name: None,
+            name: Some("Clock"),
+            rows: vec![
+                Row::Seg(0xE823, "Hours".into(), two((0, "24"), (0, "12"), 45), c.more.clock_12h as usize, "ck45".into()),
+                Row::Seg(0xE8D2, "Digits".into(), two((0, "Persian"), (0, "Latin"), 46), c.more.clock_latin as usize, "ck46".into()),
+                Row::Seg(0xE787, "Date".into(), two((0, "Persian"), (0, "Gregorian"), 47), c.more.clock_greg as usize, "ck47".into()),
+                Row::Switch(0xE916, "Seconds", c.more.clock_secs, Hit::SetOpt(48, 0), "ck48"),
+            ],
+        }, Group {
+            name: Some("Signs"),
+            rows: vec![
+                Row::Switch(crate::signs::BELL, "Unread notifications", c.more.sign_notifs, Hit::SetOpt(70, 0), "sg70"),
+                Row::Switch(g::MOON, "Do not disturb", c.more.sign_dnd, Hit::SetOpt(74, 0), "sg74"),
+                Row::Switch(0xE88E, "USB drives", c.more.sign_usb, Hit::SetOpt(71, 0), "sg71"),
+                Row::Switch(0xE749, "Printer at work", c.more.sign_print, Hit::SetOpt(73, 0), "sg73"),
+                Row::Switch(0xE777, "Restart for updates", c.more.sign_restart, Hit::SetOpt(72, 0), "sg72"),
+            ],
+        }, Group {
+            name: Some("Meter"),
             rows: vec![
                 Row::Switch(0xE8CE, "Internet speed", c.meter, Hit::SetOpt(2, 0), "2"),
                 Row::Switch(0xE950, "Processor (CPU)", c.meter_cpu, Hit::SetOpt(20, 0), "20"),

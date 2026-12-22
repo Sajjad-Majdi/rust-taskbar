@@ -9,6 +9,7 @@
 //!           Draws offscreen: no window is made at all.
 #![windows_subsystem = "windows"]
 mod baropts;
+mod barmore;
 mod calpage;
 mod field;
 mod fill;
@@ -26,6 +27,7 @@ mod startlay;
 mod setpage;
 mod shot;
 mod showdesk;
+mod signs;
 mod theme;
 mod trayui;
 mod ui;

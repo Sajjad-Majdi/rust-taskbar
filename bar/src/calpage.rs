@@ -156,7 +156,7 @@ pub fn draw_calendar(cv: &Canvas, t: &Theme, m: &Model, anchor: R, w: f32, h: f3
     cv.line(ix, fy - 4.0 * s, panel.r() - pad, fy - 4.0 * s, t.line, 1.0);
     let mut fx = ix;
     let not_today = (jy, jm) != (today.0, today.1) || (sy, sm, sd) != today;
-    let links: Vec<(&str, Hit)> = if not_today { vec![("Today", Hit::CalToday), ("Notifications", Hit::CalLink(0)), ("Date and time", Hit::CalLink(1))] } else { vec![("Notifications", Hit::CalLink(0)), ("Date and time", Hit::CalLink(1))] };
+    let links: Vec<(&str, Hit)> = if not_today { vec![("Today", Hit::CalToday), ("Date and time", Hit::CalLink(1))] } else { vec![("Date and time", Hit::CalLink(1))] };
     for (label, hh) in links {
         let lw = cv.measure(label, 12.5 * s, 500) + 20.0 * s;
         let r = R::new(fx, fy + 2.0 * s, lw, 30.0 * s);
@@ -167,8 +167,23 @@ pub fn draw_calendar(cv: &Canvas, t: &Theme, m: &Model, anchor: R, w: f32, h: f3
         hits.push((r, hh));
         fx += lw + 4.0 * s;
     }
+    // the bell: Windows' own notification centre, with the number of unread ones
+    let mut bx = panel.r() - pad - 30.0 * s;
+    {
+        let br = R::new(bx, fy + 2.0 * s, 30.0 * s, 30.0 * s);
+        if hov(Hit::CalLink(0)) {
+            cv.fill_round(br, 9.0 * s, t.hover);
+        }
+        cv.glyph(crate::signs::BELL, br, 14.0 * s, t.text2);
+        let n = m.status.unread.unwrap_or(0);
+        if n > 0 {
+            crate::signs::count(cv, t, &m.cfg.more.num(n), br.r() - 5.0 * s, br.y + 7.0 * s, 1.0, s * 0.9);
+        }
+        hits.push((br, Hit::CalLink(0)));
+        bx -= 36.0 * s;
+    }
     if let Some(dnd) = m.status.dnd {
-        let dr = R::new(panel.r() - pad - 30.0 * s, fy + 2.0 * s, 30.0 * s, 30.0 * s);
+        let dr = R::new(bx, fy + 2.0 * s, 30.0 * s, 30.0 * s);
         if dnd {
             cv.fill_round(dr, 9.0 * s, t.accent_soft);
         } else if hov(Hit::CalDnd) {

@@ -213,7 +213,8 @@ pub fn refresh_year(year: i64) -> Res<usize> {
         }
     }
     if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return Err("the occasions are being read already".into());
+        // another read runs: its answer comes to the same cache
+        return Ok(0);
     }
     let _free = Free;
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };

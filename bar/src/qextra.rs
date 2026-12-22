@@ -115,10 +115,12 @@ pub fn draw_media_card(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
     cv.fill_round(art, 10.0 * s, t.accent_soft);
     let art_key = media_art_key(&tr);
     let mut drew_art = false;
-    if let Some((k, img)) = m.status.media_art.as_ref().filter(|(k, _)| k == &art_key) {
+    if let Some((k, img)) = m.status.media_art.iter().find(|(k, _)| k == &art_key) {
         let ck = format!("mediaart:{k}");
         if !icons.0.contains_key(&ck) {
-            icons.0.retain(|ek, _| !ek.starts_with("mediaart:"));
+            // the covers of tracks that no longer play go
+            let keep: Vec<String> = m.status.media_art.iter().map(|x| format!("mediaart:{}", x.0)).collect();
+            icons.0.retain(|ek, _| !ek.starts_with("mediaart:") || keep.contains(ek));
             let b = cv.make_bitmap(img.w, img.h, &img.px);
             icons.0.insert(ck.clone(), b);
         }

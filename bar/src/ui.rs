@@ -67,7 +67,7 @@ pub fn hit_island(h: &Hit) -> Option<usize> {
     match h {
         Hit::Workspace(_) | Hit::WsAdd | Hit::Desk(_) | Hit::DeskAdd => Some(LEFT),
         Hit::Start | Hit::Search | Hit::Dock(_) | Hit::DockOverflow => Some(APPS),
-        Hit::Tray | Hit::TrayPinned(_) | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock | Hit::ShowDesktop | Hit::QSettings => Some(STATUS),
+        Hit::Tray | Hit::TrayPinned(_) | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock | Hit::Sign(_) | Hit::Notifs | Hit::ShowDesktop | Hit::QSettings => Some(STATUS),
         _ => None,
     }
 }
@@ -138,6 +138,10 @@ pub enum Hit {
     Lang,
     Quick,
     Clock,
+    /// a small sign on the status island (signs.rs: USB drive, restart, printer)
+    Sign(u8),
+    /// the number of unread notifications by the clock
+    Notifs,
     /// thin Show Desktop strip at the end of the status island
     ShowDesktop,
     Activity(usize),
@@ -325,9 +329,15 @@ pub struct BarLayout {
     pub edge: [Edge; 3],
     /// first dock index hidden behind the overflow button (None when all dock apps fit on the bar)
     pub overflow_start: Option<usize>,
+    /// the icon's size as a part of its tile (the icon sizes in Settings; 0: the usual one)
+    pub icon_k: f32,
 }
 
 impl BarLayout {
+    /// An app icon's size on a tile of this layout.
+    pub fn icon(&self) -> f32 {
+        self.tile * if self.icon_k > 0.0 { self.icon_k } else { ICON / TILE }
+    }
     /// The part of `r` on this monitor (an island sliding away goes over the edge).
     fn on_screen(&self, r: R) -> R {
         if self.bounds.0 <= 0.0 || r.w <= 0.0 {
@@ -415,7 +425,7 @@ impl BarLayout {
     }
     /// A grown app icon of the magnifier: tile `r` of dock item `i` (its side at the island's wall stays put).
     pub fn mag_icon(&self, r: R, i: usize, s: f32) -> R {
-        let icon = (ICON * s * (self.tile / (TILE * s))).round();
+        let icon = self.icon().round();
         let size = (icon * self.mag.get(i).copied().unwrap_or(1.0)).round();
         let rest = icon_rect(r, self.edge[APPS], icon, s);
         let (ox, oy) = self.edge[APPS].out();
@@ -455,13 +465,15 @@ pub struct StatusParts {
     pub clock_w: f32,
 }
 
-fn clock_lines(m: &Model) -> (String, String) {
-    let c = &m.clock;
-    let month_day = c.gregorian.rsplit_once(',').map(|(a, _)| a.to_string()).unwrap_or_default();
-    let _ = month_day;
-    // 24-hour, Persian digits; the date as year/month/day in numbers (the calendar page has the
-    // names) (Sajjad 2026-11-28)
-    (c.time24_fa.clone(), c.jalali_short.clone())
+/// The clock's two lines as the settings say. At first: 24-hour, Persian digits, the Persian date as year/month/day
+/// in numbers (the calendar page has the names) (Sajjad 2026-11-28).
+fn clock_lines(m: &Model, narrow: bool) -> (String, String) {
+    m.cfg.more.clock_lines(&m.clock, narrow)
+}
+
+/// The clock's cell keeps its width while the seconds run: every digit counts as a wide one.
+fn wide_digits(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_digit() { '0' } else if ('۰'..='۹').contains(&c) { '۳' } else { c }).collect()
 }
 
 pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: f32, mo: &Motion) -> BarLayout {
@@ -507,8 +519,12 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         }
     };
     // status island width from its parts
-    let (l1, l2) = clock_lines(m);
-    let dnd_w = if m.status.dnd == Some(true) { 20.0 * s } else { 0.0 };
+    let (l1, l2) = clock_lines(m, false);
+    let l1 = if m.cfg.more.clock_secs { wide_digits(&l1) } else { l1 };
+    let dnd_w = if crate::signs::dnd_shown(m) { 20.0 * s } else { 0.0 };
+    let signs = crate::signs::shown(m);
+    let sign_cell = (crate::signs::CELL * s).round();
+    let unread_w = if crate::signs::unread(m) > 0 { (crate::signs::CELL * s).round() } else { 0.0 };
     let clock_w = cv.measure(&l1, 12.5 * s, 600).max(cv.measure(&l2, 11.0 * s, 400)) + 22.0 * s + dnd_w;
     let meter_w = meter_width(m, s);
     let tray_w = 34.0 * s;
@@ -525,7 +541,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     let sep_n = 3.0 + if meter_w > 0.0 { 1.0 } else { 0.0 } + if desk_w > 0.0 { 0.5 } else { 0.0 };
     let seps = sep_n * 7.0 * s;
     // whole pixels everywhere on the bar (sharp text and icons)
-    let status_full = (pad * 2.0 + tray_w + tray_pins_w + meter_w + lang_w + cluster_w + clock_w + desk_w + gear_w + seps).round();
+    let status_full = (pad * 2.0 + tray_w + tray_pins_w + signs.len() as f32 * sign_cell + meter_w + lang_w + cluster_w + clock_w + unread_w + desk_w + gear_w + seps).round();
     let open = if vert(STATUS) {
         // upright: the same cells top to bottom, each as tall as it needs
         let cells = status_cells_v(m, s);
@@ -550,6 +566,10 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
             lay.hits.push((cell(x, tray_pin_cell), Hit::TrayPinned(*idx)));
             x += tray_pin_cell;
         }
+        for k in &signs {
+            lay.hits.push((cell(x, sign_cell), Hit::Sign(*k)));
+            x += sign_cell;
+        }
         x += 7.0 * s;
         if meter_w > 0.0 {
             lay.hits.push((cell(x, meter_w), Hit::Meter));
@@ -561,6 +581,10 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         x += cluster_w + 7.0 * s;
         lay.hits.push((cell(x, clock_w), Hit::Clock));
         x += clock_w;
+        if unread_w > 0.0 {
+            lay.hits.push((cell(x, unread_w), Hit::Notifs));
+            x += unread_w;
+        }
         if desk_w > 0.0 {
             let dx = x + 3.5 * s;
             let dw = if full { (w - dx).max(desk_w) } else { (open.r() - pad - dx).max(desk_w) };
@@ -678,6 +702,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
         R::new(fit.isl_start, y, fit.isl_len, ih)
     };
     lay.tile = tile;
+    lay.icon_k = sm.icon / sm.tile;
     lay.apps_rest = lay.apps_isl;
     // where along the island a rectangle starts, and how long it is
     let a0 = |r: R| if av { r.y } else { r.x };
@@ -739,21 +764,33 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     // island to the right. Away, a thin handle at that edge stays; the pointer there brings the island back
     let away = |k: usize| 1.0 - fold[k];
     let apps_dy = if top_bar { -(away(APPS) * (ih + 2.0 * s)).round() } else { (away(APPS) * (h - y + 2.0 * s)).round() };
-    let shift = [(-(away(LEFT) * (ws_open.r() + 2.0 * s)).round(), 0.0), (0.0, apps_dy), ((away(STATUS) * (w - open.x + 2.0 * s)).round(), 0.0)];
+    let mut shift = [(-(away(LEFT) * (ws_open.r() + 2.0 * s)).round(), 0.0), (0.0, apps_dy), ((away(STATUS) * (w - open.x + 2.0 * s)).round(), 0.0)];
+    // an island the user put at another edge goes away into that edge, and its handle stays there
+    let hb = (HANDLE_B * s).round();
+    let mut own_handle = [None; 3];
+    for (k, at) in [(LEFT, ws_open), (APPS, lay.apps_rest), (STATUS, open)] {
+        let Some((ed, _)) = moved(k) else { continue };
+        let a = away(k);
+        (shift[k], own_handle[k]) = match ed {
+            Edge::Bottom => ((0.0, (a * (h - at.y + 2.0 * s)).round()), Some(R::new(at.x, h - hb, at.w, hb))),
+            Edge::Top => ((0.0, -(a * (at.b() + 2.0 * s)).round()), Some(R::new(at.x, 0.0, at.w, hb))),
+            Edge::Left => ((-(a * (at.r() + 2.0 * s)).round(), 0.0), Some(R::new(0.0, at.y, hw, at.h))),
+            Edge::Right => (((a * (w - at.x + 2.0 * s)).round(), 0.0), Some(R::new(w - hw, at.y, hw, at.h))),
+        };
+    }
     lay.handle = [m.cfg.left < 2 && fold[LEFT] < FOLDED, fold[APPS] < FOLDED, fold[STATUS] < FOLDED];
     let mv = |r: R, k: usize| R::new(r.x + shift[k].0, r.y + shift[k].1, r.w, r.h);
     // the left island (gone once it slid away after None was chosen)
     lay.ws_isl = if left.is_none() || (m.cfg.left == 2 && fold[LEFT] < FOLDED) {
         R::default()
     } else if lay.handle[LEFT] {
-        R::new(0.0, y, hw, if top_bar { ih } else { h - y })
+        own_handle[LEFT].unwrap_or(R::new(0.0, y, hw, if top_bar { ih } else { h - y }))
     } else {
         mv(ws_open, LEFT)
     };
     // the apps island
     if lay.handle[APPS] {
-        let hb = (HANDLE_B * s).round();
-        lay.apps_isl = R::new(lay.apps_rest.x, if top_bar { 0.0 } else { h - hb }, lay.apps_rest.w, hb);
+        lay.apps_isl = own_handle[APPS].unwrap_or(R::new(lay.apps_rest.x, if top_bar { 0.0 } else { h - hb }, lay.apps_rest.w, hb));
         lay.apps_rest = lay.apps_isl;
         lay.lead_divider_x = None;
         lay.divider_x = None;
@@ -764,12 +801,16 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     }
     // the status island; away, a new keyboard language shows in a small island for a moment: it grows from
     // the corner, stays, and goes back into the handle (Sajjad 2026-11-28)
-    let handle = R::new(w - hw, sy, hw, if top_bar { ih } else { h - sy });
+    let handle = own_handle[STATUS].unwrap_or(R::new(w - hw, sy, hw, if top_bar { ih } else { h - sy }));
     let pk = lang_pop_k(m);
     lay.status_isl = if lay.handle[STATUS] && pk > 0.0 {
         lay.handle[STATUS] = false;
         lay.lang_pop = true;
-        let pill = R::new(w - EDGE * s - LANG_POP_W * s, sy, LANG_POP_W * s, ih);
+        let pill = match moved(STATUS).map(|p| p.0) {
+            None => R::new(w - EDGE * s - LANG_POP_W * s, sy, LANG_POP_W * s, ih),
+            Some(ed) if ed.vertical() => R::new(open.x, (open.cy() - LANG_POP_W * s / 2.0).round(), ih, LANG_POP_W * s),
+            Some(_) => R::new((open.cx() - LANG_POP_W * s / 2.0).round(), sy, LANG_POP_W * s, ih),
+        };
         let l = |a: f32, b: f32| a + (b - a) * pk;
         R::new(l(handle.x, pill.x).round(), l(handle.y, pill.y).round(), l(handle.w, pill.w).round(), l(handle.h, pill.h).round())
     } else if lay.handle[STATUS] {
@@ -838,6 +879,7 @@ fn status_cells_v(m: &Model, s: f32) -> Vec<(Hit, f32)> {
     for idx in m.pinned_tray_indices() {
         v.push((Hit::TrayPinned(idx), 26.0 * s));
     }
+    v.extend(crate::signs::shown(m).into_iter().map(|k| (Hit::Sign(k), crate::signs::CELL * s)));
     let stats = [m.cfg.meter_cpu, m.cfg.meter_ram, m.cfg.meter_gpu].iter().filter(|b| **b).count() as f32;
     if m.cfg.meter || stats > 0.0 {
         v.push((Hit::Meter, if m.cfg.meter { 32.0 * s } else { 0.0 } + stats * 34.0 * s));
@@ -846,6 +888,9 @@ fn status_cells_v(m: &Model, s: f32) -> Vec<(Hit, f32)> {
     v.push((Hit::Quick, (26.0 * 2.0 + if m.status.battery.present { 32.0 } else { 0.0 } + 6.0) * s));
     // the time, and under it the month and day (the year is on the calendar page)
     v.push((Hit::Clock, 40.0 * s));
+    if crate::signs::unread(m) > 0 {
+        v.push((Hit::Notifs, 22.0 * s));
+    }
     if m.cfg.show_desktop {
         v.push((Hit::ShowDesktop, (crate::showdesk::STRIP_W * s).round()));
     }
@@ -953,7 +998,7 @@ fn folder_label(cv: &Canvas, t: &Theme, name: &str, r: R, ir: R, s: f32) {
 /// The magnifier window above the apps island: the app icons at their grown sizes, standing on the same base
 /// line as the small ones (they grow upward, like the macOS Dock). `lay` is in strip coordinates.
 pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, dock: &[DockItem], lay: &BarLayout, s: f32) {
-    let icon_px = (ICON * s * (lay.tile / (TILE * s))).round();
+    let icon_px = lay.icon().round();
     // one sharp bitmap at the biggest size, drawn smaller for the others
     let big = (icon_px * MAG_MAX).round() as u32;
     // the icons grow away from the island's wall: their side at the wall stays where it is at rest
@@ -1022,9 +1067,19 @@ pub fn draw_tray_icon_bitmap(cv: &Canvas, m: &Model, icons: &mut IconCache, ic: 
     }
 }
 
-/// Attention tint opacity (animated pulse wired in G20).
-pub fn attention_alpha(_m: &Model) -> f32 {
-    0.20
+/// How long an app's call pulses (whole periods, so it ends at the steady tint) and one period.
+pub const CALL_S: f32 = 8.0;
+const CALL_PERIOD: f32 = 1.6;
+
+/// The tint of an app that asks for attention: a slow pulse for a few seconds after the newest call, then steady
+/// until Windows ends it (nothing is painted again and again while it waits).
+pub fn attention_alpha(m: &mut Model) -> f32 {
+    let Some(e) = m.calls.values().map(|t| t.elapsed().as_secs_f32()).fold(None, |a: Option<f32>, b| Some(a.map_or(b, |a| a.min(b)))) else { return 0.20 };
+    if e >= CALL_S || CALM.load(std::sync::atomic::Ordering::Relaxed) {
+        return 0.20;
+    }
+    m.fxb.keep(0.1);
+    0.20 + 0.18 * (0.5 - 0.5 * (std::f32::consts::TAU * e / CALL_PERIOD).cos())
 }
 
 /// Draw an ITaskbarList3 overlay icon badge in the lower-right corner of `ir`.
@@ -1287,10 +1342,13 @@ fn handle_line(cv: &Canvas, t: &Theme, lay: &BarLayout, k: usize, s: f32) {
     }, lay.rest[k]);
     let c = t.text2.a(0.55);
     let (len, th) = (30.0 * s, 3.0 * s);
-    match k {
-        LEFT => cv.fill_round(R::new(r.x + 3.0 * s, rest.cy() - len / 2.0, th, len), th / 2.0, c),
-        APPS => cv.fill_round(R::new(rest.cx() - 24.0 * s, r.b() - th - 1.5 * s, 48.0 * s, th), th / 2.0, c),
-        _ => cv.fill_round(R::new(r.r() - 6.0 * s, rest.cy() - len / 2.0, th, len), th / 2.0, c),
+    // at the wall the handle lies on: left, right, or the top or bottom edge
+    if r.h > r.w {
+        let x = if r.x <= 1.0 { r.x + 3.0 * s } else { r.r() - 6.0 * s };
+        cv.fill_round(R::new(x, rest.cy() - len / 2.0, th, len), th / 2.0, c);
+    } else {
+        let y = if lay.edge[k] == Edge::Top { r.y + 1.5 * s } else { r.b() - th - 1.5 * s };
+        cv.fill_round(R::new(rest.cx() - 24.0 * s, y, 48.0 * s, th), th / 2.0, c);
     }
 }
 
@@ -1397,8 +1455,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             cv.line(d, ai.y + 14.0 * s, d, ai.b() - 14.0 * s, t.line, 1.0);
         }
     }
-    let sm = crate::baropts::size_metrics(m.cfg.icon_size);
-    let icon_px = (sm.icon * s * (lay.tile / (sm.tile * s))).round() as u32;
+    let icon_px = lay.icon().round() as u32;
     let carried = m.ddrag.clone();
     for (r0, h) in &lay.hits {
         let Hit::Dock(i) = *h else { continue };
@@ -1571,7 +1628,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     };
     for (r, h) in &lay.hits {
         let r = *r;
-        if matches!(h, Hit::Tray | Hit::TrayPinned(_) | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock) && hov(*h) {
+        if matches!(h, Hit::Tray | Hit::TrayPinned(_) | Hit::Sign(_) | Hit::Notifs | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock) && hov(*h) {
             cv.fill_round(r, 12.0 * s, t.hover);
         }
         if *h == Hit::QSettings {
@@ -1590,7 +1647,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         match h {
             Hit::Tray => {
                 cv.glyph(g::CHEVRON_UP, r, 11.0 * s, t.text2);
-                if m.pinned_tray_indices().is_empty() {
+                if tray_end(m) == *h {
                     sep(r.r() + 3.5 * s);
                 }
             }
@@ -1598,10 +1655,17 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 if let Some(ic) = m.tray.get(*idx).cloned() {
                     draw_tray_icon_bitmap(cv, m, icons, &ic, r, (16.0 * s).round(), 0.0);
                 }
-                if m.pinned_tray_indices().last() == Some(idx) {
+                if tray_end(m) == *h {
                     sep(r.r() + 3.5 * s);
                 }
             }
+            Hit::Sign(k) => {
+                crate::signs::draw(cv, t, m, *k, r, s);
+                if tray_end(m) == *h {
+                    sep(r.r() + 3.5 * s);
+                }
+            }
+            Hit::Notifs => crate::signs::draw_unread(cv, t, m, r, s),
             Hit::Meter => {
                 let mut x = r.x + 8.0 * s;
                 let mt = &m.meter;
@@ -1689,8 +1753,8 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 sep(r.r() + 3.5 * s);
             }
             Hit::Clock => {
-                let (l1, l2) = clock_lines(m);
-                let dnd_on = m.status.dnd == Some(true);
+                let (l1, l2) = clock_lines(m, false);
+                let dnd_on = crate::signs::dnd_shown(m);
                 let dk = m.fxb.get(&format!("dndbar:{}", m.bar_i), if dnd_on { 1.0 } else { 0.0 }, 0.18);
                 let right_pad = 10.0 * s + if dnd_on { 20.0 * s } else { 0.0 };
                 cv.text_mixed(&l1, R::new(r.x, r.cy() - 16.0 * s, r.w - right_pad, 16.0 * s), 13.0 * s, 600, Align::Right, t.text);
@@ -1731,6 +1795,11 @@ fn draw_bar_focus(cv: &Canvas, t: &Theme, m: &mut Model, lay: &BarLayout, s: f32
     crate::kbnav::draw_focus_ring(cv, t, &mut m.fxb, &key, *r, 12.0 * s, s);
 }
 
+/// The last item of the status island's tray part (a line comes after it).
+fn tray_end(m: &Model) -> Hit {
+    crate::signs::shown(m).last().map(|k| Hit::Sign(*k)).or_else(|| m.pinned_tray_indices().last().map(|i| Hit::TrayPinned(*i))).unwrap_or(Hit::Tray)
+}
+
 /// The status island standing upright at the left or right screen edge: the same items top to bottom, each
 /// short enough for the island's width (the clock in two short lines: the time, then month/day).
 fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, lay: &BarLayout, s: f32, hover: Option<Hit>) {
@@ -1764,7 +1833,7 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
             Hit::Tray => {
                 plate(hov(*h));
                 cv.glyph(g::CHEVRON_UP, r, 11.0 * s, t.text2);
-                if m.pinned_tray_indices().is_empty() {
+                if tray_end(m) == *h {
                     sep(gap_after);
                 }
             }
@@ -1773,9 +1842,20 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
                 if let Some(ic) = m.tray.get(*idx).cloned() {
                     draw_tray_icon_bitmap(cv, m, icons, &ic, r, (16.0 * s).round(), 0.0);
                 }
-                if m.pinned_tray_indices().last() == Some(idx) {
+                if tray_end(m) == *h {
                     sep(gap_after);
                 }
+            }
+            Hit::Sign(k) => {
+                plate(hov(*h));
+                crate::signs::draw(cv, t, m, *k, r, s);
+                if tray_end(m) == *h {
+                    sep(gap_after);
+                }
+            }
+            Hit::Notifs => {
+                plate(hov(*h));
+                crate::signs::draw_unread(cv, t, m, r, s);
             }
             Hit::Meter => {
                 plate(hov(*h));
@@ -1819,7 +1899,7 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
                 let net_c = if st.online || !st.wifi_ssid.is_empty() { t.text } else { t.text3 };
                 cv.glyph(net, row(0.0), 14.0 * s, net_c);
                 // a VPN or the proxy: the small shield at the network icon's corner
-                if st.proxy_on || st.vpns.iter().any(|v| v.connected) {
+                if st.proxy_on || st.vpns.iter().any(|v| v.connected) || st.ras_vpns.iter().any(|v| v.connected) {
                     let gb = row(0.0);
                     let sh = (9.0 * s).round();
                     cv.glyph(g::SHIELD, R::new((gb.r() + 4.0 * s - sh).round(), (gb.b() - 1.0 * s - sh).round(), sh, sh), sh * 0.95, net_c);
@@ -1835,8 +1915,10 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
             }
             Hit::Clock => {
                 plate(hov(*h));
-                let (l1, l2) = clock_lines(m);
-                cv.text_mixed(&l1, R::new(r.x, r.cy() - 16.0 * s, r.w, 16.0 * s), 12.5 * s, 600, Align::Center, t.text);
+                let (l1, l2) = clock_lines(m, true);
+                // Do not disturb: the time in the accent colour (no room for the moon)
+                let dk = m.fxb.get(&format!("dndbar:{}", m.bar_i), if crate::signs::dnd_shown(m) { 1.0 } else { 0.0 }, 0.18);
+                cv.text_mixed(&l1, R::new(r.x, r.cy() - 16.0 * s, r.w, 16.0 * s), 12.5 * s, 600, Align::Center, t.text.mix(t.accent, dk));
                 cv.text_mixed(&month_day(&l2), R::new(r.x, r.cy() + 1.0 * s, r.w, 14.0 * s), 11.0 * s, 400, Align::Center, t.text2);
                 if m.cfg.show_desktop {
                     sep(gap_after);
@@ -2740,7 +2822,7 @@ fn quick_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pane
     let pw = QW * s;
     let pad = QPAD * s;
     let tiles = quick_tiles(m);
-    let has_media = m.status.media.as_ref().is_some_and(|t| !t.title.is_empty());
+
     // the top line holds only the battery (settings moved to the tray popup, power left: Sajjad 2026-11-28)
     let top_h = quick_top_h(m, s);
     let (px, py) = (panel.x, panel.y);
@@ -2888,7 +2970,6 @@ fn quick_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pane
     y = draw_bg_row(cv, t, m, icons, ix, iw, y, &mut hits, s);
     let (_ny, sr) = crate::qextra::draw_media_card(cv, t, m, icons, ix, iw, y, &mut hits, s);
     m.media_seek_r = sr;
-    let _ = has_media;
     QuickLayout { panel, hits, sliders: srs }
 }
 
@@ -2922,6 +3003,8 @@ pub enum MenuAct {
     OpenJump(usize, usize),
     TaskManager,
     ShowDesktop,
+    /// take USB drive i out safely
+    Eject(usize),
     BarSettings,
     /// a small grey title over a group of rows (not clickable)
     Head,
@@ -2959,6 +3042,8 @@ pub enum BarMenu {
     Start,
     /// right-click on network / volume / battery
     Status,
+    /// the USB drives to take out
+    Usb,
 }
 
 pub fn bar_menu(kind: BarMenu, m: &Model) -> Vec<(String, u32, MenuAct)> {
@@ -3006,6 +3091,7 @@ pub fn bar_menu(kind: BarMenu, m: &Model) -> Vec<(String, u32, MenuAct)> {
             ("Power and battery".into(), 0xEBB5, MenuAct::Uri("ms-settings:batterysaver")),
             ("Rust Taskbar settings".into(), g::SETTINGS, MenuAct::BarSettings),
         ],
+        BarMenu::Usb => m.usb.iter().enumerate().map(|(i, d)| (format!("Eject {} ({})", d.name, d.drives), 0xF847, MenuAct::Eject(i))).collect(),
         BarMenu::Clock => vec![
             ("Notifications".into(), 0xEA8F, MenuAct::Uri("ms-actioncenter:")),
             ("Adjust date and time".into(), 0xE787, MenuAct::Uri("ms-settings:dateandtime")),
@@ -3159,7 +3245,13 @@ pub fn tip_text(m: &Model, hit: Hit, dock: &[DockItem]) -> Option<String> {
             s
         }
         Hit::ShowDesktop => "Show desktop".into(),
+        Hit::Sign(k) => crate::signs::tip(m, k),
+        Hit::Notifs => {
+            let n = crate::signs::unread(m);
+            if n == 1 { "1 new notification".into() } else { format!("{n} new notifications") }
+        }
         Hit::Meter => "Network, CPU and memory\nClick for Task Manager".into(),
+        Hit::Tray if m.sign_say.is_some() => m.sign_say.clone()?,
         Hit::Tray => "Show hidden icons".into(),
         Hit::TrayPinned(idx) => {
             let tip = m.tray.get(idx).map(|ic| ic.tip.trim()).unwrap_or("");
