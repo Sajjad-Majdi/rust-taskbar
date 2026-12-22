@@ -135,7 +135,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             // launch counts for the first apps of the folders (in memory only): Frequent, and most used first
             "freq" => {
                 let ids: Vec<String> = m.cfg.start_folders.iter().flat_map(|f| f.1.iter().take(2).cloned()).take(n.max(1.0) as usize).collect();
-                let v: Vec<(String, u32)> = ids.into_iter().enumerate().map(|(i, id)| (id, 20 - 2 * i as u32)).collect();
+                let v: Vec<(String, u32)> = ids.into_iter().enumerate().map(|(i, id)| (id, 20u32.saturating_sub(2 * i as u32))).collect();
                 crate::usage::seed(&v);
             }
             // nothing installed lately: Recently added is not there
@@ -267,9 +267,9 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     let strip = if !maxed || !m.cfg.reserves() {
         0.0
     } else if m.cfg.full {
-        (FULL_H * s).ceil()
+        (crate::baropts::size_metrics(m.cfg.icon_size).full_h * s).ceil()
     } else {
-        ((ISL_H + EDGE * 2.0) * s).ceil()
+        ((crate::baropts::size_metrics(m.cfg.icon_size).isl_h + EDGE * 2.0) * s).ceil()
     };
     // the strip under the islands as the live bar makes it (fill.rs): the app is drawn alone first, its lowest rows
     // are read back, and the strip's picture is made from them
@@ -536,7 +536,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                         let rows = dock_menu(d, &m);
                         let _ = draw_menu(&cv, &t, &m, &rows, anchor, w as f32, s, Some(Hit::Menu(0)));
                     } else {
-                        let _ = draw_preview(&cv, &t, &mut m, &mut icons, d, anchor, w as f32, s, Some(Hit::Thumb(0)));
+                        let _ = crate::preview::draw_preview_grid(&cv, &t, &mut m, &mut icons, d, anchor, w as f32, h as f32, s, Some(Hit::Thumb(0)));
                     }
                 }
             }

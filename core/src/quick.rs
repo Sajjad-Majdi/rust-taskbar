@@ -582,7 +582,26 @@ fn stop_tool(exe: &str) -> Res<()> {
             let _ = CloseHandle(h);
         }
     }
-    if left == 0 { Ok(()) } else { Err(format!("could not close {exe}")) }
+    if left == 0 {
+        return Ok(());
+    }
+    // Magnifier and Narrator may touch every window, so no normal app may close them: Windows' own keys do
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let keys: &[VIRTUAL_KEY] = match exe {
+        "magnify.exe" => &[VK_LWIN, VK_ESCAPE],
+        "narrator.exe" => &[VK_LCONTROL, VK_LWIN, VK_RETURN],
+        _ => return Err(format!("could not close {exe}")),
+    };
+    let key = |vk: VIRTUAL_KEY, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
+    let seq: Vec<INPUT> = keys.iter().map(|k| key(*k, false)).chain(keys.iter().rev().map(|k| key(*k, true))).collect();
+    unsafe { SendInput(&seq, size_of::<INPUT>() as i32) };
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        if !processes().iter().any(|(n, _)| n == exe) {
+            return Ok(());
+        }
+    }
+    Err(format!("could not close {exe}"))
 }
 
 /// `what`: "magnifier" | "narrator" | "live_captions" | "sticky_keys" | "color_filters" | "mono_audio"

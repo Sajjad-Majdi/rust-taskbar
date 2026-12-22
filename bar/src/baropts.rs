@@ -102,9 +102,10 @@ pub fn dock_uncombined(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isiz
             }
         } else if let Some(path) = p.strip_prefix(PATH_PIN) {
             let fallback = path_pin_name(path);
+            let target = pin_exe(path);
             let mut matched = 0usize;
             for (i, w) in wins.iter().enumerate() {
-                if !used[i] && w.exe.eq_ignore_ascii_case(path) {
+                if !used[i] && w.exe.eq_ignore_ascii_case(&target) {
                     used[i] = true;
                     matched += 1;
                     out.push(DockItem {

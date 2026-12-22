@@ -177,6 +177,11 @@ fn dots_style() -> D2D1_STROKE_STYLE_PROPERTIES1 {
     D2D1_STROKE_STYLE_PROPERTIES1 { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, miterLimit: 10.0, dashStyle: D2D1_DASH_STYLE_DOT, dashOffset: 0.0, transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL }
 }
 
+/// `v` between `lo` and `hi`; on a screen too narrow for both, `lo` wins (f32::clamp would end the app there).
+pub fn within(v: f32, lo: f32, hi: f32) -> f32 {
+    v.min(hi).max(lo)
+}
+
 pub fn is_rtl_text(s: &str) -> bool {
     s.chars().find(|c| c.is_alphabetic()).is_some_and(|c| ('\u{0590}'..='\u{08FF}').contains(&c) || ('\u{FB1D}'..='\u{FEFF}').contains(&c))
 }

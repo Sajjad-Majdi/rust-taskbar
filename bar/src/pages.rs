@@ -205,7 +205,7 @@ fn ctx_card(cv: &Canvas, t: &Theme, m: &Model, c: &Ctx, page: R, s: f32, k: f32)
     let h = (pad * 2.0 + c.rows.iter().map(|r| match r.2 { CtxAct::Separator => sep, CtxAct::Chips(_) => chip_row, _ => rh }).sum::<f32>()).round();
     let a = c.anchor;
     let x = if a.cx() > page.cx() { a.r() - w } else { a.x };
-    let x = x.clamp(page.x + 8.0 * s, page.r() - 8.0 * s - w);
+    let x = within(x, page.x + 8.0 * s, page.r() - 8.0 * s - w);
     let y = if a.y - h - 6.0 * s >= page.y + 8.0 * s { a.y - h - 6.0 * s } else { (a.b() + 6.0 * s).min(page.b() - 8.0 * s - h) };
     // it comes from its anchor's side: above the anchor it rises, below it drops in
     let dir = if y + h <= a.y + 1.0 { 1.0 } else { -1.0 };
@@ -711,7 +711,7 @@ fn draw_look(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, page:
     let own = m.cfg.st.alias.contains_key(&id) || m.cfg.st.pics.contains_key(&id);
     let w = (300.0 * s).round();
     let h = ((if own { 122.0 } else { 84.0 }) * s).round();
-    let x = (at.cx() - w / 2.0).clamp(page.x + 12.0 * s, page.r() - w - 12.0 * s);
+    let x = within(at.cx() - w / 2.0, page.x + 12.0 * s, page.r() - w - 12.0 * s);
     let y = if at.b() + h + 14.0 * s < page.b() { at.b() + 6.0 * s } else { at.y - h - 6.0 * s };
     let r = R::new(x, (y + (1.0 - k) * 8.0 * s).max(page.y + 8.0 * s), w, h).snap();
     let layer = k < 0.999 && cv.push_opacity(r.inset(-26.0 * s, -26.0 * s), k);

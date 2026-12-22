@@ -1543,10 +1543,10 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             // along the island under the pointer, lifted 2 px off the wall
             let (ox, oy) = lay.edge[APPS].out();
             let rr = if av {
-                let cy = px.clamp(ai.y + r.h / 2.0, ai.b() - r.h / 2.0);
+                let cy = within(px, ai.y + r.h / 2.0, ai.b() - r.h / 2.0);
                 R::new(r.x + ox * 2.0 * s, cy - r.h / 2.0, r.w, r.h)
             } else {
-                let cx = px.clamp(ai.x + r.w / 2.0, ai.r() - r.w / 2.0);
+                let cx = within(px, ai.x + r.w / 2.0, ai.r() - r.w / 2.0);
                 R::new(cx - r.w / 2.0, r.y + oy * 2.0 * s, r.w, r.h)
             };
             let a = if off { 0.45 } else { 1.0 };
@@ -2003,7 +2003,7 @@ pub fn field_body(cv: &Canvas, t: &Theme, fld: &mut crate::field::Field, ptr: Op
     let sel = if focused { fld.sel_range() } else { (0, 0) };
     cv.field_text(&shown, x0, view, size, weight, c, sel, t.accent.a(if t.dark { 0.42 } else { 0.30 }));
     if focused && caret > 0.01 {
-        let x = (x0 + cx).clamp(view.x - 1.0, view.r() + 1.0).round();
+        let x = within(x0 + cx, view.x - 1.0, view.r() + 1.0).round();
         let h = (size * 1.3).round();
         cv.fill(R::new(x, (view.cy() - h / 2.0).round(), (1.0 * s).round().max(1.0), h), t.accent.a(caret));
     }
@@ -2882,8 +2882,8 @@ fn quick_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, pane
         let (kx, ky) = (format!("qtx:{}", tl.name), format!("qty:{}", tl.name));
         if let Some(d) = carried.as_ref().filter(|_| cfrom == Some(i)) {
             // it follows the pointer; dropped, it glides from there to its place
-            let cx = (d.x - d.grab.0).clamp(panel.x + 4.0 * s, panel.r() - 4.0 * s - tw);
-            let cy = (d.y - d.grab.1).clamp(panel.y + 4.0 * s, panel.b() - 4.0 * s - th);
+            let cx = within(d.x - d.grab.0, panel.x + 4.0 * s, panel.r() - 4.0 * s - tw);
+            let cy = within(d.y - d.grab.1, panel.y + 4.0 * s, panel.b() - 4.0 * s - th);
             m.fx.snap(&kx, cx - gd.r.x);
             m.fx.snap(&ky, cy - gd.r.y + off);
             on_top = Some((i, R::new(cx.round(), cy.round(), tw, th)));
@@ -3333,48 +3333,6 @@ pub const ACCENTS: [u32; 6] = [0x4CC2FF, 0x8C9BFF, 0x5ED0A0, 0xF2B84B, 0xFF7A90,
 pub const THUMB_W: f32 = 220.0;
 pub const THUMB_H: f32 = 132.0;
 
-/// Window previews above a dock item: one frame per window (up to 4) with its title. The live bar puts DWM's
-/// live thumbnail into each frame; a screenshot shows the app icon there instead.
-pub fn draw_preview(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, d: &DockItem, anchor: R, w: f32, s: f32, hover: Option<Hit>) -> (R, Vec<(R, Hit)>, Vec<R>) {
-    let n = d.windows.len().clamp(1, 4);
-    let pad = 10.0 * s;
-    let (tw, th) = (THUMB_W * s, THUMB_H * s);
-    let title_h = 26.0 * s;
-    let pw = pad + n as f32 * (tw + pad);
-    let ph = pad + title_h + th + pad;
-    let (px, py) = pop_place(anchor, pw, ph, w, if m.scr_h > 0.0 { m.scr_h } else { 1e5 }, 12.0 * s, m.pop_edge, false, s);
-    let (px, py) = to_wall(px, py, pw, ph, m.pop_isl, w, if m.scr_h > 0.0 { m.scr_h } else { 1e5 }, m.pop_edge, s);
-    let panel = R::new(px, py, pw, ph);
-    glass(cv, t, panel, 16.0 * s, s, None, true, m.cfg.blur);
-    let mut hits = vec![];
-    let mut frames = vec![];
-    for k in 0..n {
-        let x = px + pad + k as f32 * (tw + pad);
-        let hwnd = d.windows.get(k).copied().unwrap_or(0);
-        let title = m.windows.iter().find(|x| x.hwnd == hwnd).map(|x| x.title.clone()).unwrap_or_else(|| d.name.clone());
-        let ir = R::new(x, py + pad + 3.0 * s, 18.0 * s, 18.0 * s);
-        if let Some(b) = icons.get(cv, m, &d.icon, (18.0 * s) as u32) {
-            cv.bitmap(&b, ir, 1.0);
-        }
-        cv.text(&title, R::new(x + 24.0 * s, py + pad, tw - 52.0 * s, title_h - 2.0 * s), 12.0 * s, 500, Align::Left, t.text);
-        let close = R::new(x + tw - 24.0 * s, py + pad + 1.0 * s, 22.0 * s, 22.0 * s);
-        if hover == Some(Hit::ThumbClose(k)) {
-            cv.fill_round(close, 6.0 * s, t.danger.a(0.85));
-        }
-        cv.glyph(g::CLOSE, close, 9.0 * s, t.text2);
-        let fr = R::new(x, py + pad + title_h, tw, th);
-        cv.fill_round(fr, 8.0 * s, t.tile);
-        cv.stroke_round(fr, 8.0 * s, if hover == Some(Hit::Thumb(k)) { t.accent } else { t.tile_border }, 1.0_f32.max(s));
-        // stand-in under the live thumbnail
-        if let Some(b) = icons.get(cv, m, &d.icon, (40.0 * s) as u32) {
-            cv.bitmap(&b, R::new(fr.cx() - 20.0 * s, fr.cy() - 20.0 * s, 40.0 * s, 40.0 * s), 0.55);
-        }
-        hits.push((close, Hit::ThumbClose(k)));
-        hits.push((R::new(x, py + pad, tw, title_h + th), Hit::Thumb(k)));
-        frames.push(fr.inset(1.0 * s, 1.0 * s));
-    }
-    (panel, hits, frames)
-}
 
 #[cfg(test)]
 mod tests {

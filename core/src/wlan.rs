@@ -75,6 +75,8 @@ impl Drop for Wlan {
 #[derive(Clone, Copy)]
 struct Iface {
     guid: GUID,
+    /// the adapter's own state (known also while Location is off)
+    up: bool,
 }
 
 fn ifaces(h: &Wlan) -> Vec<Iface> {
@@ -85,7 +87,7 @@ fn ifaces(h: &Wlan) -> Vec<Iface> {
             let l = &*list;
             let items = std::slice::from_raw_parts(l.InterfaceInfo.as_ptr(), l.dwNumberOfItems as usize);
             for it in items {
-                out.push(Iface { guid: it.InterfaceGuid });
+                out.push(Iface { guid: it.InterfaceGuid, up: it.isState == wlan_interface_state_connected });
             }
             WlanFreeMemory(list as *const _);
         }
@@ -642,7 +644,7 @@ fn locate(h: &Wlan, ifs: &[Iface], ssid: &str) -> (Iface, Option<Vis>) {
             return (*it, Some(v));
         }
     }
-    (ifs.first().copied().unwrap_or(Iface { guid: GUID::zeroed() }), None)
+    (ifs.first().copied().unwrap_or(Iface { guid: GUID::zeroed(), up: false }), None)
 }
 
 /// The profile of `ssid` on any interface.
@@ -707,6 +709,8 @@ struct Waiter {
     ssid: Vec<u8>,
     guid: GUID,
     res: Mutex<Option<Result<(), u32>>>,
+    /// why the last single attempt failed (used when no end comes in time)
+    fail: Mutex<Option<u32>>,
     cv: Condvar,
 }
 
@@ -726,7 +730,7 @@ unsafe extern "system" fn on_acm(data: *mut L2_NOTIFICATION_DATA, ctx: *mut c_vo
         let code = d.NotificationCode;
         let is_done = code == wlan_notification_acm_connection_complete.0 as u32;
         let is_fail = code == wlan_notification_acm_connection_attempt_fail.0 as u32;
-        if !(is_done || is_fail) || d.pData.is_null() || (d.dwDataSize as usize) < std::mem::size_of::<WLAN_CONNECTION_NOTIFICATION_DATA>() - 4 {
+        if !(is_done || is_fail) || d.pData.is_null() || (d.dwDataSize as usize) < std::mem::size_of::<WLAN_CONNECTION_NOTIFICATION_DATA>() {
             return;
         }
         let c = &*(d.pData as *const WLAN_CONNECTION_NOTIFICATION_DATA);
@@ -739,6 +743,14 @@ unsafe extern "system" fn on_acm(data: *mut L2_NOTIFICATION_DATA, ctx: *mut c_vo
         } else {
             Err(if c.wlanReasonCode == 0 { WLAN_REASON_CODE_UNKNOWN } else { c.wlanReasonCode })
         };
+        // one attempt failed: Windows may try the next access point of the same network and still get in. The end
+        // is "connection complete", with its own reason
+        if is_fail {
+            if let (Err(code), Ok(mut f)) = (r, w.fail.lock()) {
+                *f = Some(code);
+            }
+            return;
+        }
         if let Ok(mut g) = w.res.lock() {
             if g.is_none() {
                 *g = Some(r);
@@ -799,6 +811,7 @@ pub fn connect(ssid: &str, password: Option<&str>, auto: bool, hidden: bool, mod
         return Ok(json!({"connected": ssid, "already": true}));
     }
     let mut created: Option<String> = None;
+    let mut replaced = false;
     let profile = match plan {
         Plan::Saved(n) => n,
         Plan::New { sec, existing } => {
@@ -810,12 +823,14 @@ pub fn connect(ssid: &str, password: Option<&str>, auto: bool, hidden: bool, mod
             set_profile(&h, &it.guid, flags, &xml, true).map_err(|(e, r)| api_message(e, r))?;
             if existing.is_none() {
                 created = Some(name.clone());
+            } else {
+                replaced = true;
             }
             name
         }
     };
 
-    let waiter = Arc::new(Waiter { ssid: ssid.as_bytes().to_vec(), guid: it.guid, res: Mutex::new(None), cv: Condvar::new() });
+    let waiter = Arc::new(Waiter { ssid: ssid.as_bytes().to_vec(), guid: it.guid, res: Mutex::new(None), fail: Mutex::new(None), cv: Condvar::new() });
     let ctx = Arc::into_raw(waiter.clone());
     let reg = unsafe { WlanRegisterNotification(h.0, WLAN_NOTIFICATION_SOURCE_ACM, true, Some(on_acm), Some(ctx as *const c_void), None, None) };
     let outcome: Res<()> = (|| {
@@ -840,13 +855,19 @@ pub fn connect(ssid: &str, password: Option<&str>, auto: bool, hidden: bool, mod
         match &*g {
             Some(Ok(())) => Ok(()),
             Some(Err(code)) => Err(reason_message(*code, enterprise)),
-            None => Err("The network did not answer".into()),
+            None => match waiter.fail.lock().ok().and_then(|f| *f) {
+                Some(code) => Err(reason_message(code, enterprise)),
+                None => Err("The network did not answer".into()),
+            },
         }
     })();
     if outcome.is_err() {
         if let Some(n) = &created {
             // a wrong password must not stay saved
             delete_profile(&h, &it.guid, n);
+        } else if let (true, Some(s)) = (replaced, &saved) {
+            // the profile that worked before comes back (its key is still Windows' own encrypted one)
+            let _ = set_profile(&h, &it.guid, s.flags & WLAN_PROFILE_USER, &s.xml, true);
         }
     }
     unsafe {
@@ -864,7 +885,7 @@ pub fn disconnect(mode: Mode) -> Res<Value> {
     let (it, cur) = match ifs.iter().find_map(|i| current(&h, &i.guid).map(|c| (*i, c))) {
         Some(x) => x,
         // Location services off: the WLAN API hides the connection, the connection manager still knows it
-        None => match (ifs.first(), connected_fallback()) {
+        None => match (ifs.iter().find(|i| i.up).or(ifs.first()), connected_fallback()) {
             (Some(i), Some(c)) => (*i, c),
             _ => return Err("Not connected to Wi-Fi".into()),
         },

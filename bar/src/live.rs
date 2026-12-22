@@ -751,8 +751,10 @@ fn set_region(h: HWND, rects: &[(i32, i32, i32, i32)], rad: i32) {
             let _ = CombineRgn(Some(rgn), Some(rgn), Some(one), RGN_OR);
             let _ = DeleteObject(one.into());
         }
-        // the system owns the region after this call
-        SetWindowRgn(h, Some(rgn), false);
+        // the system owns the region after this call, when it took it
+        if SetWindowRgn(h, Some(rgn), false) == 0 {
+            let _ = DeleteObject(rgn.into());
+        }
     }
 }
 
@@ -833,6 +835,11 @@ fn destroy_panel(p: Panel) {
 fn force_foreground(h: HWND) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     unsafe {
+        // a window of an app that hangs is asked once and never waited for
+        if IsHungAppWindow(h).as_bool() {
+            let _ = SetForegroundWindow(h);
+            return;
+        }
         // a click on our island already gives the right to take the foreground
         if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
             let _ = SetFocus(Some(h));
@@ -1253,7 +1260,12 @@ impl App {
                     isl.rgn = Some(want);
                     unsafe {
                         // the system owns the region after this call
-                        SetWindowRgn(isl.surf.hwnd, want.map(|(x0, y0, x1, y1)| CreateRectRgn(x0, y0, x1, y1)), false);
+                        let rgn = want.map(|(x0, y0, x1, y1)| CreateRectRgn(x0, y0, x1, y1));
+                        if SetWindowRgn(isl.surf.hwnd, rgn, false) == 0 {
+                            if let Some(g) = rgn {
+                                let _ = DeleteObject(g.into());
+                            }
+                        }
                     }
                 }
             } else if moved_win {
@@ -2122,7 +2134,7 @@ impl App {
         // where the page grows from: the point of its edge nearest its button (monitor coordinates)
         let fly = p.from.and_then(|hh| hit_rect(hh).or_else(|| if let Hit::Workspace(i) = hh { hit_rect(Hit::Desk(i)) } else { None })).filter(|_| p.rect.w > 0.0 && grow < 0.999).map(|a| {
             let r = if p.glass_rect.w > 0.0 { p.glass_rect } else { p.rect };
-            let cx = a.cx().clamp(r.x + 12.0 * s, r.r() - 12.0 * s);
+            let cx = within(a.cx(), r.x + 12.0 * s, r.r() - 12.0 * s);
             let cy = if a.cy() >= r.b() { r.b() } else if a.cy() <= r.y { r.y } else { a.cy() };
             (FLY_FROM + (1.0 - FLY_FROM) * grow, cx, cy)
         });
@@ -2566,7 +2578,7 @@ impl App {
                 // an app on this screen asks for attention: the apps come back for as long as it pulses
                 let calls = k == APPS && self.m.cfg.more.call_shows && self.m.windows.iter().any(|w| (w.monitor == b.mon.handle || self.bars.len() == 1) && self.m.calls.get(&w.hwnd).is_some_and(|t| t.elapsed().as_secs_f32() < crate::ui::CALL_S));
                 let focused = self.m.bar_focus.is_some_and(|(bi, hh)| bi == i && hit_island(&hh) == Some(k));
-                let keep = !gone && (here || focused || calls || page == Some((i, k)) || (k == APPS && carried));
+                let keep = !gone && (here || focused || calls || (k == STATUS && self.m.sign_say.is_some()) || page == Some((i, k)) || (k == APPS && carried));
                 let want = if !hide || keep { 1.0 } else { 0.0 };
                 let b = &mut self.bars[i];
                 if want != b.fold[k].1 {
@@ -6738,10 +6750,15 @@ fn copy_text(s: &str) {
         let _ = EmptyClipboard();
         if let Ok(hm) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) {
             let p = GlobalLock(hm) as *mut u16;
+            let mut given = false;
             if !p.is_null() {
                 std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
                 let _ = GlobalUnlock(hm);
-                let _ = SetClipboardData(13, Some(HANDLE(hm.0))); // CF_UNICODETEXT
+                given = SetClipboardData(13, Some(HANDLE(hm.0))).is_ok(); // CF_UNICODETEXT
+            }
+            // the clipboard owns it only once it took it
+            if !given {
+                let _ = GlobalFree(Some(hm));
             }
         }
         let _ = CloseClipboard();
@@ -8990,6 +9007,8 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
         })
         .is_some(),
+        // F10 comes as a system key: Shift+F10 is the menu key
+        WM_SYSKEYDOWN if VIRTUAL_KEY(wp.0 as u16) == VK_F10 && key_mods().1 => return unsafe { panel_proc(h, WM_KEYDOWN, wp, lp) },
         WM_SYSKEYDOWN if VIRTUAL_KEY(wp.0 as u16) == VK_RETURN => with_app(|a| {
             // Alt+Enter: search the web for what is typed
             if a.searching() && !a.m.query.text.trim().is_empty() {

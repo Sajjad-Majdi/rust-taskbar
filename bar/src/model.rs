@@ -1395,6 +1395,31 @@ pub fn lost_pin_name(id: &str) -> String {
     tail.rsplit('.').next().filter(|t| !t.is_empty()).unwrap_or(tail).to_string()
 }
 
+/// The program a pinned path runs: a shortcut's target, else the path itself. A shortcut is read once, on a worker
+/// (its target may lie on a drive that sleeps); until then it matches no window.
+pub fn pin_exe(path: &str) -> String {
+    static KNOWN: std::sync::Mutex<Vec<(String, Option<String>)>> = std::sync::Mutex::new(vec![]);
+    if !path.to_lowercase().ends_with(".lnk") {
+        return path.to_string();
+    }
+    let Ok(mut g) = KNOWN.lock() else { return path.to_string() };
+    if let Some((_, t)) = g.iter().find(|x| x.0 == path) {
+        return t.clone().unwrap_or_else(|| path.to_string());
+    }
+    g.push((path.to_string(), None));
+    let p = path.to_string();
+    std::thread::spawn(move || {
+        let _c = rtbcore::util::Com::init();
+        let t = rtbcore::apps::lnk_target(&p);
+        if let Ok(mut g) = KNOWN.lock() {
+            if let Some(x) = g.iter_mut().find(|x| x.0 == p) {
+                x.1 = t;
+            }
+        }
+    });
+    path.to_string()
+}
+
 /// Pinned apps in the user's order, then open apps that are not pinned, in opening order.
 /// `monitor`: only windows on that monitor count (each bar shows its own screen's windows).
 pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor: Option<isize>) -> Vec<DockItem> {
@@ -1422,9 +1447,10 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
         let Some(&idx) = by_id.get(p.as_str()) else {
             // a file, folder or program pinned by its path (dropped on the bar)
             if let Some(path) = p.strip_prefix(PATH_PIN) {
+                let target = pin_exe(path);
                 let mut it = DockItem { key: path.to_lowercase(), name: path_pin_name(path), icon: format!("exe:{path}"), app_id: Some(p.clone()), pinned: true, folder: is_folder(path), ..Default::default() };
                 for (i, w) in wins.iter().enumerate() {
-                    if !used[i] && w.exe.eq_ignore_ascii_case(path) {
+                    if !used[i] && w.exe.eq_ignore_ascii_case(&target) {
                         used[i] = true;
                         it.windows.push(w.hwnd);
                         it.active |= w.hwnd == fg;

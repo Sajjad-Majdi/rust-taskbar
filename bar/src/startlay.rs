@@ -286,7 +286,7 @@ pub fn geo(m: &mut Model, area: R, alone: bool, s: f32) -> Geo {
     // carried by its handle it follows the pointer; let go, it glides into its side
     match &carried {
         Some(d) => {
-            let off = (d.x - d.grab.0).clamp(area.x, area.r() - lw) - lx;
+            let off = within(d.x - d.grab.0, area.x, area.r() - lw) - lx;
             m.fx.snap("st:lxo", off);
             lx += off;
         }
@@ -861,7 +861,7 @@ fn full_name(cv: &Canvas, t: &Theme, m: &mut Model, cut: &[(R, Hit, String)], ar
     let size = 12.0 * s;
     let w = (cv.measure(&name, size, 500) + 20.0 * s).min(area.w - 16.0 * s).round();
     let h = (26.0 * s).round();
-    let x = (r.cx() - w / 2.0).clamp(area.x + 4.0 * s, area.r() - w - 4.0 * s);
+    let x = within(r.cx() - w / 2.0, area.x + 4.0 * s, area.r() - w - 4.0 * s);
     let y = if r.b() + 4.0 * s + h < area.b() { r.b() + 2.0 * s } else { r.y - h - 2.0 * s };
     let b = R::new(x, y + (1.0 - k) * 5.0 * s, w, h).snap();
     cv.shadow(b, 8.0 * s, 2.0 * s, 8.0 * s, t.shadow * 0.8 * k);
