@@ -346,6 +346,38 @@ pub fn uninstall_command(app: &App) -> Option<String> {
     by_name
 }
 
+/// Open files with a Store app (its program file cannot be started directly). Call with COM initialised.
+pub fn open_files_with(aumid: &str, paths: &[String]) -> Res<()> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::*;
+    let em = |e: windows::core::Error| e.message();
+    unsafe {
+        let mut ids: Vec<*const ITEMIDLIST> = vec![];
+        for p in paths {
+            let w = wide(p);
+            let mut id: *mut ITEMIDLIST = std::ptr::null_mut();
+            if SHParseDisplayName(windows::core::PCWSTR(w.as_ptr()), None, &mut id, 0, None).is_ok() && !id.is_null() {
+                ids.push(id);
+            }
+        }
+        let r = (|| -> Res<()> {
+            if ids.is_empty() {
+                return Err("no such file".into());
+            }
+            let items = SHCreateShellItemArrayFromIDLists(&ids).map_err(em)?;
+            let mgr: IApplicationActivationManager = CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_ALL).map_err(em)?;
+            let w = wide(aumid);
+            mgr.ActivateForFile(windows::core::PCWSTR(w.as_ptr()), &items, windows::core::PCWSTR::null()).map_err(em)?;
+            Ok(())
+        })();
+        for id in ids {
+            CoTaskMemFree(Some(id as *const _));
+        }
+        r
+    }
+}
+
 /// "C:\x\un.exe" /S  ->  (C:\x\un.exe, /S);  MsiExec.exe /X{..}  ->  (MsiExec.exe, /X{..})
 fn split_command(c: &str) -> (String, String) {
     let c = c.trim();

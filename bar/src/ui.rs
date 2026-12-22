@@ -1487,7 +1487,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             cv.fill_round(*r, 13.0 * s, t.hover);
         }
         if d.attention {
-            cv.fill_round(*r, 13.0 * s, t.warn.a(0.20));
+            cv.fill_round(*r, 13.0 * s, t.warn.a(attention_alpha(m)));
         }
         if m.dnd_hover_dock == Some((m.bar_i, i)) {
             cv.fill_round(*r, 13.0 * s, t.accent.a(0.18));

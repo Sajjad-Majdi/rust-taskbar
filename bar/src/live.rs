@@ -2564,7 +2564,7 @@ impl App {
                 let (px, py) = ((pt.x - b.origin.0) as f32, (pt.y - b.origin.1) as f32);
                 let here = b.lay.isl(k).has(px, py) || (b.fold[k].1 >= 1.0 && b.lay.rest[k].inset(-(EDGE * s + 3.0), -(EDGE * s + 3.0)).has(px, py));
                 // an app on this screen asks for attention: the apps come back for as long as it pulses
-                let calls = k == APPS && self.m.cfg.more.call_shows && b.dock.iter().any(|d| d.attention && d.windows.iter().any(|w| self.m.calls.get(w).is_some_and(|t| t.elapsed().as_secs_f32() < crate::ui::CALL_S)));
+                let calls = k == APPS && self.m.cfg.more.call_shows && self.m.windows.iter().any(|w| (w.monitor == b.mon.handle || self.bars.len() == 1) && self.m.calls.get(&w.hwnd).is_some_and(|t| t.elapsed().as_secs_f32() < crate::ui::CALL_S));
                 let focused = self.m.bar_focus.is_some_and(|(bi, hh)| bi == i && hit_island(&hh) == Some(k));
                 let keep = !gone && (here || focused || calls || page == Some((i, k)) || (k == APPS && carried));
                 let want = if !hide || keep { 1.0 } else { 0.0 };
@@ -7982,6 +7982,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     st.background = cur.background.clone();
                     st.light = false;
                 }
+                // with its mark off only the calendar page asks for the number
+                if !crate::signs::COUNT.load(Ordering::SeqCst) {
+                    st.unread = a.m.status.unread;
+                }
                 let new_picture = st.background.current != a.m.status.background.current;
                 // the language mark is fresher than a status read on a worker
                 let mark = std::mem::take(&mut a.m.status.kb_mark);
@@ -9554,12 +9558,16 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         });
         let slot = status_slot.clone();
         let stop2 = stop.clone();
+        let real_bar = target.as_ref().is_some_and(|t| t.is_real());
         std::thread::spawn(move || {
             let _c = util::Com::init();
             // immediate initial full read, then a full read every 15 s (or every 3 s while Quick Settings is open)
             let mut last: Option<Status> = None;
             let mut n = 0u32;
             while !stop2.load(Ordering::SeqCst) {
+                if real_bar && n % 5 == 0 {
+                    rtbcore::quick::settle_energy_saver();
+                }
                 let st = match &last {
                     Some(prev) if n % 5 != 0 && !crate::model::STATUS_FULL.load(Ordering::SeqCst) => crate::model::read_status_light(prev),
                     _ => read_status(),

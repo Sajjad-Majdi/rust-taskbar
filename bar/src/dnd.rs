@@ -82,11 +82,22 @@ pub fn classify_bar_drop(own_drag: bool, running_hit: Option<(usize, usize)>, ha
 
 /// Hand dropped files to a running application executable off the UI thread (never blocks, never pins).
 fn hand_files_to_app(exe: String, paths: Vec<String>) {
-    if exe.is_empty() || paths.is_empty() {
+    // a test copy starts nothing
+    if exe.is_empty() || paths.is_empty() || std::env::var_os("RTB_SELFTEST").is_some() {
         return;
     }
     std::thread::spawn(move || {
-        let _ = std::process::Command::new(&exe).args(&paths).spawn();
+        // "aumid:<id>": a Store app
+        let r = match exe.strip_prefix("aumid:") {
+            Some(id) => {
+                let _c = rtbcore::util::Com::init();
+                rtbcore::apps::open_files_with(id, &paths)
+            }
+            None => std::process::Command::new(&exe).args(&paths).spawn().map(|_| ()).map_err(|e| e.to_string()),
+        };
+        if let Err(e) = r {
+            rtbcore::taskbar::log(&format!("files for {exe}: {e}"));
+        }
     });
 }
 
@@ -242,6 +253,9 @@ impl App {
             }
             if let Some(p) = id.strip_prefix(PATH_PIN) {
                 return Some(p.to_string());
+            }
+            if self.m.apps.iter().any(|a| &a.id == id && a.packaged) {
+                return Some(format!("aumid:{id}"));
             }
         }
         d.windows
@@ -663,7 +677,7 @@ pub fn drag_out(h: HWND) {
         a.drag_pin = None;
         a.m.ddrag = Some((id.clone(), f32::NAN, true));
         a.paint_bar(bar);
-        (ICON * a.bars[bar].mon.scale()).round() as u32
+        a.bars[bar].lay.icon().round() as u32
     })
     .unwrap_or(32);
     unsafe {

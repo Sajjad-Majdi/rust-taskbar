@@ -55,6 +55,16 @@ impl ShowDesktop {
             }
             open.push(w.hwnd);
         }
+        // front to back, as they lie now (the bar's own list is in the order they were opened)
+        let mut z: std::collections::HashMap<isize, usize> = Default::default();
+        unsafe {
+            let mut h = GetTopWindow(None).unwrap_or_default();
+            while !h.0.is_null() && z.len() < 5000 {
+                z.insert(h.0 as isize, z.len());
+                h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
+            }
+        }
+        open.sort_by_key(|h| z.get(h).copied().unwrap_or(usize::MAX));
         // Keep previously active window first so restoring in reverse puts it back on top.
         if let Some(pos) = open.iter().position(|&h| h == fg) {
             let front = open.remove(pos);

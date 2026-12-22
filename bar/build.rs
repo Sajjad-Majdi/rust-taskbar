@@ -7,6 +7,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/rtb.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/app.manifest");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("gnu") {
         println!("cargo:warning=no icon/version resource (needs the GNU toolchain with windres)");
         return;
@@ -14,10 +15,12 @@ fn main() {
     let stage = PathBuf::from(std::env::var("TEMP").or_else(|_| std::env::var("TMP")).unwrap_or_else(|_| ".".into())).join("rtb-res-bar");
     std::fs::create_dir_all(&stage).unwrap();
     std::fs::copy("assets/rtb.ico", stage.join("app.ico")).unwrap();
+    std::fs::copy("assets/app.manifest", stage.join("app.manifest")).unwrap();
     let v = std::env::var("CARGO_PKG_VERSION").unwrap();
     let n: Vec<&str> = v.split('.').collect();
     let rc = format!(
         "1 ICON \"app.ico\"
+1 24 \"app.manifest\"
 1 VERSIONINFO
 FILEVERSION {0},{1},{2},0
 PRODUCTVERSION {0},{1},{2},0

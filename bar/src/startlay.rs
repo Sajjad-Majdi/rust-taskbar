@@ -138,6 +138,13 @@ pub fn met(m: &Model, w: f32, s: f32) -> Met {
     Met { cols, cw, gap, icon, row, title, card, unit: ((card - gap) / 2.0).round() }
 }
 
+/// The same grid in a column `w` wide whose sections stand in boxes while the page is customised: as many cells, a
+/// little narrower, so the last one ends inside its box.
+fn boxed(me: Met, w: f32, edit_k: f32, s: f32) -> Met {
+    let pad = (EDIT_PAD * s * edit_k).round();
+    Met { cw: (w - 2.0 * pad + me.gap) / me.cols.max(1) as f32, ..me }
+}
+
 /// How much room an item asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Want {
@@ -701,7 +708,7 @@ pub fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, a
     m.start_grps.clear();
     m.new_group_r = None;
     // 1. the sections over the whole width
-    let gt = Geo { right: area, me: met(m, area.w, s), ..Default::default() };
+    let gt = Geo { right: area, me: boxed(met(m, area.w, s), area.w, edit_k, s), ..Default::default() };
     let lays = lay_sections(cv, m, &top, &gt.me, edit_k, &[], 0.0, s);
     let band: f32 = lays.iter().map(|l| l.h + (GAP * s).round()).sum::<f32>().min(area.h * 0.6);
     let band = m.fx.get("st:band", band, 0.24).round();
@@ -709,6 +716,7 @@ pub fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, a
     // 2. the two columns under them
     let alone = col.iter().all(|k| !section_has(m, k)) && m.cfg.start_hidden.iter().all(|k| k != SEC_ALL);
     let g = geo(m, below, alone, s);
+    let g = Geo { me: boxed(g.me, g.right.w, edit_k, s), ..g };
     let fold_k = m.fx.get("fp:k", if m.open_folder.is_some() { 1.0 } else { 0.0 }, 0.26);
     // a folder open over it: the page steps back
     let dim = if fold_k > 0.001 { cv.push_opacity(area.inset(-20.0 * s, -20.0 * s), 1.0 - 0.80 * fold_k) } else { false };

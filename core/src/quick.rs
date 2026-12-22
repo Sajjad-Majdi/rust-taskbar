@@ -234,51 +234,91 @@ fn energy_saver_state() -> Option<bool> {
 
 const GUID_SUBGROUP_BATTERY: GUID = GUID::from_u128(0xe73a048d_bf27_4f12_9731_8b2076e8891f);
 const GUID_ESBATTTHRESHOLD: GUID = GUID::from_u128(0xe69653ca_cf7f_4f05_aa73_cb833fa90ad4);
-static SAVED_ES_THRESHOLD: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
 
-/// Toggle Energy Saver where Windows allows it (battery/portable systems) via `ESBATTTHRESHOLD` on the active
-/// power scheme, preserving the user's prior threshold so turning it back off restores their setting cleanly.
-/// Returns `Err` when unsupported (caller falls back to opening `ms-settings:batterysaver`).
-pub fn set_energy_saver(on: bool, mode: Mode) -> Res<Value> {
+/// The user's own "turn on at x %" while the switch here holds another value (kept on disk: the bar may end first).
+fn es_file() -> std::path::PathBuf {
+    data_dir().join("energy-saver.json")
+}
+
+fn es_saved() -> Option<u32> {
+    std::fs::read_to_string(es_file()).ok()?.trim().parse().ok().filter(|v| *v < 100)
+}
+
+/// (on battery power or not, percent left), None on a PC without a battery.
+fn battery_now() -> Option<(bool, u32)> {
+    let mut s = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
+    unsafe { windows::Win32::System::Power::GetSystemPowerStatus(&mut s) }.ok()?;
+    (s.BatteryFlag != 128 && s.BatteryFlag != 255).then_some((s.ACLineStatus == 0, (s.BatteryLifePercent as u32).min(100)))
+}
+
+/// The active plan's "turn energy saver on at x %" on battery: read, and set when `to` is given.
+fn es_threshold(to: Option<u32>) -> Option<u32> {
     use windows::Win32::System::Power::*;
-    let mut s = SYSTEM_POWER_STATUS::default();
-    unsafe { GetSystemPowerStatus(&mut s) }.map_err(|e| e.message())?;
-    let has_battery = s.BatteryFlag != 128 && s.BatteryFlag != 255;
-    if !has_battery {
-        return Err("Turn energy saver on in Windows Settings".into());
-    }
-    let now = s.SystemStatusFlag == 1;
-    if mode == Mode::DryRun {
-        return dry(format!("turn energy saver {} (now {})", onoff(on), onoff(now)));
-    }
     unsafe {
-        let mut active_ptr: *mut GUID = std::ptr::null_mut();
-        if PowerGetActiveScheme(None, &mut active_ptr) != ERROR_SUCCESS || active_ptr.is_null() {
-            return Err("Turn energy saver on in Windows Settings".into());
+        let mut p: *mut GUID = std::ptr::null_mut();
+        if PowerGetActiveScheme(None, &mut p) != ERROR_SUCCESS || p.is_null() {
+            return None;
         }
-        let scheme = *active_ptr;
-        let _ = windows::Win32::Foundation::LocalFree(Some(HLOCAL(active_ptr as *mut _)));
-        let mut cur_dc = 20u32;
-        let _ = PowerReadDCValueIndex(None, Some(&scheme), Some(&GUID_SUBGROUP_BATTERY), Some(&GUID_ESBATTTHRESHOLD), &mut cur_dc);
-        let new_val = if on {
-            if let Ok(mut g) = SAVED_ES_THRESHOLD.lock() {
-                if g.is_none() && cur_dc < 100 {
-                    *g = Some(cur_dc);
-                }
+        let scheme = *p;
+        let _ = windows::Win32::Foundation::LocalFree(Some(HLOCAL(p as *mut _)));
+        let mut cur = 20u32;
+        if PowerReadDCValueIndex(None, Some(&scheme), Some(&GUID_SUBGROUP_BATTERY), Some(&GUID_ESBATTTHRESHOLD), &mut cur) != 0 {
+            return None;
+        }
+        if let Some(v) = to {
+            if PowerWriteDCValueIndex(None, &scheme, Some(&GUID_SUBGROUP_BATTERY), Some(&GUID_ESBATTTHRESHOLD), v) != 0 {
+                return None;
             }
-            100u32
-        } else {
-            let saved = SAVED_ES_THRESHOLD.lock().ok().and_then(|mut g| g.take()).unwrap_or(20);
-            let pct = s.BatteryLifePercent as u32;
-            if pct <= 100 && saved >= pct { 0 } else { saved }
-        };
-        let r = PowerWriteDCValueIndex(None, &scheme, Some(&GUID_SUBGROUP_BATTERY), Some(&GUID_ESBATTTHRESHOLD), new_val);
-        if r != 0 {
-            return Err("Turn energy saver on in Windows Settings".into());
+            let _ = PowerSetActiveScheme(None, Some(&scheme));
         }
-        let _ = PowerSetActiveScheme(None, Some(&scheme));
+        Some(cur)
+    }
+}
+
+/// Turn energy saver on or off where Windows allows it: with a battery, through the plan's own "turn on at x %"
+/// (100 = now). The user's value is kept and comes back (`settle_energy_saver`). Err when not possible: the caller
+/// opens Windows' page.
+pub fn set_energy_saver(on: bool, mode: Mode) -> Res<Value> {
+    const NO: &str = "Turn energy saver on in Windows Settings";
+    let (_, left) = battery_now().ok_or(NO)?;
+    if mode == Mode::DryRun {
+        return dry(format!("turn energy saver {} (now {})", onoff(on), onoff(energy_saver_state() == Some(true))));
+    }
+    let cur = es_threshold(None).ok_or(NO)?;
+    if es_saved().is_none() && cur < 100 {
+        write_atomic(&es_file(), cur.to_string().as_bytes())?;
+    }
+    let own = es_saved().unwrap_or(20);
+    if on {
+        es_threshold(Some(100)).ok_or(NO)?;
+    } else if own >= left {
+        // the user's own value would turn it on again at once: just under the charge there is, until it charged
+        es_threshold(Some(left.saturating_sub(1))).ok_or(NO)?;
+    } else {
+        es_threshold(Some(own)).ok_or(NO)?;
+        let _ = std::fs::remove_file(es_file());
     }
     Ok(json!({"energy_saver": on}))
+}
+
+/// After "off" with little charge left: once the battery is above the user's own "turn on at x %" again, that value
+/// comes back. Called with every full status read; it does nothing while nothing is kept.
+pub fn settle_energy_saver() {
+    let Some(own) = es_saved() else { return };
+    let Some((_, left)) = battery_now() else { return };
+    match es_threshold(None) {
+        // switched on by hand: it stays on
+        Some(100) | None => {}
+        Some(cur) if cur == own => {
+            let _ = std::fs::remove_file(es_file());
+        }
+        Some(_) if left > own => {
+            if es_threshold(Some(own)).is_some() {
+                let _ = std::fs::remove_file(es_file());
+            }
+        }
+        _ => {}
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
