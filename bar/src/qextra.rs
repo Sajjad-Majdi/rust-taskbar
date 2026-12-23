@@ -133,7 +133,9 @@ pub fn draw_media_card(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
         }
     }
     if !drew_art {
-        let app_icon = m.apps.iter().find(|a| a.id == tr.app || a.path.to_lowercase().ends_with(&tr.app.to_lowercase())).map(|a| format!("app:{}", a.id));
+        let app_icon = (!tr.app.is_empty())
+            .then(|| m.apps.iter().find(|a| a.id == tr.app || a.path.to_lowercase().ends_with(&tr.app.to_lowercase())).map(|a| format!("app:{}", a.id)))
+            .flatten();
         if let Some(b) = app_icon.and_then(|k| icons.get(cv, m, &k, (32.0 * s) as u32)) {
             cv.bitmap(&b, R::new(art.cx() - 16.0 * s, art.cy() - 16.0 * s, 32.0 * s, 32.0 * s), 1.0);
         } else {

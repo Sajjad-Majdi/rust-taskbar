@@ -814,6 +814,9 @@ pub fn restore(t: &Target, dry: bool) -> Res<Value> {
         return Ok(report);
     }
     let shown_hidden = show_hidden_windows();
+    if t.is_real() {
+        crate::quick::restore_energy_saver();
+    }
     // our strips' app bars go first: the shell then counts only its own taskbar again
     strips_remove_all();
     // the taskbar first (nothing can block it), then its auto-hide state
@@ -1021,6 +1024,9 @@ pub fn guard_main(t: &Target, owner_pid: u32) {
     }
     let st = State::load(t);
     let shown = show_hidden_windows();
+    if t.is_real() {
+        crate::quick::restore_energy_saver();
+    }
     if shown > 0 {
         log(&format!("owner {owner_pid} ended: showed {shown} windows hidden by workspaces"));
     }
@@ -1376,14 +1382,16 @@ pub fn hold(o: HoldOpts) -> Res<()> {
         // the guard first: a crash right after the hide is undone too (it restores nothing while nothing is
         // hidden)
         start_guard_watch(&o.target);
+        // hook before hiding: a taskbar shown again right as hide finishes must never be missed
+        let ev_hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         if let Err(e) = hide(&o.target, std::process::id()) {
+            if !ev_hook.is_invalid() {
+                let _ = UnhookWinEvent(ev_hook);
+            }
             let _ = DestroyWindow(h);
             return Err(e);
         }
         SetTimer(Some(h), T_POLL, o.poll_ms.max(100), None);
-        // a taskbar shown again (Explorer finishing its start at sign-in, a display change) goes at once, not at
-        // the next poll: it must never be seen
-        let ev_hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         log(&format!("owner: holding {}", o.target.id()));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

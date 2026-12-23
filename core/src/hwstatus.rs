@@ -197,7 +197,8 @@ pub fn print_queues() -> Vec<PrintQueue> {
         if EnumPrintersW(PRINTER_ENUM_LOCAL, PCWSTR::null(), 2, Some(bytes), &mut need, &mut n).is_err() {
             return vec![];
         }
-        let items = std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, n as usize);
+        let max_items = (buf.len() * 8) / std::mem::size_of::<PRINTER_INFO_2W>();
+        let items = std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, (n as usize).min(max_items));
         items
             .iter()
             .filter(|p| p.cJobs > 0)

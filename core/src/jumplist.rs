@@ -217,7 +217,7 @@ pub fn parse_dest_list(data: &[u8]) -> Vec<DestEntry> {
     let version = u32_at(0).unwrap_or(0);
     let total = u32_at(4).unwrap_or(0).min(256) as usize;
     let (fixed_len, trailing_len, count_is_u32) = match version {
-        1 => (114usize, 0usize, false),
+        1 => (112usize, 0usize, false),
         3 | 4 => (128usize, 4usize, true),
         _ => return vec![],
     };

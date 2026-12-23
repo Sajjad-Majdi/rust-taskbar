@@ -252,7 +252,10 @@ impl App {
                 return Some(p);
             }
             if let Some(p) = id.strip_prefix(PATH_PIN) {
-                return Some(p.to_string());
+                let resolved = crate::model::pin_exe(p);
+                if std::path::Path::new(&resolved).is_file() && !resolved.to_lowercase().ends_with(".lnk") {
+                    return Some(resolved);
+                }
             }
             if self.m.apps.iter().any(|a| &a.id == id && a.packaged) {
                 return Some(format!("aumid:{id}"));
@@ -437,10 +440,24 @@ impl App {
             let _ = KillTimer(Some(main), T_DND_HOVER);
         }
         let Some(hw) = hw else { return DROPEFFECT_NONE };
-        let exe = self.m.windows.iter().find(|w| w.hwnd == hw && !w.exe.is_empty()).map(|w| w.exe.clone()).or_else(|| {
-            let (bar, i) = self.panel.as_ref().and_then(|p| match p.kind { PanelKind::Preview(i) => Some((p.bar, i)), _ => None })?;
-            self.running_exe(bar, i)
-        });
+        let exe = self
+            .m
+            .windows
+            .iter()
+            .find(|w| w.hwnd == hw)
+            .and_then(|w| {
+                if !w.aumid.is_empty() {
+                    Some(format!("aumid:{}", w.aumid))
+                } else if !w.exe.is_empty() && !w.exe.to_lowercase().ends_with("applicationframehost.exe") {
+                    Some(w.exe.clone())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let (bar, i) = self.panel.as_ref().and_then(|p| match p.kind { PanelKind::Preview(i) => Some((p.bar, i)), _ => None })?;
+                self.running_exe(bar, i)
+            });
         self.close_panel();
         let target = HWND(hw as *mut _);
         unsafe {

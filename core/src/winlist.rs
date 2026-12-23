@@ -356,6 +356,7 @@ fn recheck(h: HWND) {
             TRACKER.with(|t| {
                 if let Some(t) = t.borrow_mut().as_mut() {
                     t.wins.remove(&key);
+                    t.calm.remove(&key);
                 }
             });
             emit(Change::Removed(key));
@@ -414,6 +415,9 @@ fn set_attention(h: isize, on: bool) {
     let changed = TRACKER.with(|t| {
         let mut b = t.borrow_mut();
         let Some(t) = b.as_mut() else { return false };
+        if !on {
+            t.calm.remove(&h);
+        }
         match t.wins.get_mut(&h) {
             Some(w) if w.attention != on => {
                 w.attention = on;
@@ -439,7 +443,13 @@ unsafe extern "system" fn win_event(_hk: HWINEVENTHOOK, ev: u32, h: HWND, id_obj
     match ev {
         EVENT_OBJECT_DESTROY => {
             let key = h.0 as isize;
-            let known = TRACKER.with(|t| t.borrow_mut().as_mut().and_then(|t| t.wins.remove(&key)).is_some());
+            let known = TRACKER.with(|t| {
+                t.borrow_mut().as_mut().map(|t| {
+                    t.calm.remove(&key);
+                    t.wins.remove(&key).is_some()
+                })
+            })
+            .unwrap_or(false);
             if known {
                 emit(Change::Removed(key));
             }

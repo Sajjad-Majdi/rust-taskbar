@@ -146,6 +146,12 @@ pub fn fit_dock_labeled(
         (pad * 2.0 + 2.0 * tile + lead_div + items_w + ovf_w + pin_div).round()
     };
 
+    if n == 0 {
+        let aw = total_len(0, false, false, label_base);
+        let isl_start = place_along(aw, min_p, max_p, screen_span, apps_left, moved);
+        return (DockFit { tile, visible: 0, overflow: false, has_div: false, isl_len: aw, isl_start }, label_base);
+    }
+
     let has_div_all = pinned > 0 && pinned < n;
     let mut lw = label_base;
     loop {

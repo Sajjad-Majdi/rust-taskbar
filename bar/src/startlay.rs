@@ -708,10 +708,12 @@ pub fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, a
     m.start_grps.clear();
     m.new_group_r = None;
     // 1. the sections over the whole width
-    let gt = Geo { right: area, me: boxed(met(m, area.w, s), area.w, edit_k, s), ..Default::default() };
-    let lays = lay_sections(cv, m, &top, &gt.me, edit_k, &[], 0.0, s);
+    let mut gt = Geo { right: area, me: boxed(met(m, area.w, s), area.w, edit_k, s), ..Default::default() };
+    let (top_glays, top_gh, top_nh) = if top.iter().any(|k| k == SEC_PINNED) { lay_groups(cv, m, &gt.me, s) } else { (vec![], 0.0, 0.0) };
+    let lays = lay_sections(cv, m, &top, &gt.me, edit_k, &top_glays, top_gh + top_nh, s);
     let band: f32 = lays.iter().map(|l| l.h + (GAP * s).round()).sum::<f32>().min(area.h * 0.6);
     let band = m.fx.get("st:band", band, 0.24).round();
+    gt.right = R::new(area.x, area.y, area.w, band);
     let below = R::new(area.x, area.y + band, area.w, area.h - band);
     // 2. the two columns under them
     let alone = col.iter().all(|k| !section_has(m, k)) && m.cfg.start_hidden.iter().all(|k| k != SEC_ALL);
@@ -749,7 +751,7 @@ pub fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, a
                 m.start_secs.push(SecDrawn { key: l.key.clone(), ids: l.ids.clone(), r: R::new(area.x, area.y + l.y, area.w, l.h), grid: None });
                 continue;
             }
-            draw_section(cv, t, m, icons, &gt, &l, si, area.y + l.y, edit_k, false, &[], &mut out, s);
+            draw_section(cv, t, m, icons, &gt, &l, si, area.y + l.y, edit_k, false, &top_glays, &mut out, s);
         }
         cv.unclip();
     }
@@ -1056,7 +1058,7 @@ fn draw_section(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g:
         cv.stroke_round(box_r, R_CARD * s, t.accent.a(0.6), 1.0);
     } else if edit_k > 0.001 && visible {
         cv.fill_round(box_r, R_CARD * s, t.tile.a(t.tile.3 * 0.7 * edit_k));
-        cv.stroke_round(box_r, R_CARD * s, t.tile_border.a(t.tile_border.3 * edit_k), 1.0);
+        cv.stroke_round(box_r.inset(0.5, 0.5), R_CARD * s, t.tile_border.a(t.tile_border.3 * edit_k), 1.0);
     }
     let x0 = col.x + l.pad;
     let hr = R::new(x0, sy + l.pad, grid_w, l.head);
@@ -1109,8 +1111,12 @@ fn draw_section(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g:
             let n = recent_cols(&me);
             let cw = (grid_w + me.gap) / n as f32;
             let rh = (REC_H * s).round();
+            let lim = (x0 + grid_w).round();
             for (j, id) in l.ids.iter().enumerate() {
-                let r = R::new(x0 + (j % n) as f32 * cw, by + (j / n) as f32 * rh, cw - me.gap, rh - 2.0 * s).snap();
+                let rx0 = (x0 + (j % n) as f32 * cw).round();
+                let rx1 = (x0 + (j % n) as f32 * cw + cw - me.gap).round().min(lim);
+                let ry0 = (by + (j / n) as f32 * rh).round();
+                let r = R::new(rx0, ry0, (rx1 - rx0).max(0.0), (rh - 2.0 * s).round());
                 let hit = Hit::Tile(si, j);
                 let sel = !lifted && m.sel_on && out.nav.len() == m.sel;
                 if !lifted {
@@ -1141,12 +1147,17 @@ fn draw_section(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g:
         }
         _ => {
             let drag = m.sdrag.clone().filter(|d| d.moved);
+            let lim = (x0 + grid_w).round();
             for (i, id) in l.ids.iter().enumerate() {
                 let r0 = R::new(x0 + (i % me.cols) as f32 * me.cw, by + (i / me.cols) as f32 * (me.unit + me.gap), me.cw - me.gap, me.unit);
                 // it glides to a new place
                 let kx = m.fx.get(&format!("s{key}:{id}:x"), r0.x - x0, 0.2);
                 let ky = m.fx.get(&format!("s{key}:{id}:y"), r0.y - by, 0.2);
-                let r = if lifted { r0 } else { R::new(x0 + kx, by + ky, r0.w, r0.h) }.snap();
+                let raw = if lifted { r0 } else { R::new(x0 + kx, by + ky, r0.w, r0.h) };
+                let rx0 = raw.x.round();
+                let rx1 = (raw.x + raw.w).round().min(lim);
+                let ry0 = raw.y.round();
+                let r = R::new(rx0, ry0, (rx1 - rx0).max(0.0), raw.h.round());
                 let hit = Hit::Tile(si, i);
                 let sel = !lifted && m.sel_on && out.nav.len() == m.sel;
                 if !lifted {
@@ -1259,7 +1270,11 @@ fn draw_groups(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g: 
             let ey = m.fx.get(&format!("gi:{x}:y"), r0.y - area.y, 0.2);
             let ew = m.fx.get(&format!("gi:{x}:w"), r0.w, 0.2);
             let eh = m.fx.get(&format!("gi:{x}:h"), r0.h, 0.2);
-            let r = R::new((area.x + ex).round(), (area.y + ey).round(), ew.round(), eh.round());
+            let rx0 = (area.x + ex).round();
+            let rx1 = (area.x + ex + ew).round().min(area.r().round());
+            let ry0 = (area.y + ey).round();
+            let ry1 = (area.y + ey + eh).round();
+            let r = R::new(rx0, ry0, (rx1 - rx0).max(0.0), (ry1 - ry0).max(0.0));
             if r.b() < col.y - 20.0 * s || r.y > col.b() + 20.0 * s {
                 // not on screen: still in the arrows' list
                 if live {
@@ -1734,5 +1749,40 @@ mod tests {
         m.cfg.st.cols = 14;
         let c = met(&m, 640.0, 1.0);
         assert!(c.cw >= c.icon + 10.0);
+    }
+
+    #[test]
+    fn edit_mode_right_column_stays_inside_box_at_every_page_size() {
+        use Want::*;
+        let sample = [Auto(14, false), Auto(19, false), Auto(9, false), Card(4), Unit, Unit, Unit];
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            for icon in 0..=2u8 {
+                for cols_opt in [0u8, 4, 8, 12] {
+                    let mut m = Model::new(Config::default());
+                    m.start_edit = true;
+                    m.cfg.st.icon = icon;
+                    m.cfg.st.cols = cols_opt;
+                    for pw in (560..=1900).step_by(37) {
+                        let pad_page = (20.0 * s).round();
+                        let area = R::new(pad_page, 80.0 * s, (pw as f32 * s).round() - 2.0 * pad_page, 700.0 * s);
+                        let g = geo(&mut m, area, false, s);
+                        let me = boxed(g.me, g.right.w, 1.0, s);
+                        let pad = (EDIT_PAD * s).round();
+                        let grid_w = me.cw * me.cols as f32 - me.gap;
+                        let box_r = R::new(g.right.x, 0.0, (grid_w + 2.0 * pad).min(g.right.w), 200.0);
+                        assert!(box_r.r() <= area.r() + 0.01, "box past area at pw={pw} s={s}");
+                        assert!(grid_w + 2.0 * pad <= g.right.w + 0.01, "grid_w past col at pw={pw} s={s}");
+                        let x0 = g.right.x + pad;
+                        let inner_r = box_r.r() - pad;
+                        let (pos, _) = lay_items(&sample, &me);
+                        for p in pos {
+                            let rx0 = (x0 + p.x).round();
+                            let rx1 = (x0 + p.x + p.w).round().min((x0 + grid_w).round());
+                            assert!(rx0 >= x0 - 0.5 && rx1 <= inner_r.round() + 0.01, "item past box at pw={pw} s={s} icon={icon} cols={cols_opt}: {rx0}..{rx1} vs {inner_r}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

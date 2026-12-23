@@ -235,13 +235,38 @@ fn energy_saver_state() -> Option<bool> {
 const GUID_SUBGROUP_BATTERY: GUID = GUID::from_u128(0xe73a048d_bf27_4f12_9731_8b2076e8891f);
 const GUID_ESBATTTHRESHOLD: GUID = GUID::from_u128(0xe69653ca_cf7f_4f05_aa73_cb833fa90ad4);
 
-/// The user's own "turn on at x %" while the switch here holds another value (kept on disk: the bar may end first).
+/// The user's own "turn on at x %" (and the power plan it came from) while the switch here holds another value
+/// (kept on disk so a crash, sign-out or plug-in still gives it back).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SavedEs {
+    scheme: Option<GUID>,
+    value: u32,
+}
+
 fn es_file() -> std::path::PathBuf {
     data_dir().join("energy-saver.json")
 }
 
-fn es_saved() -> Option<u32> {
-    std::fs::read_to_string(es_file()).ok()?.trim().parse().ok().filter(|v| *v < 100)
+fn parse_es_saved(s: &str) -> Option<SavedEs> {
+    let t = s.trim();
+    if let Ok(v) = t.parse::<u32>() {
+        return (v < 100).then_some(SavedEs { scheme: None, value: v });
+    }
+    let j: Value = serde_json::from_str(t).ok()?;
+    let value = j["value"].as_u64()? as u32;
+    if value >= 100 {
+        return None;
+    }
+    let scheme = j["scheme"].as_str().and_then(|h| u128::from_str_radix(h, 16).ok()).map(GUID::from_u128);
+    Some(SavedEs { scheme, value })
+}
+
+fn format_es_saved(scheme: &GUID, value: u32) -> String {
+    json!({"scheme": format!("{:032x}", scheme.to_u128()), "value": value}).to_string()
+}
+
+fn es_saved() -> Option<SavedEs> {
+    parse_es_saved(&std::fs::read_to_string(es_file()).ok()?)
 }
 
 /// (on battery power or not, percent left), None on a PC without a battery.
@@ -251,16 +276,20 @@ fn battery_now() -> Option<(bool, u32)> {
     (s.BatteryFlag != 128 && s.BatteryFlag != 255).then_some((s.ACLineStatus == 0, (s.BatteryLifePercent as u32).min(100)))
 }
 
-/// The active plan's "turn energy saver on at x %" on battery: read, and set when `to` is given.
-fn es_threshold(to: Option<u32>) -> Option<u32> {
+/// A power plan's "turn energy saver on at x %" on battery: read, and set when `to` is given.
+/// Uses `target` when given, otherwise the active plan; reapplies the active plan when it was changed.
+fn es_threshold_on(target: Option<GUID>, to: Option<u32>) -> Option<(GUID, u32)> {
     use windows::Win32::System::Power::*;
     unsafe {
         let mut p: *mut GUID = std::ptr::null_mut();
-        if PowerGetActiveScheme(None, &mut p) != ERROR_SUCCESS || p.is_null() {
-            return None;
-        }
-        let scheme = *p;
-        let _ = windows::Win32::Foundation::LocalFree(Some(HLOCAL(p as *mut _)));
+        let active = if PowerGetActiveScheme(None, &mut p) == ERROR_SUCCESS && !p.is_null() {
+            let g = *p;
+            let _ = windows::Win32::Foundation::LocalFree(Some(HLOCAL(p as *mut _)));
+            Some(g)
+        } else {
+            None
+        };
+        let scheme = target.or(active)?;
         let mut cur = 20u32;
         if PowerReadDCValueIndex(None, Some(&scheme), Some(&GUID_SUBGROUP_BATTERY), Some(&GUID_ESBATTTHRESHOLD), &mut cur) != 0 {
             return None;
@@ -269,53 +298,80 @@ fn es_threshold(to: Option<u32>) -> Option<u32> {
             if PowerWriteDCValueIndex(None, &scheme, Some(&GUID_SUBGROUP_BATTERY), Some(&GUID_ESBATTTHRESHOLD), v) != 0 {
                 return None;
             }
-            let _ = PowerSetActiveScheme(None, Some(&scheme));
+            if active == Some(scheme) {
+                let _ = PowerSetActiveScheme(None, Some(&scheme));
+            }
         }
-        Some(cur)
+        Some((scheme, cur))
     }
 }
 
-/// Turn energy saver on or off where Windows allows it: with a battery, through the plan's own "turn on at x %"
-/// (100 = now). The user's value is kept and comes back (`settle_energy_saver`). Err when not possible: the caller
-/// opens Windows' page.
+/// Turn energy saver on or off where Windows allows it: on battery, through the plan's own "turn on at x %"
+/// (100 = now). The user's value is kept and comes back (`settle_energy_saver`, `restore_energy_saver`).
+/// Err when not possible (desktop, or plugged in where DC threshold has no effect): the caller opens Windows' page.
 pub fn set_energy_saver(on: bool, mode: Mode) -> Res<Value> {
     const NO: &str = "Turn energy saver on in Windows Settings";
-    let (_, left) = battery_now().ok_or(NO)?;
+    let (on_battery, left) = battery_now().ok_or(NO)?;
+    if !on_battery {
+        return Err(NO.into());
+    }
     if mode == Mode::DryRun {
         return dry(format!("turn energy saver {} (now {})", onoff(on), onoff(energy_saver_state() == Some(true))));
     }
-    let cur = es_threshold(None).ok_or(NO)?;
+    let (scheme, cur) = es_threshold_on(None, None).ok_or(NO)?;
     if es_saved().is_none() && cur < 100 {
-        write_atomic(&es_file(), cur.to_string().as_bytes())?;
+        write_atomic(&es_file(), format_es_saved(&scheme, cur).as_bytes())?;
     }
-    let own = es_saved().unwrap_or(20);
     if on {
-        es_threshold(Some(100)).ok_or(NO)?;
-    } else if own >= left {
-        // the user's own value would turn it on again at once: just under the charge there is, until it charged
-        es_threshold(Some(left.saturating_sub(1))).ok_or(NO)?;
+        es_threshold_on(Some(scheme), Some(100)).ok_or(NO)?;
+    } else if let Some(saved) = es_saved() {
+        if saved.value >= left {
+            // the user's own value would turn it on again at once: just under the charge there is, until it charged
+            es_threshold_on(Some(scheme), Some(left.saturating_sub(1))).ok_or(NO)?;
+        } else {
+            restore_energy_saver();
+        }
     } else {
-        es_threshold(Some(own)).ok_or(NO)?;
-        let _ = std::fs::remove_file(es_file());
+        // user's own setting was 100 %: lower just enough to turn it off without inventing a different default
+        es_threshold_on(Some(scheme), Some(left.saturating_sub(1))).ok_or(NO)?;
     }
     Ok(json!({"energy_saver": on}))
 }
 
-/// After "off" with little charge left: once the battery is above the user's own "turn on at x %" again, that value
-/// comes back. Called with every full status read; it does nothing while nothing is kept.
+/// Put the user's saved "turn on at x %" value back unconditionally and forget the file.
+/// Called on clean exit, on next startup, from `rtb-guard` after a crash, and on AC plug-in.
+pub fn restore_energy_saver() {
+    let Some(saved) = es_saved() else { return };
+    let ok = es_threshold_on(saved.scheme, Some(saved.value)).is_some()
+        || (saved.scheme.is_some() && es_threshold_on(None, Some(saved.value)).is_some());
+    if ok {
+        let _ = std::fs::remove_file(es_file());
+    }
+}
+
+/// Give the user's saved "turn on at x %" back once plugged in, once Windows turns energy saver off, or after "off"
+/// once the battery is above that threshold again. Called with every full status read; does nothing if nothing is kept.
 pub fn settle_energy_saver() {
-    let Some(own) = es_saved() else { return };
-    let Some((_, left)) = battery_now() else { return };
-    match es_threshold(None) {
-        // switched on by hand: it stays on
-        Some(100) | None => {}
-        Some(cur) if cur == own => {
+    let Some(saved) = es_saved() else { return };
+    let Some((on_battery, left)) = battery_now() else {
+        restore_energy_saver();
+        return;
+    };
+    if !on_battery {
+        restore_energy_saver();
+        return;
+    }
+    match es_threshold_on(saved.scheme, None).or_else(|| es_threshold_on(None, None)) {
+        Some((_, 100)) => {
+            if energy_saver_state() == Some(false) {
+                restore_energy_saver();
+            }
+        }
+        Some((_, cur)) if cur == saved.value => {
             let _ = std::fs::remove_file(es_file());
         }
-        Some(_) if left > own => {
-            if es_threshold(Some(own)).is_some() {
-                let _ = std::fs::remove_file(es_file());
-            }
+        Some((_, _)) if left > saved.value => {
+            restore_energy_saver();
         }
         _ => {}
     }
@@ -582,7 +638,7 @@ fn stop_tool(exe: &str) -> Res<()> {
             let _ = CloseHandle(h);
         }
     }
-    if left == 0 {
+    if left == 0 || !processes().iter().any(|(n, _)| n == exe) {
         return Ok(());
     }
     // Magnifier and Narrator may touch every window, so no normal app may close them: Windows' own keys do
@@ -592,7 +648,13 @@ fn stop_tool(exe: &str) -> Res<()> {
         "narrator.exe" => &[VK_LCONTROL, VK_LWIN, VK_RETURN],
         _ => return Err(format!("could not close {exe}")),
     };
-    let key = |vk: VIRTUAL_KEY, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
+    let key = |vk: VIRTUAL_KEY, up: bool| {
+        let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+        if vk == VK_LWIN {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() } } }
+    };
     let seq: Vec<INPUT> = keys.iter().map(|k| key(*k, false)).chain(keys.iter().rev().map(|k| key(*k, true))).collect();
     unsafe { SendInput(&seq, size_of::<INPUT>() as i32) };
     for _ in 0..20 {
@@ -683,6 +745,16 @@ mod tests {
         assert_eq!(night_light_from(&off_blob), Some(false));
         assert_eq!(off_blob.len(), d.len());
         assert_eq!(toggle_night_light_blob(&d[..10], true), None);
+    }
+
+    #[test]
+    fn energy_saver_saved_format_and_legacy() {
+        let g = GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
+        let s = format_es_saved(&g, 20);
+        assert_eq!(parse_es_saved(&s), Some(SavedEs { scheme: Some(g), value: 20 }));
+        assert_eq!(parse_es_saved("30\n"), Some(SavedEs { scheme: None, value: 30 }));
+        assert_eq!(parse_es_saved("100"), None);
+        assert_eq!(parse_es_saved(r#"{"value":100}"#), None);
     }
 
     #[test]

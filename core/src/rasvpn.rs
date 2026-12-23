@@ -150,8 +150,8 @@ pub fn set_profile(name: &str, on: bool, mode: Mode) -> Res<Value> {
     let mut ch = std::process::Command::new("rasdial.exe")
         .args(&args)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("rasdial.exe: {e}"))?;
@@ -165,6 +165,7 @@ pub fn set_profile(name: &str, on: bool, mode: Mode) -> Res<Value> {
         }
         if t0.elapsed().as_secs() >= 25 {
             let _ = ch.kill();
+            let _ = ch.wait();
             return Err("Windows VPN timed out".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(120));

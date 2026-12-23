@@ -139,6 +139,12 @@ impl Dev {
     }
 
     fn fa_collection(&self) -> Option<IDWriteFontCollection> {
+        thread_local! {
+            static FA_COLL: RefCell<Option<IDWriteFontCollection>> = const { RefCell::new(None) };
+        }
+        if let Some(c) = FA_COLL.with(|f| f.borrow().clone()) {
+            return Some(c);
+        }
         if let Some(c) = self.fa.borrow().as_ref() {
             return Some(c.clone());
         }
@@ -151,6 +157,7 @@ impl Dev {
             b.AddFontFile(&file).ok()?;
             let set = b.CreateFontSet().ok()?;
             let coll = f5.CreateFontCollectionFromFontSet(&set).ok()?.cast::<IDWriteFontCollection>().ok()?;
+            FA_COLL.with(|f| *f.borrow_mut() = Some(coll.clone()));
             *self.fa.borrow_mut() = Some(coll.clone());
             Some(coll)
         }
@@ -1000,7 +1007,7 @@ impl Offscreen {
 // the blurred backdrop of glass
 
 struct Comp {
-    comp: Compositor,
+    comp: Option<Compositor>,
     _queue: Option<DispatcherQueueController>,
 }
 
@@ -1008,32 +1015,37 @@ thread_local! {
     static COMP: RefCell<Option<Comp>> = const { RefCell::new(None) };
 }
 
-/// The thread's compositor (made once). It needs a dispatcher queue on its thread; the message loop feeds it.
+/// The thread's compositor (made once, or again after device loss). It needs a dispatcher queue on its thread;
+/// the message loop feeds it.
 fn compositor() -> windows::core::Result<Compositor> {
     COMP.with(|c| {
-        if let Some(c) = c.borrow().as_ref() {
-            return Ok(c.comp.clone());
+        let mut slot = c.borrow_mut();
+        if let Some(existing) = slot.as_ref().and_then(|x| x.comp.as_ref()) {
+            return Ok(existing.clone());
         }
-        let queue = if DispatcherQueue::GetForCurrentThread().is_ok() {
-            None
-        } else {
-            let o = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE };
-            Some(unsafe { CreateDispatcherQueueController(o) }?)
-        };
+        if slot.is_none() {
+            let queue = if DispatcherQueue::GetForCurrentThread().is_ok() {
+                None
+            } else {
+                let o = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE };
+                Some(unsafe { CreateDispatcherQueueController(o) }?)
+            };
+            *slot = Some(Comp { comp: None, _queue: queue });
+        }
         let comp = Compositor::new()?;
-        *c.borrow_mut() = Some(Comp { comp: comp.clone(), _queue: queue });
+        if let Some(x) = slot.as_mut() {
+            x.comp = Some(comp.clone());
+        }
         Ok(comp)
     })
 }
 
-/// The graphics device was lost: the next backdrop makes a new compositor. The dispatcher queue stays (its thread has
-/// one for good).
+/// The graphics device was lost: drop the old compositor so the next backdrop makes a new one (even if the GPU
+/// is still resetting right now). The dispatcher queue stays (its thread has one for good).
 pub fn forget_compositor() {
     COMP.with(|c| {
         if let Some(c) = c.borrow_mut().as_mut() {
-            if let Ok(n) = Compositor::new() {
-                c.comp = n;
-            }
+            c.comp = None;
         }
     });
 }

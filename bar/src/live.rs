@@ -1622,6 +1622,12 @@ impl App {
 
     fn open_panel_inner(&mut self, kind: PanelKind, bar: usize) {
         self.unfocus_bar();
+        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        if !main.0.is_null() {
+            unsafe {
+                let _ = KillTimer(Some(main), T_TRAY_CLOSE);
+            }
+        }
         let Some(b) = self.bars.get(bar) else { return };
         let mon = b.mon.clone();
         let (x, y) = (mon.rect.left, mon.rect.top);
@@ -2011,6 +2017,12 @@ impl App {
 
     fn close_panel(&mut self) {
         self.overflow_tip.hide();
+        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        if !main.0.is_null() {
+            unsafe {
+                let _ = KillTimer(Some(main), T_TRAY_CLOSE);
+            }
+        }
         crate::model::STATUS_FULL.store(false, Ordering::SeqCst);
         self.commit_rename();
         self.drop_drag_state();
@@ -2893,17 +2905,28 @@ impl App {
     /// Keyboard navigation for in-page context menus (`m.ctx`), all bar/app menus, and all panels (G6).
     fn handle_panel_kb(&mut self, k: VIRTUAL_KEY, shift: bool) -> bool {
         let Some(kind) = self.kind() else { return false };
-        // 1. In-page context menu (`m.ctx`): Arrows / Tab / Enter / Space / Esc
-        if self.m.ctx.is_some() {
+        // 1. In-page context menu (`m.ctx`): Arrows / Tab / Enter / Space / Esc (including chip rows)
+        if let Some(ctx) = self.m.ctx.clone() {
+            let is_chip_row = |i: usize| ctx.rows.get(i).is_some_and(|r| matches!(r.2, CtxAct::Chips(_)));
             let ctx_hits: Vec<(R, Hit)> = self
                 .panel
                 .as_ref()
-                .map(|p| p.hits.iter().copied().filter(|(_, hh)| matches!(hh, Hit::Ctx(_))).collect())
+                .map(|p| {
+                    p.hits
+                        .iter()
+                        .copied()
+                        .filter(|(_, hh)| match *hh {
+                            Hit::CtxChip(..) => true,
+                            Hit::Ctx(i) => !is_chip_row(i),
+                            _ => false,
+                        })
+                        .collect()
+                })
                 .unwrap_or_default();
             match k {
-                VK_UP | VK_DOWN | VK_TAB => {
-                    let delta = if k == VK_UP || (k == VK_TAB && shift) { -1 } else { 1 };
-                    let cur = self.m.panel_focus.filter(|h| matches!(h, Hit::Ctx(_)));
+                VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_TAB => {
+                    let delta = if matches!(k, VK_UP | VK_LEFT) || (k == VK_TAB && shift) { -1 } else { 1 };
+                    let cur = self.m.panel_focus.filter(|h| matches!(h, Hit::Ctx(_) | Hit::CtxChip(..)));
                     if cur.is_none() {
                         self.m.panel_focus_snap = true;
                     }
@@ -2912,14 +2935,24 @@ impl App {
                     return true;
                 }
                 VK_RETURN | VK_SPACE => {
-                    let target = self.m.panel_focus.and_then(|h| match h { Hit::Ctx(i) => Some(i), _ => None })
-                        .or_else(|| ctx_hits.first().and_then(|(_, h)| match h { Hit::Ctx(i) => Some(*i), _ => None }));
-                    self.m.panel_focus = None;
-                    if let Some(idx) = target {
-                        self.ctx_click(idx);
-                    } else {
-                        self.m.ctx = None;
-                        self.paint_panel();
+                    let target = self
+                        .m
+                        .panel_focus
+                        .filter(|h| matches!(h, Hit::Ctx(_) | Hit::CtxChip(..)))
+                        .or_else(|| ctx_hits.first().map(|(_, h)| *h));
+                    match target {
+                        Some(Hit::CtxChip(i, c)) => {
+                            self.panel_click(Hit::CtxChip(i, c), 0.0);
+                        }
+                        Some(Hit::Ctx(idx)) => {
+                            self.m.panel_focus = None;
+                            self.ctx_click(idx);
+                        }
+                        _ => {
+                            self.m.panel_focus = None;
+                            self.m.ctx = None;
+                            self.paint_panel();
+                        }
                     }
                     return true;
                 }
@@ -3486,7 +3519,9 @@ impl App {
                 false
             }
             CtxAct::Power(w) => {
-                let _ = settings::power_action(w, Mode::Apply);
+                if let Err(e) = settings::power_action(w, Mode::Apply) {
+                    taskbar::log(&format!("power {w}: {e}"));
+                }
                 true
             }
             CtxAct::CloseWindow(h) => {
@@ -3915,8 +3950,9 @@ impl App {
     fn pull_tick(&mut self, x: f32, y: f32) {
         let s = self.panel.as_ref().and_then(|p| self.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
         if let Some((sx, sy, (x0, y0), (w0, h0))) = self.m.rsz {
-            // a page centred over its island grows to both sides
-            let two = if self.m.cfg.apps_left && (self.m.cfg.full || self.m.cfg.isl_pos[APPS].is_none()) { 1.0 } else { 2.0 };
+            // a page centred over its island grows to both sides; one anchored to the left or right edge grows to one
+            let one_side = self.m.pop_edge.vertical() || (!self.m.page_centre && self.m.cfg.apps_left && (self.m.cfg.full || self.m.cfg.isl_pos[APPS].is_none()));
+            let two = if one_side { 1.0 } else { 2.0 };
             let st = &mut self.m.cfg.st;
             if sx != 0 {
                 st.w = ((w0 + (x - x0) * sx as f32 * two) / s).clamp(PAGE_MIN.0, PAGE_MAX.0).round() as u16;
@@ -5115,6 +5151,12 @@ impl App {
                 return;
             }
             Hit::TrayPinToggle if kind == Some(PanelKind::Tray) => {
+                let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                if !main.0.is_null() {
+                    unsafe {
+                        let _ = KillTimer(Some(main), T_TRAY_CLOSE);
+                    }
+                }
                 self.m.tray_pin_mode = !self.m.tray_pin_mode;
                 self.paint_panel();
                 return;
@@ -5971,8 +6013,11 @@ impl App {
         if let Some(d) = self.m.sdrag.take().filter(|d| d.moved) {
             self.end_carry(&d);
         }
-        // a carried Quick Settings tile: Esc or a closing page cancels it (only a let-go saves a new order)
+        // a carried Quick Settings tile or section, or a pulled edge: Esc or a closing page cancels it
         self.m.qdrag = None;
+        self.m.secdrag = None;
+        self.m.rsz = None;
+        self.m.fsz = None;
         if self.m.dock_drop.take().is_some() {
             for i in 0..self.bars.len() {
                 self.paint_bar(i);
@@ -6216,8 +6261,11 @@ impl App {
         let now = std::time::Instant::now();
         let mut over: Option<String> = None;
         let mut at = DropAt::None;
-        // the Pinned section takes an app at the place under the pointer
-        let favs = self.m.start_secs.iter().position(|x| x.key == SEC_FAVS && x.r.inset(-6.0 * s, -8.0 * s).has(d.x, d.y));
+        // the Pinned section takes an app at the place under the pointer (only while visible in its column or full-width)
+        let favs_wide = self.m.cfg.st.wide.iter().any(|k| k == SEC_FAVS);
+        let favs = (favs_wide || in_col)
+            .then(|| self.m.start_secs.iter().position(|x| x.key == SEC_FAVS && x.r.inset(-6.0 * s, -8.0 * s).has(d.x, d.y)))
+            .flatten();
         if let Some(si) = favs.filter(|_| !on_bar && !d.id.starts_with(FOLDER)) {
             let n = self.m.start_secs[si].ids.len();
             let cells: Vec<R> = (0..n).filter_map(|i| self.m.start_nav.iter().find(|x| x.1 == Hit::Tile(si, i)).map(|x| x.0)).collect();
@@ -6351,11 +6399,13 @@ impl App {
             }
         };
         self.commit_rename();
-        self.m.secdrag = Some(SecDrag { key, x0: x, y0: y, x, y, grab: (x - r.x, y - r.y), moved: false, to, wide: false });
+        let wide = key != SEC_ALL && self.m.cfg.st.wide.iter().any(|x| x == &key);
+        self.m.secdrag = Some(SecDrag { key, x0: x, y0: y, x, y, grab: (x - r.x, y - r.y), moved: false, to, wide });
     }
 
     /// The carried All apps column: the side it goes to (the right column's place is worked out as it is drawn).
     fn secdrag_tick(&mut self) {
+        let s = self.panel.as_ref().and_then(|p| self.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
         let (l, r) = self.m.start_cols;
         let Some(d) = self.m.secdrag.as_mut() else { return };
         if d.key == SEC_ALL {
@@ -6363,7 +6413,7 @@ impl App {
             d.to = (d.x > mid) as usize;
         } else {
             // up over the columns: the section takes the whole width
-            d.wide = d.y < self.m.start_top + if d.wide { 30.0 } else { -2.0 };
+            d.wide = d.y < self.m.start_top + if d.wide { 30.0 * s } else { -2.0 * s };
         }
     }
 
@@ -6854,6 +6904,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         .is_some(),
         // a pinned app can be dragged to a new place (like Windows)
         WM_LBUTTONDOWN => with_app(|a| {
+            a.tray_dbl = false;
             let (x, y) = lparam_xy(lp);
             let Some((i, ox, oy)) = a.bar_of(h) else { return };
             if let Some(Hit::Dock(d)) = a.bars[i].lay.hit(x + ox, y + oy) {
@@ -7287,6 +7338,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     }
                 }
             }
+            let tray_dbl = m == WM_LBUTTONUP && std::mem::take(&mut a.tray_dbl);
             let Some((i, ox, oy)) = a.bar_of(h) else { return };
             let Some(hit) = a.bars[i].lay.hit(x + ox, y + oy) else { return };
             let open = a.panel.as_ref().map(|p| (p.kind, p.bar));
@@ -7337,7 +7389,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         a.open_panel(PanelKind::Tray, i);
                     }
                 }
-                Hit::TrayPinned(_) if std::mem::take(&mut a.tray_dbl) => {}
+                Hit::TrayPinned(_) if tray_dbl => {}
                 Hit::TrayPinned(idx) => {
                     a.close_panel();
                     if let Some(ic) = a.m.tray.get(idx).cloned() {
@@ -7548,7 +7600,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             unsafe {
                 let _ = KillTimer(Some(h), T_TRAY_CLOSE);
             }
-            if a.kind() == Some(PanelKind::Tray) {
+            if a.kind() == Some(PanelKind::Tray) && !a.m.tray_pin_mode {
                 a.close_panel();
             }
         })
@@ -8672,9 +8724,9 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     if let Some(name) = a.grp_folder(gi, ii) {
                         a.m.mark("folder width");
                         a.m.fsz = Some((name, x, (r.w / cw).round().max(1.0), cw));
-                    }
-                    unsafe {
-                        SetCapture(h);
+                        unsafe {
+                            SetCapture(h);
+                        }
                     }
                 }
                 Some(hit) => {
@@ -8822,18 +8874,27 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         .is_some(),
         // the second press of a quick double click: only a tray icon knows double clicks, everything else takes it
         // as one more click
-        WM_LBUTTONDBLCLK if !with_app(|a| a.kind() == Some(PanelKind::Tray) && !a.m.tray_pin_mode).unwrap_or(false) => return unsafe { panel_proc(h, WM_LBUTTONDOWN, wp, lp) },
+        WM_LBUTTONDBLCLK
+            if !with_app(|a| {
+                if a.kind() != Some(PanelKind::Tray) || a.m.tray_pin_mode {
+                    return false;
+                }
+                let (x, y) = panel_xy(a, lp);
+                a.panel.as_ref().and_then(|p| p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h)).is_some_and(|hh| matches!(hh, Hit::Dock(_)))
+            })
+            .unwrap_or(false) =>
+        {
+            return unsafe { panel_proc(h, WM_LBUTTONDOWN, wp, lp) };
+        }
         WM_LBUTTONDBLCLK => with_app(|a| {
             let (x, y) = panel_xy(a, lp);
             let Some(p) = a.panel.as_ref() else { return };
             let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
             if let (PanelKind::Tray, Some(Hit::Dock(i))) = (p.kind, hit) {
-                {
-                    if let Some(ic) = a.m.tray.get(i).cloned() {
-                        let (cx, cy) = a.tray_click_point(ic.owner, ic.uid, ic.guid);
-                        a.close_panel();
-                        let _ = tray::click(ic.owner, ic.uid, tray::Click::Double, cx, cy);
-                    }
+                if let Some(ic) = a.m.tray.get(i).cloned() {
+                    let (cx, cy) = a.tray_click_point(ic.owner, ic.uid, ic.guid);
+                    a.close_panel();
+                    let _ = tray::click(ic.owner, ic.uid, tray::Click::Double, cx, cy);
                 }
             }
         })
@@ -9051,6 +9112,15 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 unsafe {
                     let _ = ReleaseCapture();
                 }
+                return;
+            }
+            if k == VK_ESCAPE && a.m.secdrag.as_ref().is_some_and(|d| d.moved) {
+                a.m.secdrag = None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                start_anim();
+                a.paint_panel();
                 return;
             }
             // a page's text box: Enter keeps it (the AI prompt makes the picture), Esc drops it, the rest edits
@@ -9590,6 +9660,10 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         let real_bar = target.as_ref().is_some_and(|t| t.is_real());
         std::thread::spawn(move || {
             let _c = util::Com::init();
+            // a previous crash or power loss may have left the user's battery threshold changed
+            if real_bar {
+                rtbcore::quick::restore_energy_saver();
+            }
             // immediate initial full read, then a full read every 15 s (or every 3 s while Quick Settings is open)
             let mut last: Option<Status> = None;
             let mut n = 0u32;
@@ -9676,6 +9750,9 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     });
     if let Some((t, tid)) = hook {
         winkey::stop_thread(t, tid);
+    }
+    if target.as_ref().is_some_and(|t| t.is_real()) {
+        rtbcore::quick::restore_energy_saver();
     }
     with_app(|a| a.show_all_workspaces());
     stop.store(true, Ordering::SeqCst);
@@ -10142,6 +10219,17 @@ fn selftest_steps() -> Vec<Step> {
         Check("settings scrolled"),
         Key(VK_UP),
         Key(VK_ESCAPE),
+        // calendar, tray panel, and previews
+        Open(PanelKind::Calendar),
+        Check("calendar open"),
+        Key(VK_ESCAPE),
+        Open(PanelKind::Tray),
+        Check("tray open"),
+        Key(VK_ESCAPE),
+        Open(PanelKind::Preview(0)),
+        Check("preview open"),
+        Key(VK_ESCAPE),
+        Check("preview closed"),
     ]
 }
 

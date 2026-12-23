@@ -634,13 +634,14 @@ mod tests {
                 assert!(p.iter().all(|gr| gr.name.is_some()), "section {sec}");
             }
         }
-        // Layout: the bar's rows, then one choice for maximized apps (no auto-hide rows anywhere)
+        // Layout: the bar's rows, then Behaviour (auto-hide, maximized apps, calls)
         let p = page(&m, 1);
         assert_eq!(p.len(), 2);
-        assert_eq!(p[0].rows.len(), 5);
-        assert!(matches!(&p[1].rows[0], Row::Seg(_, l, items, 0, _) if l == "Maximized apps" && items.len() == 2 && items[1].2 == Hit::SetOpt(39, 1)));
+        assert_eq!(p[0].rows.len(), 8);
+        assert!(matches!(&p[1].rows[0], Row::Switch(_, l, false, Hit::SetOpt(41, 0), _) if *l == "Auto-hide the bar"));
+        assert!(matches!(&p[1].rows[1], Row::Seg(_, l, items, 0, _) if l == "Maximized apps" && items.len() == 2 && items[1].2 == Hit::SetOpt(39, 1)));
         m.cfg.max_mode = MAX_RESERVE;
-        assert!(matches!(&page(&m, 1)[1].rows[0], Row::Seg(_, _, _, 1, _)));
+        assert!(matches!(&page(&m, 1)[1].rows[1], Row::Seg(_, _, _, 1, _)));
         // Island places shows only once an island was dragged; "Apps: Centre / Left" goes with the apps island
         m.cfg.isl_pos[APPS] = Some((crate::model::Edge::Top, 0.5));
         let rows: Vec<String> = page(&m, 1)[0].rows.iter().filter_map(|r| if let Row::Seg(_, l, ..) = r { Some(l.clone()) } else { None }).collect();
@@ -651,18 +652,8 @@ mod tests {
         assert!(!rows.contains(&"Island places".to_string()) && rows.contains(&"Apps".to_string()));
         m.cfg.full = false;
         m.cfg.isl_pos = [None; 3];
-        // no page says Auto-hide any more
-        for sec in 0..SECTIONS.len() as u8 {
-            for gr in page(&m, sec) {
-                for r in &gr.rows {
-                    if let Row::Seg(_, _, items, ..) = r {
-                        assert!(!items.iter().any(|it| it.1 == "Auto-hide"), "section {sec}");
-                    }
-                }
-            }
-        }
-        // no VPN rows: the Status page is the live meter only
-        assert_eq!(page(&m, 3).len(), 1);
+        // no VPN rows: the Status page has Clock, Signs and Meter
+        assert_eq!(page(&m, 3).len(), 3);
         // signed out: one Account row with both sign-in buttons
         let rows = &page(&m, SEC_AI)[0].rows;
         assert!(rows.len() == 1 && matches!(&rows[0], Row::Buttons(_, l, _, b) if b.len() == 2 && l == "Account" && b[0].1 == Hit::SetBtn(1) && b[1].1 == Hit::SetBtn(2)));
