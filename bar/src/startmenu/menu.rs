@@ -2310,7 +2310,7 @@ impl Menu {
         let none = nothing.then_some(if t.is_empty() { "Nothing here" } else { "Nothing on this PC matches" });
         self.said = t;
         self.s.res.chips.pick(&cx, kind, bez(260.0, 0.2, 1.0, 0.35, 1.0));
-        if mine && !self.files.done {
+        if mine && !self.files.done || self.is_late && !mine {
             self.s.res.chips.count(&cx, None);
         } else if mine {
             let n = f.count + self.files.total;
