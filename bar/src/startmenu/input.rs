@@ -348,8 +348,22 @@ impl Menu {
         }
     }
     /// `d`: turns of the wheel, up is more than 0. `fresh`: the first one after a pause.
-    pub fn wheel(&mut self, x: f32, y: f32, d: f32, fresh: bool) {
-        if self.pop.open || self.hold.is_some() {
+    /// The wheel only scrolls, it never changes the page. With Ctrl it changes the icon size.
+    pub fn wheel(&mut self, x: f32, y: f32, d: f32, fresh: bool, ctrl: bool) {
+        if self.hold.is_some() {
+            return;
+        }
+        if ctrl {
+            // a touchpad sends small parts of a notch: one step for each whole one
+            self.notch = if fresh { d } else { self.notch + d };
+            let steps = self.notch.trunc();
+            self.notch -= steps;
+            if steps != 0.0 {
+                self.size_by(steps as i32);
+            }
+            return;
+        }
+        if self.pop.open {
             return;
         }
         let z = self.cx.z;
@@ -370,13 +384,6 @@ impl Menu {
             return;
         }
         let l = self.list_now();
-        let (at, max) = l.map(|l| (self.scroll_mut(l).y.to, self.scroll_mut(l).max)).unwrap_or((0.0, 0.0));
-        if fresh && self.view == View::Home && self.group.is_none() && d < 0.0 && at >= max - 2.0 {
-            return self.go(View::All, false, None);
-        }
-        if fresh && self.view == View::All && !self.choose && self.cat.is_none() && d > 0.0 && (self.cats || at <= 0.0) {
-            return self.go(View::Home, false, None);
-        }
         // over the favourites only the favourites scroll, not over Recent beside them
         if let Some(l) = l.filter(|l| self.window(*l).has(x, y)) {
             self.scroll_by(l, -d * z.p(100.0));
@@ -442,6 +449,24 @@ impl Menu {
                 self.stop_hold();
             }
             return true;
+        }
+        // Ctrl and + - 0: the icon size (never typed). On a group chosen with the keys + and - are its own size.
+        if ctrl && matches!(vk, 0xBB | 0x6B | 0xBD | 0x6D | 0x30 | 0x60) {
+            let own = self.by == By::Keys
+                && !matches!(vk, 0x30 | 0x60)
+                && match &self.cur {
+                    Some(Key::Place(..) | Key::Name(_)) => true,
+                    Some(Key::Tile(t)) => t.starts_with("g:"),
+                    _ => false,
+                };
+            if !own {
+                match vk {
+                    0x30 | 0x60 => self.set_icons(rtbcore::startmenu::ICON),
+                    0xBB | 0x6B => self.size_by(1),
+                    _ => self.size_by(-1),
+                }
+                return true;
+            }
         }
         // the text's own keys
         if ctrl && matches!(vk, 0x43 | 0x58 | 0x2D) {

@@ -498,7 +498,8 @@ unsafe extern "system" fn hand_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             WM_MOUSEWHEEL => {
                 let fresh = WHEEL.replace(Some(Instant::now())).is_none_or(|t| t.elapsed() > Duration::from_millis(260));
                 let (x, y) = at(h, l, true);
-                with(|m| m.wheel(x, y, (w.0 >> 16) as i16 as f32 / 120.0, fresh));
+                // (MK_CONTROL; a touchpad's pinch comes this way too)
+                with(|m| m.wheel(x, y, (w.0 >> 16) as i16 as f32 / 120.0, fresh, w.0 & 0x0008 != 0));
                 return zero;
             }
             WM_SETCURSOR => {

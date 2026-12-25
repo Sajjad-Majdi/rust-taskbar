@@ -723,7 +723,7 @@ impl Core {
         let favs = store::shown(&self.store.favs, |id| there.contains(id));
         let starts = recent::last_starts(&apps, self.starts.iter().map(|(k, t)| (k.as_str(), *t)).chain(self.usage.last()));
         let recent = recent::list(&apps, &starts, &self.store.seen, &self.files, &self.store.hidden, |id| favs::has(&favs, id), now);
-        Snapshot { apps, favs, recent, sets: sets::list(&self.states), all_cats: self.store.all_cats, split: self.store.split }
+        Snapshot { apps, favs, recent, sets: sets::list(&self.states), all_cats: self.store.all_cats, split: self.store.split, icon: super::icon_step(self.store.icon as u64) }
     }
 
     /// Tell the menu when something shown changed. Before the first list of apps, or while the file is held, there is
@@ -820,6 +820,11 @@ impl Core {
             Act::Split(w) => {
                 self.save |= self.store.split != w;
                 self.store.split = w;
+            }
+            Act::IconSize(v) => {
+                let v = super::icon_step(v as u64);
+                self.save |= self.store.icon != v;
+                self.store.icon = v;
             }
             Act::MoveCat { id, cat } => {
                 self.store.move_cat(&id, Some(cat));

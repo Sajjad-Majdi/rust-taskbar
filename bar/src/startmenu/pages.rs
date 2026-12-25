@@ -1261,7 +1261,7 @@ impl All {
         let mut out = vec![];
         for (l, v) in by {
             self.secs.push(Sec { letter: l, y, first: n, n: v.len() });
-            y += v.len().div_ceil(3) as f32 * z.p(42.0) + z.p(6.0);
+            y += v.len().div_ceil(3) as f32 * z.ar + z.p(6.0);
             n += v.len();
             out.extend(v);
         }
@@ -1279,16 +1279,48 @@ impl All {
         let (sy, j) = (self.secs[s].y, i - self.secs[s].first);
         if j == 0 {
             let mut h = Label::new(k, cx.t.acc)?;
-            h.set(k, &self.secs[s].letter, &Sty::new(1.5 * z.fs, 600, z.p(42.0)).display().center(), left);
+            h.set(k, &self.secs[s].letter, &Sty::new(1.5 * z.nfs, 600, z.ar).display().center(), left);
             h.place(k, 0.0, sy, How::Now);
             h.pic.n.pivot(h.pic.size.0 as f32 / 2.0, h.pic.size.1 as f32 / 2.0);
             into.InsertAtTop(&h.pic.sprite)?;
             self.heads.push(h);
         }
         let mut r = AppRow::new(cx, id, name, (w * (j % 3 + 1) as f32).round() - (w * (j % 3) as f32).round(), &into)?;
-        r.at(cx, left + (w * (j % 3) as f32).round(), sy + (j / 3) as f32 * z.p(42.0));
+        r.at(cx, left + (w * (j % 3) as f32).round(), sy + (j / 3) as f32 * z.ar);
         self.rows.push(r);
         Ok(())
+    }
+    /// Another icon size: the rows that are there glide to their new places.
+    pub fn resize(&mut self, cx: &Cx) {
+        let (k, z) = (&cx.k, &cx.z);
+        let mut y = 0.0;
+        for s in &mut self.secs {
+            s.y = y;
+            y += s.n.div_ceil(3) as f32 * z.ar + z.p(6.0);
+        }
+        let left = z.p(44.0);
+        let w = (z.bw - left) / 3.0;
+        for (s, h) in self.secs.iter().zip(&mut self.heads) {
+            h.set(k, &s.letter, &Sty::new(1.5 * z.nfs, 600, z.ar).display().center(), left);
+            h.place(k, 0.0, s.y, TILE);
+            h.pic.n.pivot(h.pic.size.0 as f32 / 2.0, h.pic.size.1 as f32 / 2.0);
+        }
+        for (i, r) in self.rows.iter_mut().enumerate() {
+            let Some(s) = self.secs.iter().find(|s| i >= s.first && i < s.first + s.n) else { continue };
+            let j = i - s.first;
+            let (a, b) = ((w * (j % 3) as f32).round(), (w * (j % 3 + 1) as f32).round());
+            r.resize(cx, left + a, s.y + (j / 3) as f32 * z.ar, b - a);
+        }
+        self.list.len(k, y);
+        self.bars[0].sync(cx, &self.list);
+        let w = z.bw / 3.0;
+        for (i, r) in self.drows.iter_mut().enumerate() {
+            let c = (i % 3) as f32;
+            let x = (w * c).round();
+            r.resize(cx, x, (i / 3) as f32 * z.ar, (w * (c + 1.0)).round() - x);
+        }
+        self.det.len(k, self.drows.len().div_ceil(3) as f32 * z.ar);
+        self.bars[1].sync(cx, &self.det);
     }
     /// The letter of a section jumps once.
     pub fn pop(&mut self, cx: &Cx, s: usize) {
@@ -1328,14 +1360,15 @@ impl All {
                 root.pivot(pw / 2.0, ch / 2.0);
                 let plate = Plate::new(cx, &kids)?;
                 let mut l = Label::new(k, cx.t.tx)?;
-                l.set(k, name, &Sty::new(z.fs, 600, 1.28 * z.fs).center(), pw - 2.0 * z.p(6.0));
                 l.place(k, z.p(6.0), (ch - z.p(28.0) + z.p(4.0)).round(), How::Now);
                 kids.InsertAtTop(&l.pic.sprite)?;
                 self.cards.push(Card { cat: *cat, root, plate, name: l, x, y });
             }
+            let size = z.nfs.max(12.0 * z.s);
+            self.cards[i].name.set(k, name, &Sty::new(size, 600, 1.28 * size).center(), pw - 2.0 * z.p(6.0));
             let ids = in_cat(d, *cat, late);
             let name = |id: &str| name_of(d, id);
-            let rows = ((ph / (50.0 * z.s)) as usize).clamp(2, 6);
+            let rows = ((ph / (0.8 * z.ic + 18.0 * z.s)) as usize).clamp(2, 6);
             let list = shows(&ids, 3 * rows, false, false, &name);
             self.cards[i].plate.set(cx, 0.0, 0.0, pw, ph, Grid { small: false, cols: 3, rows, card: true }, &list, GROUP)?;
         }
@@ -1357,10 +1390,10 @@ impl All {
             let c = (i % 3) as f32;
             let x = (w * c).round();
             let mut r = AppRow::new(cx, &a.app.id, &a.app.name, (w * (c + 1.0)).round() - x, &into)?;
-            r.at(cx, x, (i / 3) as f32 * z.p(42.0));
+            r.at(cx, x, (i / 3) as f32 * z.ar);
             self.drows.push(r);
         }
-        self.det.len(&cx.k, list.len().div_ceil(3) as f32 * z.p(42.0));
+        self.det.len(&cx.k, list.len().div_ceil(3) as f32 * z.ar);
         self.bars[1].sync(cx, &self.det);
         Ok(())
     }
@@ -1452,6 +1485,7 @@ impl RecPage {
                         n
                     }
                 };
+                n.wide(cx, w);
                 if !n.err {
                     n.sub(cx, &r.sub(true));
                 }
@@ -1539,19 +1573,19 @@ impl SetPage {
         back.at(cx, 0.0, ((z.hd - z.p(30.0)) / 2.0).round());
         Ok(SetPage { p, back, rows: vec![] })
     }
-    /// The first 14 settings, two columns of seven.
-    pub fn fill(&mut self, cx: &Cx, d: &Snapshot) -> Result<()> {
+    /// The first 14 settings and the menu's own icon size, two columns of eight.
+    pub fn fill(&mut self, cx: &Cx, d: &Snapshot, size: &rtbcore::startmenu::Set) -> Result<()> {
         let (k, z) = (&cx.k, &cx.z);
         let w = ((z.bw - z.gap) / 2.0).round();
-        let rh = z.gh / 7.0;
-        for (i, s) in d.sets.iter().take(14).enumerate() {
+        let rh = z.gh / 8.0;
+        for (i, s) in d.sets.iter().take(14).chain([size]).enumerate() {
             if let Some(r) = self.rows.get_mut(i).filter(|r| r.id == s.id) {
                 if let Some(n) = &mut r.knob {
                     n.set(cx, s.ctl, 200.0);
                 }
                 continue;
             }
-            let (c, r) = ((i / 7) as f32, i % 7);
+            let (c, r) = ((i / 8) as f32, i % 8);
             let y = z.hd + (rh * r as f32).round();
             let h = z.hd + (rh * (r + 1) as f32).round() - y;
             let x = c * (w + z.gap);
@@ -1563,7 +1597,10 @@ impl SetPage {
             let n = z.p(20.0);
             icon.place(z.p(14.0) + n / 2.0, ((h - n) / 2.0).round() + n / 2.0, n, How::Now);
             kids.InsertAtTop(&icon.visual())?;
-            let knob = Knob::new(cx, s.ctl, w - z.p(14.0), h, &kids)?;
+            let mut knob = Knob::new(cx, s.ctl, w - z.p(14.0), h, &kids)?;
+            if let Some(n) = knob.as_mut().filter(|_| s.id == size.id) {
+                n.in_px(cx);
+            }
             let lx = z.p(14.0) + n + z.p(13.0);
             let room = w - lx - z.p(14.0) - knob.as_ref().map(|k| k.width(cx) + z.p(13.0)).unwrap_or(0.0);
             let mut label = Label::new(k, cx.t.tx)?;

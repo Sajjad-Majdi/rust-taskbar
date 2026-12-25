@@ -1,6 +1,7 @@
 //! The approved page's colours and sizes. The colours are worked out in OKLCH from the accent; the sizes come in three
 //! steps (small, middle and large screens), times the monitor's scale.
 use super::Look;
+use rtbcore::startmenu::{ICON, icon_step};
 use crate::gfx::C;
 use crate::theme::{oklch, to_oklch};
 
@@ -117,10 +118,24 @@ pub struct Sz {
     pub w: f32,
     pub h: f32,
     pub pad: f32,
+    /// the chosen icon size (one of `ICONS`); what follows is as large as it says
+    pub step: u32,
+    /// a tile's width before the columns share what is there
+    nw: f32,
+    /// in a tile: the icon's top, and the gap under it
+    pub top: f32,
+    pub tg: f32,
+    /// the type of the names (not rounded)
+    pub nfs: f32,
+    /// the icon in a row of Recent
+    pub ri: f32,
+    /// a row of All apps and of a category, and its icon
+    pub ar: f32,
+    pub ai: f32,
     /// a tile of the favourites
     pub cw: f32,
     pub ch: f32,
-    /// its width before Recent beside it is made wider or narrower
+    /// the size's five columns: what they leave is Recent's width as it is made
     cw0: f32,
     /// the columns of the favourites
     pub cols: usize,
@@ -175,11 +190,37 @@ impl Sz {
         let (pad, cw, ch, hd, sh, ft) = (p(t[1]), p(t[2]), p(t[3]), p(t[9]), p(t[8]), p(t[10]));
         let w = p(t[0]);
         let by = pad + sh + p(12.0);
-        let (gh, fr) = (p(list), p(t[4]));
+        let gh = p(list);
         let bh = hd + gh;
-        let mut z = Sz { class, s, w, h: by + bh + p(14.0) + ft, pad, cw, ch, cw0: cw, cols: 5, rw: 0.0, fx: 0.0, fr, rows: ((gh + 1.0) / fr) as usize, ic: p(t[5]), gap: p(t[6]), sh, hd, ft, ib: p(t[12]), fs: t[7] * s, sfs: t[11] * s, bx: pad, by, bw: w - 2.0 * pad, bh, gh };
-        z.split(0.0);
+        let mut z = Sz { class, s, w, h: by + bh + p(14.0) + ft, pad, step: 0, nw: 0.0, top: 0.0, tg: 0.0, nfs: 0.0, ri: 0.0, ar: 0.0, ai: 0.0, cw, ch, cw0: cw, cols: 5, rw: 0.0, fx: 0.0, fr: 0.0, rows: 0, ic: 0.0, gap: p(t[6]), sh, hd, ft, ib: p(t[12]), fs: t[7] * s, sfs: t[11] * s, bx: pad, by, bw: w - 2.0 * pad, bh, gh };
+        z.icons(ICON);
         z
+    }
+    /// Everything inside the menu for icons of `step` units: the panel, the search field and the bottom row stay.
+    pub fn icons(&mut self, step: u32) {
+        let step = icon_step(step as u64);
+        // cell, names, row of Recent and its icon, row of All apps and its icon
+        let (cw, ch, fs, fr, ri, ar, ai) = match step {
+            24 => (72.0, 70.0, 11.0, 34.0, 20.0, 30.0, 18.0),
+            28 => (78.0, 75.0, 11.5, 37.0, 22.0, 33.0, 20.0),
+            32 => (84.0, 80.0, 12.0, 40.0, 24.0, 36.0, 22.0),
+            36 => (90.0, 86.0, 12.5, 43.0, 26.0, 38.0, 24.0),
+            40 => (96.0, 92.0, 12.5, 46.0, 28.0, 40.0, 26.0),
+            48 => (108.0, 102.0, 13.5, 51.0, 31.0, 44.0, 28.0),
+            56 => (118.0, 112.0, 14.0, 57.0, 36.0, 50.0, 34.0),
+            _ => (128.0, 122.0, 14.5, 64.0, 42.0, 56.0, 40.0),
+        };
+        self.step = step;
+        self.ic = self.p(step as f32);
+        (self.nw, self.ch, self.fr, self.ri, self.ar, self.ai) = (self.p(cw), self.p(ch), self.p(fr), self.p(ri), self.p(ar), self.p(ai));
+        (self.top, self.tg) = (self.p(9.0), self.p(6.0));
+        self.nfs = fs * self.s;
+        self.rows = ((self.gh + 1.0) / self.fr) as usize;
+        self.split(0.0);
+    }
+    /// Where a group's name stands in a tile of height `h`.
+    pub fn gname_y(&self, h: f32) -> f32 {
+        h - self.p(3.0) - (1.28 * self.nfs).round()
     }
     /// Recent gets `rw` pixels (0: what five columns leave), the favourites the rest, with as many columns as fit.
     pub fn split(&mut self, rw: f32) {
@@ -188,7 +229,7 @@ impl Sz {
         self.rw = rw.min((self.bw / 2.0).floor()).max(self.p(170.0)).round();
         self.fx = self.rw + self.gap;
         let w = self.bw - self.fx;
-        self.cols = ((w / (self.cw0 * 0.92)) as usize).clamp(3, 8);
+        self.cols = ((w / (self.nw * 0.94)) as usize).clamp(3, 8);
         self.cw = (w / self.cols as f32).floor();
     }
     /// The favourites' width.
@@ -221,17 +262,35 @@ mod tests {
                 for v in [z.w, z.h, z.pad, z.cw, z.ch, z.ic, z.rw, z.fx, z.by, z.bh] {
                     assert_eq!(v, v.round());
                 }
-                assert!(z.h <= h * s * 0.75 + 2.0 && z.cols == 5 && z.fx + z.gw() <= z.bw);
-                for (rw, cols) in [(1.0, 6), (9999.0, 3)] {
+                assert!(z.h <= h * s * 0.75 + 2.0 && (6..=7).contains(&z.cols) && z.fx + z.gw() <= z.bw);
+                for (rw, cols) in [(1.0, 7..=8), (9999.0, 3..=5)] {
                     let mut z = z;
                     z.split(rw);
-                    assert!(z.cols == cols && z.fx + z.gw() <= z.bw && z.rw >= 169.0 * s && z.rw <= z.bw / 2.0, "{z:?}");
+                    assert!(cols.contains(&z.cols) && z.fx + z.gw() <= z.bw && z.rw >= 169.0 * s && z.rw <= z.bw / 2.0, "{z:?}");
                 }
             }
         }
         // too small: it shrinks and still fits
         let z = Sz::new(800.0, 400.0, 1.0);
         assert!(z.w <= 776.0 && z.h <= 384.0, "{z:?}");
+    }
+
+    #[test]
+    fn every_icon_size_fits_on_whole_pixels() {
+        for s in [1.0f32, 1.25, 1.5, 2.0] {
+            let base = Sz::new(1920.0 * s, 1030.0 * s, s);
+            for step in rtbcore::startmenu::ICONS {
+                let mut z = base;
+                z.icons(step);
+                for v in [z.ic, z.cw, z.ch, z.fr, z.ri, z.ar, z.ai, z.top, z.tg, z.rw, z.fx] {
+                    assert_eq!(v, v.round());
+                }
+                assert_eq!((z.w, z.h, z.rw), (base.w, base.h, base.rw), "the panel and Recent stay");
+                assert!(z.nfs >= 11.0 * z.s && z.fx + z.gw() <= z.bw && z.top + z.ic + z.tg + 2.0 * (1.28 * z.nfs) <= z.ch + 1.0, "{step} {s}");
+            }
+        }
+        let z = Sz::new(1920.0, 1030.0, 1.0);
+        assert_eq!((z.ic, z.ch, z.fr, z.ri, z.cols, z.rows), (32.0, 80.0, 40.0, 24.0, 6, 12));
     }
 
     #[test]

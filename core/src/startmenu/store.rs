@@ -24,6 +24,8 @@ pub struct Store {
     pub moved: Vec<(String, Cat)>,
     pub all_cats: bool,
     pub split: f32,
+    /// the icons' size (0: the default)
+    pub icon: u32,
     pub cats: BTreeMap<String, Answer>,
     /// the table of known names the answers come from
     pub table: u32,
@@ -126,7 +128,7 @@ impl Store {
             })
             .collect();
         let mut rest = v.as_object().cloned().unwrap_or_default();
-        for k in ["v", "favs", "moved", "all_cats", "split", "cats", "table", "seen", "hidden", "names", "gone", "migrated"] {
+        for k in ["v", "favs", "moved", "all_cats", "split", "icon", "cats", "table", "seen", "hidden", "names", "gone", "migrated"] {
             rest.remove(k);
         }
         let times = |k: &str| map(k).into_iter().filter_map(|(k, x)| Some((k, x.as_u64()?))).collect();
@@ -135,6 +137,7 @@ impl Store {
             moved: v["moved"].as_array().into_iter().flatten().filter_map(|x| Some((x[0].as_str()?.to_string(), cats::from_key(x[1].as_str()?)?))).collect(),
             all_cats: v["all_cats"].as_bool().unwrap_or(false),
             split: v["split"].as_f64().filter(|w| (0.0..2000.0).contains(w)).unwrap_or(0.0) as f32,
+            icon: v["icon"].as_u64().filter(|v| *v > 0).map(super::icon_step).unwrap_or(0),
             cats: map("cats").into_iter().filter_map(|(k, x)| Some((k, Answer { cat: cats::from_key(x[0].as_str()?)?, step: x[1].as_u64()? as u8 }))).collect(),
             table: v["table"].as_u64().unwrap_or(0) as u32,
             seen: map("seen").into_iter().map(|(k, x)| (k, Seen { name: text(&x[0]), added: x[1].as_u64().unwrap_or(0) })).collect(),
@@ -158,6 +161,9 @@ impl Store {
             .collect();
         v.insert("v".into(), json!(1));
         v.insert("favs".into(), json!(favs));
+        if self.icon > 0 {
+            v.insert("icon".into(), json!(self.icon));
+        }
         v.insert("moved".into(), self.moved.iter().map(|(id, c)| json!([id, cats::key(*c)])).collect());
         v.insert("all_cats".into(), json!(self.all_cats));
         v.insert("split".into(), json!(self.split));
@@ -343,6 +349,15 @@ mod tests {
         // nonsense in parts never costs the rest
         let odd = Store::from_json(&json!({"favs": ["a", 5, {"apps": ["b", "c", 7]}], "moved": [["a", "nothing"], 3], "cats": {"a": "x"}, "seen": []}));
         assert_eq!((odd.favs.len(), odd.moved.len(), odd.cats.len()), (2, 0, 0));
+    }
+
+    #[test]
+    fn the_icon_size_is_kept_and_old_files_get_the_default() {
+        let size = |v: serde_json::Value| super::super::icon_step(Store::from_json(&v).icon as u64);
+        assert_eq!(size(json!({"favs": []})), 32);
+        assert_eq!(size(json!({"icon": 48})), 48);
+        assert_eq!(size(json!({"icon": 61})), 64);
+        assert_eq!(Store::from_json(&Store { icon: 56, ..Default::default() }.to_json()).icon, 56);
     }
 
     #[test]

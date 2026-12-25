@@ -514,7 +514,7 @@ impl Menu {
         self.s.home.tiles.iter().find_map(|t| {
             let p = t.plate.as_ref()?;
             let top = t.y + z.p(4.0);
-            if y < top || y >= top + t.h - z.ch + z.ic + z.p(11.0) {
+            if y < top || y >= top + z.gname_y(t.h) - z.p(6.0) {
                 return None;
             }
             let g = t.key[2..].parse().ok()?;

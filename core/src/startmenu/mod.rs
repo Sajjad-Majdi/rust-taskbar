@@ -116,9 +116,23 @@ pub struct Set {
     pub ctl: Ctl,
 }
 
+/// The icon sizes of the menu (at 100 % scale); everything inside it follows.
+pub const ICONS: [u32; 8] = [24, 28, 32, 36, 40, 48, 56, 64];
+pub const ICON: u32 = 32;
+
+/// The step nearest to `v`; 0 is the default.
+pub fn icon_step(v: u64) -> u32 {
+    if v == 0 {
+        return ICON;
+    }
+    ICONS.into_iter().min_by_key(|s| (*s as u64).abs_diff(v)).unwrap_or(ICON)
+}
+
 /// Everything the menu shows, finished. Cheap to clone (`Arc` it).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+    /// the icons' size inside the menu: one of `ICONS` (0: not chosen, `ICON`)
+    pub icon: u32,
     /// by name, as in All apps
     pub apps: Vec<Item>,
     pub favs: Vec<Fav>,
@@ -141,6 +155,8 @@ pub enum Act {
     AllCats(bool),
     /// the line between Recent and the favourites was moved
     Split(f32),
+    /// the size of the icons inside the menu (one of `ICONS`)
+    IconSize(u32),
     MoveCat { id: String, cat: Cat },
     /// undo of a move: the hand's choice as it was before
     UnmoveCat { id: String, before: Option<Cat> },

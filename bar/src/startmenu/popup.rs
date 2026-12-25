@@ -286,7 +286,6 @@ impl Popup {
 
 pub struct Tip {
     root: Node,
-    shade: Pic,
     plate: Shape,
     label: Label,
     pub on: bool,
@@ -297,19 +296,18 @@ impl Tip {
         let (k, z, t) = (&cx.k, &cx.z, &cx.t);
         let (mut root, c) = Node::group(k)?;
         into.InsertAtTop(&root.v)?;
-        let shade = Pic::new(k, Some(t.shade[0].2.a(1.0)))?;
         let plate = Shape::new(k, z.p(9.0), t.pop, Some((z.hair(), t.line)))?;
         let label = Label::new(k, t.tx)?;
-        for v in [&shade.n.v, &plate.n.v, &label.pic.n.v] {
+        for v in [&plate.n.v, &label.pic.n.v] {
             c.InsertAtTop(v)?;
         }
         root.go(k, P::O, 0.0, How::Now);
         root.go(k, P::Y, z.p(4.0), How::Now);
-        Ok(Tip { root, shade, plate, label, on: false })
+        Ok(Tip { root, plate, label, on: false })
     }
     /// `x`: its middle, `y`: its lower end; it stays between `lo` and `hi`.
     pub fn show(&mut self, cx: &Cx, s: &str, x: f32, y: f32, lo: f32, hi: f32) {
-        let (k, z, t) = (&cx.k, &cx.z, &cx.t);
+        let (k, z) = (&cx.k, &cx.z);
         let size = 12.5 * z.s;
         let mut st = Sty::new(size, 400, (1.4 * size).round());
         let most = z.p(340.0 - 22.0);
@@ -325,9 +323,6 @@ impl Tip {
         let (bw, bh) = (w + 2.0 * z.p(11.0), lines.unwrap_or(1) as f32 * st.lh + 2.0 * z.p(6.0));
         self.label.place(k, z.p(11.0), z.p(6.0), How::Now);
         self.plate.n.to_wh(k, bw, bh, How::Now);
-        let reach = shade_picture(cx, z.p(9.0), &[(6.0, 20.0, t.shade[0].2.a(0.3))], &mut self.shade);
-        let sprite = self.shade.sprite.clone();
-        shade_around(cx, &sprite, &mut self.shade, reach, R::new(0.0, 0.0, bw, bh), How::Now);
         let gap = z.p(8.0);
         let x = (x - bw / 2.0).min(hi - bw - gap).max(lo + gap).round();
         let y = (y - bh).round();
@@ -351,6 +346,5 @@ impl Tip {
         self.plate.fill.go(&cx.k, cx.t.pop, ms);
         self.plate.line(&cx.k, cx.t.line, ms);
         self.label.pic.color(&cx.k, cx.t.tx, ms);
-        self.shade.color(&cx.k, cx.t.shade[0].2.a(1.0), 0.0);
     }
 }

@@ -12,7 +12,7 @@ use super::when;
 use super::{Look, Place, Tell};
 use crate::gfx::{C, Dev, R};
 use rtbcore::startmenu::find::{FileHit, Kind, Row};
-use rtbcore::startmenu::{Act, CATS, Cat, Ctl, Fav, News, Recent, RecentKind, Snapshot};
+use rtbcore::startmenu::{Act, CATS, Cat, Ctl, Fav, ICON, ICONS, News, Recent, RecentKind, Set, Snapshot, icon_step};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -225,6 +225,18 @@ pub struct Menu {
     pub turned: Instant,
     /// the wheel over a slider, not yet a whole notch
     pub notch: f32,
+    /// the chosen icon size, its row on the settings page, and which saying of it is up
+    icon: u32,
+    size_set: Set,
+    size_said: u64,
+}
+
+/// The id of the icon size's row on the menu's own settings page.
+const SIZE: &str = "iconsize";
+
+/// Where its slider stands for a size.
+fn size_at(step: u32) -> f32 {
+    ICONS.iter().position(|s| *s == step).unwrap_or(2) as f32 / 7.0
 }
 
 pub fn clamp(v: f32, a: f32, b: f32) -> f32 {
@@ -319,6 +331,9 @@ impl Menu {
             opened_at: Instant::now(),
             turned: Instant::now(),
             notch: 0.0,
+            icon: ICON,
+            size_set: Set { id: SIZE, name: "Icon size", words: "start menu zoom اندازه آیکون", ctl: Ctl::Slider(size_at(ICON)) },
+            size_said: 0,
         };
         m.stand(place);
         m.s.home.p.show(&m.cx, true);
@@ -332,6 +347,7 @@ impl Menu {
         k.motion.set(false);
         self.cx.ic.clear();
         self.cx.z = sizes(&self.place);
+        self.cx.z.icons(self.icon);
         self.cx.z.split(self.split * self.cx.z.s);
         self.cx.ic.scale.set(self.cx.z.s);
         self.behind = if self.look.blur { behind(&self.cx, self.view_wnd, self.test_glass).ok() } else { None };
@@ -433,6 +449,7 @@ impl Menu {
                         self.favs = self.data.favs.clone();
                     }
                     self.cats = self.data.all_cats;
+                    self.apply_icons(icon_step(self.data.icon as u64));
                     self.split_to(self.data.split * self.cx.z.s);
                 }
                 self.fill_first();
@@ -440,7 +457,7 @@ impl Menu {
                     self.start_rest();
                 } else {
                     let (cx, d) = (self.cx.clone(), self.data.clone());
-                    let _ = self.s.set.fill(&cx, &d);
+                    let _ = self.s.set.fill(&cx, &d, &self.size_set);
                     if self.view == View::Rec {
                         let _ = self.s.rec.fill(&cx, &self.recent);
                     }
@@ -501,6 +518,67 @@ impl Menu {
             RecItem { key, r: r.clone(), when: w, day }
         };
         self.recent = self.data.recent.iter().map(list).collect();
+    }
+    /// Everything inside the menu at another icon size; what is there glides to it.
+    fn apply_icons(&mut self, step: u32) {
+        self.icon = step;
+        self.size_set.ctl = Ctl::Slider(size_at(step));
+        if step == self.cx.z.step {
+            return;
+        }
+        self.cx.z.icons(step);
+        self.cx.z.split(self.split * self.cx.z.s);
+        let (cx, d) = (self.cx.clone(), self.data.clone());
+        self.s.home.stand(&cx);
+        self.undo_buttons();
+        self.draw_favs(None);
+        self.draw_recent();
+        self.s.all.resize(&cx);
+        if self.steps >= 2 {
+            let _ = self.s.all.categories(&cx, &d, &self.late);
+        }
+        if self.steps >= 4 {
+            let _ = self.s.rec.fill(&cx, &self.recent);
+        }
+        if let Some(n) = self.s.set.rows.iter_mut().find(|r| r.id == SIZE).and_then(|r| r.knob.as_mut()) {
+            n.set(&cx, self.size_set.ctl, 200.0);
+        }
+    }
+    /// The person chose a size: what is under the pointer stays in view, a small label says it, the file keeps it.
+    pub fn set_icons(&mut self, step: u32) {
+        if step != self.cx.z.step {
+            self.hide_pop();
+            let held = self.hit(self.mouse.0, self.mouse.1).filter(|i| i.list.is_some()).map(|i| (i.key, i.r.y));
+            self.apply_icons(step);
+            if let Some((key, y)) = held
+                && let Some(i) = self.item(&key)
+                && let Some(l) = i.list
+            {
+                self.scroll_by(l, i.r.y - y);
+            }
+            self.after_change();
+            Arc::make_mut(&mut self.data).icon = step;
+            self.out.push(Out::Act(Act::IconSize(step)));
+        }
+        self.say_size();
+    }
+    /// `by` steps larger or smaller.
+    pub fn size_by(&mut self, by: i32) {
+        let at = ICONS.iter().position(|s| *s == self.icon).unwrap_or(2) as i32;
+        self.set_icons(ICONS[(at + by).clamp(0, ICONS.len() as i32 - 1) as usize]);
+    }
+    fn say_size(&mut self) {
+        let (cx, z) = (self.cx.clone(), self.cx.z);
+        let (lo, hi) = self.sides();
+        self.tip.show(&cx, &format!("Icon size {} px", self.icon), z.w / 2.0, z.h - z.ft - z.p(8.0), lo, hi);
+        self.size_said += 1;
+        let no = self.size_said;
+        self.later(1.1, move |m| {
+            if m.size_said == no {
+                let cx = m.cx.clone();
+                m.tip.hide(&cx)
+            }
+        });
     }
     /// Recent gets this many pixels (0: as it is made), the favourites the rest.
     pub fn split_to(&mut self, rw: f32) {
@@ -564,7 +642,7 @@ impl Menu {
                     self.steps = 2;
                 }
                 2 => {
-                    let _ = self.s.set.fill(&cx, &d);
+                    let _ = self.s.set.fill(&cx, &d, &self.size_set);
                     self.steps = 3;
                 }
                 3 => {
@@ -1193,7 +1271,8 @@ impl Menu {
                                 for x in &p.places {
                                     add(Key::Place(g, x.what.key().into()), R::new(r.x + p.x + x.x, r.y + p.y + x.y, x.w, x.h), l, 2, 1, 1);
                                 }
-                                add(Key::Name(g), R::new(r.x + z.p(4.0), r.b() - z.ch + z.ic + z.p(15.0), r.w - 2.0 * z.p(4.0), z.p(27.0)), l, 2, 1, 1);
+                                let y = r.y + z.gname_y(r.h) - z.p(3.0);
+                                add(Key::Name(g), R::new(r.x + z.p(4.0), y, r.w - 2.0 * z.p(4.0), r.b() - y), l, 2, 1, 1);
                             }
                             _ => add(Key::Tile(t.key.clone()), r, l, 2, 1, 1),
                         }
@@ -1233,7 +1312,7 @@ impl Menu {
                     0 => {
                         let (ox, oy) = off(List::All);
                         for r in &a.rows {
-                            add(Key::App(r.id.clone()), R::new(ox + r.x, oy + r.y, r.w, z.p(42.0)), Some(List::All), 9, 4, 2);
+                            add(Key::App(r.id.clone()), R::new(ox + r.x, oy + r.y, r.w, z.ar), Some(List::All), 9, 4, 2);
                         }
                     }
                     1 => {
@@ -1249,7 +1328,7 @@ impl Menu {
                     _ => {
                         let (ox, oy) = off(List::Det);
                         for r in &a.drows {
-                            add(Key::Det(r.id.clone()), R::new(ox + r.x, oy + r.y, r.w, z.p(42.0)), Some(List::Det), 11, 6, 4);
+                            add(Key::Det(r.id.clone()), R::new(ox + r.x, oy + r.y, r.w, z.ar), Some(List::Det), 11, 6, 4);
                         }
                     }
                 }
@@ -1623,7 +1702,7 @@ impl Menu {
             let Some(i) = m.item(&k) else { return };
             let (lo, hi) = m.sides();
             let cx = m.cx.clone();
-            m.tip.show(&cx, &words, i.r.cx(), i.r.y - m.cx.z.p(5.0), lo, hi);
+            m.tip.show(&cx, &words, i.r.cx(), i.r.y - m.cx.z.p(8.0), lo, hi);
         });
     }
 
@@ -1880,6 +1959,9 @@ impl Menu {
     // ---- settings
 
     fn set_of(&self, id: &str) -> Option<&rtbcore::startmenu::Set> {
+        if id == SIZE {
+            return Some(&self.size_set);
+        }
         self.data.sets.iter().find(|s| s.id == id)
     }
     fn put_set(&mut self, id: &'static str, c: Ctl) {
@@ -1912,6 +1994,9 @@ impl Menu {
     }
     pub fn slide(&mut self, id: &'static str, v: f32) {
         let v = clamp(v, 0.0, 1.0);
+        if id == SIZE {
+            return self.set_icons(ICONS[(v * 7.0).round() as usize]);
+        }
         if let Some(Ctl::Slider(old)) = self.set_of(id).map(|s| s.ctl)
             && old != v
         {
@@ -1921,6 +2006,9 @@ impl Menu {
     }
     /// One step of a slider by key or wheel.
     pub fn nudge(&mut self, id: &'static str, d: f32) {
+        if id == SIZE {
+            return self.size_by(if d > 0.0 { 1 } else { -1 });
+        }
         if let Some(Ctl::Slider(v)) = self.set_of(id).map(|s| s.ctl) {
             self.slide(id, ((v + d) * 20.0).round() / 20.0);
         }

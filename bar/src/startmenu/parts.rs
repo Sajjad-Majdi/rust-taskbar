@@ -5,7 +5,7 @@ use super::look::{Sz, Ton};
 use super::scene::*;
 use super::text::{Label, Sty};
 use crate::gfx::C;
-use rtbcore::startmenu::Ctl;
+use rtbcore::startmenu::{Ctl, ICONS};
 use std::rc::Rc;
 use windows::UI::Composition::{ContainerVisual, VisualCollection};
 use windows::core::{Interface, Result};
@@ -189,7 +189,7 @@ impl Plate {
         (self.x, self.y, self.w, self.h, self.grid) = (x, y, w, h, grid);
         self.shape.n.to_xy(k, x, y, how);
         self.shape.n.to_wh(k, w, h, how);
-        self.shape.radius(k, z.p(if grid.small { 13.0 } else { 18.0 }), if first { 0.0 } else { 320.0 });
+        self.shape.radius(k, if grid.small { (z.ic * 0.27).round() } else { z.p(14.0) }, if first { 0.0 } else { 320.0 });
         self.shape.fill.go(k, if grid.small { cx.t.fill2 } else { cx.t.fill }, 160.0);
         self.all.pivot(x + w / 2.0, y + h / 2.0);
         self.at.to_xy(k, x, y, how);
@@ -244,7 +244,7 @@ impl Plate {
             if !on {
                 return;
             }
-            let rad = cx.z.p(if self.grid.small { 13.0 } else { 18.0 });
+            let rad = if self.grid.small { (cx.z.ic * 0.27).round() } else { cx.z.p(14.0) };
             let Ok(mut l) = Shape::new(&cx.k, rad, cx.t.acc(0.18), Some((cx.z.p(2.0), cx.t.acc))) else { return };
             l.n.to_xy(&cx.k, self.x, self.y, How::Now);
             l.n.to_wh(&cx.k, self.w, self.h, How::Now);
@@ -253,7 +253,7 @@ impl Plate {
             self.lit = Some(l);
         }
         if let Some(l) = &mut self.lit {
-            l.radius(&cx.k, cx.z.p(if self.grid.small { 13.0 } else { 18.0 }), 0.0);
+            l.radius(&cx.k, if self.grid.small { (cx.z.ic * 0.27).round() } else { cx.z.p(14.0) }, 0.0);
             l.n.go(&cx.k, P::O, on as u8 as f32, ease(160.0));
         }
     }
@@ -313,7 +313,7 @@ impl Place {
             self.label.pic.n.go(k, P::O, 0.0, How::Now);
         } else {
             self.label.set(k, &text, &st, room);
-            self.label.place(k, ((self.w - room) / 2.0).round(), (top + pi + gap).round(), How::Now);
+            self.label.place(k, ((self.w - room) / 2.0).round(), (top + pi + gap).round(), how);
             self.label.pic.n.go(k, P::O, 1.0, ease(200.0).after(80.0));
         }
         match what {
@@ -376,9 +376,10 @@ impl Place {
     /// Icon, type, line, gap and the icon's top: as large as the place allows.
     fn inner(&self, cx: &Cx, g: Grid) -> (f32, f32, f32, f32, f32) {
         let z = &cx.z;
-        let (fs, gap) = (z.fs - 2.5 * z.s, 3.0 * z.s);
-        let lh = 1.25 * fs;
-        let pi = if g.small { self.w.round() } else { (self.h - gap - lh - 5.0 * z.s).min(self.w - 10.0 * z.s).clamp(28.0 * z.s, 36.0 * z.s).round() };
+        let (fs, gap) = ((z.nfs - z.s).max(11.0 * z.s), 2.0 * z.s);
+        let lh = 1.2 * fs;
+        let (least, most) = (24.0 * z.s, (0.9 * z.ic).max(24.0 * z.s));
+        let pi = if g.small { self.w.round() } else { (self.h - gap - lh - 2.0 * z.s).min(self.w - 8.0 * z.s).clamp(least, most).round() };
         (pi, fs, lh, gap, ((self.h - pi - gap - lh) / 2.0).round())
     }
 
@@ -489,7 +490,7 @@ impl Tile {
     /// The middle of its icon.
     fn mid(cx: &Cx) -> (f32, f32) {
         let z = &cx.z;
-        (((z.cw - z.ic) / 2.0).round() + z.ic / 2.0, z.p(11.0) + z.ic / 2.0)
+        (((z.cw - z.ic) / 2.0).round() + z.ic / 2.0, z.top + z.ic / 2.0)
     }
 
     pub fn set(&mut self, cx: &Cx, face: Face, w: f32, h: f32, how: How) -> Result<()> {
@@ -503,7 +504,10 @@ impl Tile {
         self.wrap.pivot(w / 2.0, h / 2.0);
         // (in steps, see `Place::set`)
         let room = |side: f32| ((w - side) / 8.0).floor() * 8.0;
-        let st = Sty::new(z.fs, 400, 1.28 * z.fs).center();
+        let st = Sty::new(z.nfs, 400, 1.28 * z.nfs).center();
+        // under the icon; the first time where it belongs, later it glides there
+        let under = z.top + z.ic + z.tg;
+        let named = if self.name.x == 0.0 { How::Now } else { how };
         match face {
             Face::App { id, name } => {
                 if self.icon.is_none() {
@@ -513,7 +517,7 @@ impl Tile {
                 }
                 let r = room(z.p(8.0));
                 self.name.set(k, name, &st.lines(2), r);
-                self.name.place(k, ((w - r) / 2.0).round(), z.p(11.0) + z.ic + z.p(7.0), How::Now);
+                self.name.place(k, ((w - r) / 2.0).round(), under, named);
                 self.look(cx, how);
             }
             Face::Add => {
@@ -528,13 +532,16 @@ impl Tile {
                 }
                 if let Some((s, i)) = &mut self.plus {
                     let (mx, my) = Self::mid(cx);
+                    s.n.to_wh(k, z.ic, z.ic, how);
+                    s.n.pivot(z.ic / 2.0, z.ic / 2.0);
+                    s.radius(k, (z.ic * 0.27).round(), 0.0);
                     s.n.to_xy(k, mx - z.ic / 2.0, my - z.ic / 2.0, how);
                     i.place(mx, my, z.ic * 0.44, how);
                 }
                 let r = room(z.p(8.0));
                 self.name.set(k, "Add", &st, r);
                 self.name.pic.color(k, cx.t.tx2, 0.0);
-                self.name.place(k, ((w - r) / 2.0).round(), z.p(11.0) + z.ic + z.p(7.0), How::Now);
+                self.name.place(k, ((w - r) / 2.0).round(), under, named);
             }
             Face::Group { name, grid, list } => {
                 if self.plate.is_none() {
@@ -558,8 +565,8 @@ impl Tile {
                 let r = room(z.p(20.0));
                 self.name.set(k, name, &st, r);
                 let first = self.name.x == 0.0;
-                let (nx, ny) = (((w - r) / 2.0).round(), h - z.ch + z.ic + z.p(15.0) + z.p(4.0));
-                self.name.place(k, nx, ny, if first { How::Now } else { how });
+                let (nx, ny) = (((w - r) / 2.0).round(), if grid.small { under } else { z.gname_y(h) });
+                self.name.place(k, nx, ny, named);
                 for (i, _) in [0, 1].iter().enumerate() {
                     let (x, y) = self.edge_at(cx, i == 0);
                     if let Some(e) = &mut self.edges {
@@ -574,13 +581,13 @@ impl Tile {
     /// The plate in a tile of this size.
     pub fn plate_at(cx: &Cx, small: bool, w: f32, h: f32) -> (f32, f32, f32, f32) {
         let z = &cx.z;
-        if small { (((w - z.ic) / 2.0).round(), z.p(11.0), z.ic, z.ic) } else { (z.p(4.0), z.p(4.0), w - 2.0 * z.p(4.0), h - z.ch + z.ic + z.p(11.0)) }
+        if small { (((w - z.ic) / 2.0).round(), z.top, z.ic, z.ic) } else { (z.p(4.0), z.p(4.0), w - 2.0 * z.p(4.0), z.gname_y(h) - z.p(6.0)) }
     }
     /// The bar on the left (or right) edge of a group.
     fn edge_at(&self, cx: &Cx, left: bool) -> (f32, f32) {
         let z = &cx.z;
         let small = self.plate.as_ref().is_none_or(|p| p.grid.small);
-        let y = z.p(4.0) + ((self.h - z.ch + z.ic + z.p(11.0)) / 2.0 - z.p(14.0)).round();
+        let y = z.p(4.0) + ((z.gname_y(self.h) - z.p(6.0)) / 2.0 - z.p(14.0)).round();
         (self.edge_x(cx, left, small) + z.p(5.5), y)
     }
     /// The 16 pixels where the edge can be pulled.
@@ -659,7 +666,7 @@ impl Tile {
             if !on || self.icon.is_none() {
                 return;
             }
-            let side = z.ic + 2.0 * z.p(13.0);
+            let side = z.ic + 2.0 * z.p(8.0);
             let Ok(mut r) = Shape::new(k, side * 0.3, cx.t.acc(0.18), Some((z.p(2.0), cx.t.acc))) else { return };
             let (mx, my) = Self::mid(cx);
             r.n.at(k, mx - side / 2.0, my - side / 2.0);
@@ -713,6 +720,7 @@ pub struct RecRow {
     pub y: f32,
     pub w: f32,
     base: (f32, f32, f32),
+    step: u32,
 }
 
 impl RecRow {
@@ -730,32 +738,42 @@ impl RecRow {
             Some(id) => app_icon(k, &cx.ic, id, false)?,
             None => Icon::new(k, &cx.ic, Pict::Sheet(sheet_of(name, folder)), false, None)?,
         };
-        let side = z.p(31.0);
-        let base = (z.p(12.0) + side / 2.0, ((z.fr - side) / 2.0).round() + side / 2.0, side);
+        let base = Self::base(cx);
         icon.place(base.0, base.1, base.2, How::Now);
         c.InsertAtTop(&icon.visual())?;
-        let mut r = RecRow { key: key.to_string(), root, rise, wrap, icon, name: Label::new(k, cx.t.tx)?, sub: Label::new(k, cx.t.tx2)?, fresh, err: false, x: 0.0, y: 0.0, w, base };
+        let mut r = RecRow { key: key.to_string(), root, rise, wrap, icon, name: Label::new(k, cx.t.tx)?, sub: Label::new(k, cx.t.tx2)?, fresh, err: false, x: 0.0, y: 0.0, w, base, step: z.step };
         c.InsertAtTop(&r.name.pic.sprite)?;
         c.InsertAtTop(&r.sub.pic.sprite)?;
         r.words(cx, name, sub);
         r.tint(cx, 0.0);
         Ok(r)
     }
+    /// The icon's middle and side.
+    fn base(cx: &Cx) -> (f32, f32, f32) {
+        let z = &cx.z;
+        (z.p(12.0) + z.ri / 2.0, ((z.fr - z.ri) / 2.0).round() + z.ri / 2.0, z.ri)
+    }
     fn words(&mut self, cx: &Cx, name: &str, sub: &str) {
         let (k, z) = (&cx.k, &cx.z);
-        let x = z.p(12.0) + z.p(31.0) + z.p(12.0);
+        let x = z.p(12.0) + z.ri + z.p(11.0);
         let room = ((self.w - x - z.p(8.0)) / 8.0).floor() * 8.0;
-        let (a, b) = (1.35 * z.fs, 1.35 * 0.9 * z.fs);
-        let top = (z.fr - a - b) / 2.0;
-        self.name.set(k, name, &Sty::new(z.fs, 400, a), room);
+        let small = (0.9 * z.nfs).max(10.5 * z.s);
+        let (a, b) = (1.3 * z.nfs, 1.3 * small);
+        let top = ((z.fr - a - b) / 2.0).round();
+        self.name.set(k, name, &Sty::new(z.nfs, 400, a), room);
         self.name.place(k, x, top, How::Now);
-        self.sub.set(k, sub, &Sty::new(z.fs * 0.9, 400, b), room);
+        self.sub.set(k, sub, &Sty::new(small, 400, b), room);
         self.sub.place(k, x, top + a, How::Now);
     }
     /// Another width (the line beside Recent is dragged). The words are only cut anew every few pixels.
     pub fn wide(&mut self, cx: &Cx, w: f32) {
-        if self.w == w {
+        if self.w == w && self.step == cx.z.step {
             return;
+        }
+        if self.step != cx.z.step {
+            self.step = cx.z.step;
+            self.base = Self::base(cx);
+            self.icon.place(self.base.0, self.base.1, self.base.2, TILE);
         }
         self.w = w;
         self.wrap.pivot(w / 2.0, cx.z.fr / 2.0);
@@ -843,21 +861,34 @@ impl AppRow {
         let icon = app_icon(k, &cx.ic, id, false)?;
         c.InsertAtTop(&icon.visual())?;
         let mut r = AppRow { id: id.to_string(), root, icon, name: Label::new(k, cx.t.tx)?, full: name.to_string(), star: None, kids: c, x: 0.0, y: 0.0, w, choose: false, fav: false };
-        r.root.pivot(w / 2.0, z.p(42.0) / 2.0);
-        r.icon.place(z.p(11.0) + z.p(26.0) / 2.0, z.p(42.0) / 2.0, z.p(26.0), How::Now);
+        r.root.pivot(w / 2.0, z.ar / 2.0);
+        r.icon.place(z.p(11.0) + z.ai / 2.0, z.ar / 2.0, z.ai, How::Now);
         r.kids.InsertAtTop(&r.name.pic.sprite)?;
         r.words(cx);
         Ok(r)
     }
     fn words(&mut self, cx: &Cx) {
         let z = &cx.z;
-        let x = z.p(11.0) + z.p(26.0) + z.p(11.0);
+        let x = z.p(11.0) + z.ai + z.p(11.0);
         let room = self.w - x - z.p(11.0) - if self.choose { z.p(29.0) } else { 0.0 };
         // (the page's rows have the line height of the letters themselves)
-        let lh = (1.33 * z.fs).round();
+        let lh = (1.33 * z.nfs).round();
         let full = self.full.clone();
-        self.name.set(&cx.k, &full, &Sty::new(z.fs, 400, lh), room);
-        self.name.place(&cx.k, x, ((z.p(42.0) - lh) / 2.0).round(), How::Now);
+        self.name.set(&cx.k, &full, &Sty::new(z.nfs, 400, lh), room);
+        self.name.place(&cx.k, x, ((z.ar - lh) / 2.0).round(), How::Now);
+    }
+    /// Another icon size: it glides to its new place and size.
+    pub fn resize(&mut self, cx: &Cx, x: f32, y: f32, w: f32) {
+        let z = &cx.z;
+        (self.x, self.y, self.w) = (x, y, w);
+        self.root.to_xy(&cx.k, x, y, TILE);
+        self.root.pivot(w / 2.0, z.ar / 2.0);
+        self.icon.place(z.p(11.0) + z.ai / 2.0, z.ar / 2.0, z.ai, TILE);
+        if let Some(s) = &self.star {
+            let at = w - z.p(11.0) - z.p(18.0) / 2.0;
+            s.place(at + if self.choose { 0.0 } else { z.p(9.0) }, z.ar / 2.0, z.p(18.0), How::Now);
+        }
+        self.words(cx);
     }
     pub fn at(&mut self, cx: &Cx, x: f32, y: f32) {
         (self.x, self.y) = (x, y);
@@ -888,7 +919,7 @@ impl AppRow {
             s.change(if fav { Pict::Sign("starf") } else { Pict::SignW("star", 15) });
             s.ink(if fav { cx.t.acc } else { cx.t.tx2 }, 150.0);
             let x = self.w - z.p(11.0) - z.p(18.0) / 2.0;
-            s.place(x + if on { 0.0 } else { z.p(9.0) }, z.p(42.0) / 2.0, z.p(18.0), if first { How::Now } else { ease(220.0) });
+            s.place(x + if on { 0.0 } else { z.p(9.0) }, z.ar / 2.0, z.p(18.0), if first { How::Now } else { ease(220.0) });
             s.fade(on as u8 as f32, ease(160.0));
         }
         self.words(cx);
@@ -902,7 +933,7 @@ impl AppRow {
     }
     pub fn hover(&mut self, cx: &Cx, on: bool) {
         let z = &cx.z;
-        self.icon.place(z.p(11.0) + z.p(26.0) / 2.0, z.p(42.0) / 2.0, z.p(26.0) * if on { 1.12 } else { 1.0 }, bez(240.0, 0.3, 1.5, 0.5, 1.0));
+        self.icon.place(z.p(11.0) + z.ai / 2.0, z.ar / 2.0, z.ai * if on { 1.12 } else { 1.0 }, bez(240.0, 0.3, 1.5, 0.5, 1.0));
     }
     pub fn press(&mut self, cx: &Cx, on: bool) {
         self.root.go(&cx.k, P::S, if on { 0.955 } else { 1.0 }, if on { PRESS } else { LETGO });
@@ -1030,7 +1061,7 @@ impl Btn {
 
 pub enum Knob {
     Switch { root: Node, plate: Shape, dot: Shape, on: bool, down: bool },
-    Slider { root: Node, all: Shape, part: Shape, dot: Shape, halo: Shape, num: Label, v: f32, hot: u8 },
+    Slider { root: Node, all: Shape, part: Shape, dot: Shape, halo: Shape, num: Label, v: f32, hot: u8, px: bool },
     Page(Icon, f32, f32),
 }
 
@@ -1082,7 +1113,7 @@ impl Knob {
                 c.InsertAtTop(&num.pic.sprite)?;
                 let mut root = root;
                 root.at(k, right - w, ((h - z.p(32.0)) / 2.0).round());
-                let mut s = Knob::Slider { root, all, part, dot, halo, num, v, hot: 0 };
+                let mut s = Knob::Slider { root, all, part, dot, halo, num, v, hot: 0, px: false };
                 s.show(cx, 0.0);
                 s
             }
@@ -1102,7 +1133,7 @@ impl Knob {
         let z = &cx.z;
         match self {
             Knob::Switch { .. } => z.p(40.0),
-            Knob::Slider { .. } => z.p(150.0) + z.p(13.0) + (2.6 * z.fs).round(),
+            Knob::Slider { px, .. } => z.p(150.0) + z.p(13.0) + (if *px { 3.4 } else { 2.6 } * z.fs).round(),
             Knob::Page(..) => z.p(15.0),
         }
     }
@@ -1132,7 +1163,7 @@ impl Knob {
                 dot.n.go(k, P::X, z.p(x), h(POP));
                 dot.n.go(k, P::W, z.p(if *down { 16.0 } else { 12.0 }), h(ease(120.0)));
             }
-            Knob::Slider { part, dot, halo, num, v, hot, .. } => {
+            Knob::Slider { part, dot, halo, num, v, hot, px, .. } => {
                 let (w, d) = (z.p(150.0), z.p(18.0));
                 // under the hand it follows at once
                 let how = if still || *hot == 2 { How::Now } else { ease(100.0) };
@@ -1146,15 +1177,26 @@ impl Knob {
                 let how = if still { How::Now } else { bez(200.0, 0.3, 1.6, 0.5, 1.0) };
                 dot.n.go(k, P::S, s, how);
                 halo.n.go(k, P::S, s, how);
-                let nw = (2.6 * z.fs).round();
+                let nw = (if *px { 3.4 } else { 2.6 } * z.fs).round();
                 let lh = (1.33 * z.fs).round();
                 let mut st = Sty::new(z.fs, 400, lh).right();
                 st.tab = true;
-                num.set(k, &format!("{}", (*v * 100.0).round() as i32), &st, nw);
+                let words = match *px {
+                    true => format!("{} px", ICONS[((*v * 7.0).round() as usize).min(7)]),
+                    false => format!("{}", (*v * 100.0).round() as i32),
+                };
+                num.set(k, &words, &st, nw);
                 num.place(k, -z.p(13.0) - nw, ((z.p(32.0) - lh) / 2.0).round(), How::Now);
             }
             Knob::Page(..) => {}
         }
+    }
+    /// This slider chooses the icon size: it says pixels, not percent.
+    pub fn in_px(&mut self, cx: &Cx) {
+        if let Knob::Slider { px, .. } = self {
+            *px = true;
+        }
+        self.show(cx, 0.0);
     }
     /// The slider: 0 at rest, 1 under the mouse, 2 held.
     pub fn hot(&mut self, cx: &Cx, h: u8) {
