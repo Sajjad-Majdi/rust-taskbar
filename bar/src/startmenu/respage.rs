@@ -253,7 +253,7 @@ pub fn file_pict(h: &FileHit) -> Pict {
 }
 
 /// The folder, as long as it fits: its drive always, then its end ("D:\…\Thesis\Figures").
-fn dir_words(k: &Kit, dir: &str, st: &Sty, room: f32) -> String {
+pub fn dir_words(k: &Kit, dir: &str, st: &Sty, room: f32) -> String {
     if super::text::width(k, dir, st) <= room {
         return dir.to_string();
     }

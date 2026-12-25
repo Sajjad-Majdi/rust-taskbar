@@ -2250,7 +2250,9 @@ impl Menu {
             Row::Window { hwnd, title, marks, .. } => ResFace { sub: Some("Open window".into()), hint: Some(("Switch to", "ret")), ..face(format!("w:{hwnd}"), Pict::App(self.window_pict(*hwnd)), title.clone(), marks) },
             Row::File { hit, marks } => {
                 let w = when::say(hit.when, now, off).0;
-                let dir = hit.dir().to_string();
+                let z = &self.cx.z;
+                let small = super::text::Sty::new(0.9 * z.fs, 400, (1.33 * 0.9 * z.fs).round());
+                let dir = respage::dir_words(&self.cx.k, hit.dir(), &small, z.bw * 0.32);
                 let sub = match (dir.is_empty(), w.is_empty()) {
                     (_, true) => dir,
                     (true, _) => w,
@@ -2308,7 +2310,9 @@ impl Menu {
         let none = nothing.then_some(if t.is_empty() { "Nothing here" } else { "Nothing on this PC matches" });
         self.said = t;
         self.s.res.chips.pick(&cx, kind, bez(260.0, 0.2, 1.0, 0.35, 1.0));
-        if mine && self.files.done {
+        if mine && !self.files.done {
+            self.s.res.chips.count(&cx, None);
+        } else if mine {
             let n = f.count + self.files.total;
             self.s.res.chips.count(&cx, (!self.said.is_empty() || !kind.files() || !matches!(kind, Kind::All | Kind::File)).then_some(n));
         }
