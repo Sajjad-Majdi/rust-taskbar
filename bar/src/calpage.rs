@@ -5,7 +5,7 @@
 use crate::gfx::*;
 use crate::model::Model;
 use crate::theme::Theme;
-use crate::ui::{Hit, glass, g};
+use crate::ui::{Hit, float_glass, g};
 use rtbcore::calendar as cal;
 use rtbcore::datetime;
 
@@ -62,7 +62,7 @@ pub fn draw_calendar(cv: &Canvas, t: &Theme, m: &Model, anchor: R, w: f32, h: f3
     let (px, py) = crate::ui::to_wall(px, py, pw, ph, m.pop_isl, w, h, m.pop_edge, s);
     let py = py.clamp(8.0 * s, (h - ph - 8.0 * s).max(8.0 * s)).round();
     let panel = R::new(px, py, pw, ph);
-    glass(cv, t, panel, 20.0 * s, s, None, true, m.cfg.blur);
+    float_glass(cv, t, panel, 20.0 * s, s, None, m.cfg.blur);
     let mut hits = vec![];
     let ix = panel.x + pad;
     let hov = |hh: Hit| hover == Some(hh);

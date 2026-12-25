@@ -421,68 +421,15 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Two-stage physically-grounded drop shadow under a rounded shape:
-    /// 1) Wide soft ambient penumbra for floating lift off the wallpaper/desktop.
-    /// 2) Tight crisp contact umbra hugging the lower edge for unmistakable physical elevation.
-    pub fn shadow(&self, r: R, rad: f32, dy: f32, spread: f32, alpha: f32) {
-        if alpha <= 0.0 {
-            return;
-        }
-        // Stage 1: wide soft ambient shadow
-        let n = 16;
-        for i in (0..n).rev() {
-            let t = (i + 1) as f32 / n as f32;
-            let e = spread * t;
-            let rr = R::new(r.x - e * 0.92, r.y - e * 0.32 + dy, r.w + e * 1.84, r.h + e * 1.15);
-            let falloff = (1.0 - t) * (1.0 - t);
-            self.fill_round(rr, rad + e * 0.85, C(0.01, 0.02, 0.05, alpha * 0.36 * 2.8 / n as f32 * falloff));
-        }
-        // Stage 2: tight crisp contact shadow hugging the bottom edge
-        let cn = 8;
-        let cspread = (spread * 0.28).clamp(3.0, 8.0);
-        let cdy = (dy * 0.45).max(1.5);
-        for i in (0..cn).rev() {
-            let t = (i + 1) as f32 / cn as f32;
-            let e = cspread * t;
-            let rr = R::new(r.x - e * 0.55, r.y + cdy, r.w + e * 1.10, r.h + e * 0.65);
-            let falloff = (1.0 - t) * (1.0 - t);
-            self.fill_round(rr, rad + e * 0.5, C(0.0, 0.01, 0.03, alpha * 0.46 * 2.4 / cn as f32 * falloff));
-        }
-    }
-
-    /// The shadow of a rounded shape, drawn only outside it: under see-through glass nothing of it shows (a shadow
-    /// drawn under the glass made a dark middle and a light rim, Sajjad 2026-11-28).
-    pub fn shadow_outside(&self, r: R, rad: f32, dy: f32, spread: f32, alpha: f32) {
-        if self.rec(10, r, &[rad, dy, spread, alpha], &[], "") {
-            return;
-        }
-        // no shadow asked for (a live window draws its glass only; the shade window draws the shadows)
-        if alpha <= 0.0 {
-            return;
-        }
-        unsafe {
-            let big = R::new(r.x - spread * 3.0, r.y - spread * 3.0, r.w + spread * 6.0, r.h + spread * 6.0);
-            let Ok(outer) = self.dev.d2.CreateRectangleGeometry(&big.d2()) else { return };
-            let Ok(inner) = self.dev.d2.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }) else { return };
-            let Ok(path) = self.dev.d2.CreatePathGeometry() else { return };
-            let Ok(sink) = path.Open() else { return };
-            if outer.CombineWithGeometry(&inner, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink).is_err() || sink.Close().is_err() {
-                return;
-            }
-            let mut params = D2D1_LAYER_PARAMETERS {
-                contentBounds: big.d2(),
-                geometricMask: std::mem::ManuallyDrop::new(Some(path.cast().unwrap())),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
-                opacityBrush: std::mem::ManuallyDrop::new(None),
-                layerOptions: D2D1_LAYER_OPTIONS_NONE,
-            };
-            let rt: &ID2D1RenderTarget = &self.dc;
-            rt.PushLayer(&params, None);
-            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
-            self.shadow(r, rad, dy, spread, alpha);
-            rt.PopLayer();
+    /// The soft shadow of a window that floats above others: outside `r` only, darkest at its edge and lower down, and
+    /// nothing at all from `reach` pixels on. One line per pixel, so it has no steps.
+    pub fn soft_shadow(&self, r: R, rad: f32, reach: f32, alpha: f32) {
+        let n = reach.floor().max(0.0) as i32;
+        for i in 0..n {
+            let d = i as f32 + 1.0;
+            let a = alpha * (1.0 - (d - 0.5) / n as f32).powi(2);
+            let c = |k: f32| C(0.01, 0.02, 0.05, a * k);
+            self.stroke_round_vgrad_stops(r.inset(-d, -d), rad + d, &[(0.0, c(0.35)), (0.5, c(0.7)), (1.0, c(1.0))], 1.0);
         }
     }
 
@@ -891,7 +838,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// The soft shadow of an icon's own shape (its alpha), `dy` below it: the bar's app icons sit on the glass.
+    /// The soft shadow of an icon's own shape (its alpha), `dy` below it: for the Start menu's icons.
     pub fn bitmap_shadow(&self, bmp: &ID2D1Bitmap, r: R, blur: f32, dy: f32, alpha: f32) {
         if self.rec_bmp(52, bmp, r, &[blur, dy, alpha]) {
             return;

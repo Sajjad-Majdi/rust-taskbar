@@ -1002,7 +1002,6 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         match bmp {
             _ if !on_icon => {}
             Some(b) => {
-                cv.bitmap_shadow(&b, ir, 1.6 * s * (ir.w / (ICON * s)).max(1.0), 1.5 * s * (ir.w / (ICON * s)).max(1.0), if t.dark { 0.55 } else { 0.32 });
                 cv.bitmap(&b, ir, 1.0);
             }
             None => {
@@ -1152,8 +1151,7 @@ pub(crate) fn draw_dock_progress(cv: &Canvas, t: &Theme, wb: &rtbcore::tray::Win
     cv.fill_round(R::new(track.x, track.y, (track.w * frac).max(bh), bh), bh / 2.0, col);
 }
 
-/// An island's glass; in the full bar a flat band: no corners, no shadow, no side edges (the islands meet
-/// there), only the sculpted top highlight and subtle depth shading.
+/// An island's glass; in the full bar a flat band: no corners, and its edge only on the side toward the screen.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32, s: f32, backdrop: Option<&ID2D1Image>, blur: bool) {
     if !lay.flat {
@@ -1166,44 +1164,22 @@ pub(crate) fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32,
         cv.unclip();
     }
     cv.fill(r, if blur { t.glass } else { t.solid });
-    let top_edge = lay.edge[APPS] == Edge::Top;
-    let sw = 1.0_f32.max(s.floor());
-    if t.dark {
-        cv.fill_round_vgrad_stops(r, 0.0, &[
-            (0.0, t.sheen.a((t.sheen.3 * 1.15).min(0.22))),
-            (0.22, t.sheen.a(t.sheen.3 * 0.35)),
-            (0.55, C(1.0, 1.0, 1.0, 0.0)),
-            (1.0, t.sink.a(0.20)),
-        ]);
-        if top_edge {
-            cv.fill(R::new(r.x, r.b() - sw, r.w, sw), C(0.01, 0.02, 0.05, 0.45));
-            cv.fill(R::new(r.x, r.b() - 2.0 * sw, r.w, sw), t.edge_top);
-        } else {
-            cv.fill(R::new(r.x, r.y, r.w, sw), C(0.01, 0.02, 0.05, 0.45));
-            cv.fill(R::new(r.x, r.y + sw, r.w, sw), t.edge_top);
-        }
+    cv.fill_round_vgrad_stops(r, 0.0, &inner_light(t));
+    if lay.edge[APPS] == Edge::Top {
+        cv.fill(R::new(r.x, r.b() - 1.0, r.w, 1.0), if t.dark { t.edge[1] } else { t.edge[2] });
     } else {
-        cv.fill_round_vgrad_stops(r, 0.0, &[
-            (0.0, t.sheen),
-            (0.28, t.sheen.a(t.sheen.3 * 0.25)),
-            (0.60, C(1.0, 1.0, 1.0, 0.0)),
-            (1.0, C(0.06, 0.12, 0.22, 0.06)),
-        ]);
-        if top_edge {
-            cv.fill(R::new(r.x, r.b() - sw, r.w, sw), C(0.06, 0.12, 0.22, 0.16));
-            cv.fill(R::new(r.x, r.b() - 2.0 * sw, r.w, sw), C(1.0, 1.0, 1.0, 0.85));
-        } else {
-            cv.fill(R::new(r.x, r.y, r.w, sw), C(0.06, 0.12, 0.22, 0.16));
-            cv.fill(R::new(r.x, r.y + sw, r.w, sw), C(1.0, 1.0, 1.0, 0.85));
-        }
+        cv.fill(R::new(r.x, r.y, r.w, 1.0), t.edge[0]);
     }
 }
 
-/// Sculpted elevated liquid glass: layered physical shadow (tight contact umbra + soft ambient), blurred backdrop,
-/// tinted surface with directional convex lighting (overhead sheen + subtle bottom grounding), dark outer defining
-/// contour, and crisp inner top-lit specular bevel.
-pub fn glass(cv: &Canvas, t: &Theme, r: R, rad: f32, s: f32, backdrop: Option<&ID2D1Image>, strong: bool, blur: bool) {
-    cv.shadow_outside(r, rad, 4.0 * s, 22.0 * s, t.glass_shadow);
+/// The soft light inside the glass: from its top edge to nothing at 45 % of its height.
+fn inner_light(t: &Theme) -> [(f32, C); 4] {
+    [(0.0, t.sheen), (0.2, t.sheen.a(t.sheen.3 * 0.36)), (0.45, t.sheen.a(0.0)), (1.0, t.sheen.a(0.0))]
+}
+
+/// One clean piece of glass: the blurred screen behind it, its tint, a soft light inside from above, and an edge of
+/// one pixel inside the shape that catches the light. Nothing is drawn outside it.
+pub fn glass(cv: &Canvas, t: &Theme, r: R, rad: f32, _s: f32, backdrop: Option<&ID2D1Image>, strong: bool, blur: bool) {
     // Transparency Off: a solid surface, nothing of the screen behind
     if let Some(img) = backdrop.filter(|_| blur) {
         if cv.clip_round(r, rad) {
@@ -1211,57 +1187,19 @@ pub fn glass(cv: &Canvas, t: &Theme, r: R, rad: f32, s: f32, backdrop: Option<&I
             cv.pop_layer();
         }
     }
-    let tint = if !blur { t.solid } else if strong { t.glass_strong } else { t.glass };
-    cv.fill_round(r, rad, tint);
-    let sw = 1.0_f32.max(s.floor());
-    let inner = r.inset(sw, sw);
-    let irad = (rad - sw).max(0.0);
-    if t.dark {
-        // overhead light wash fading smoothly into subtle grounded lower depth (convex tactile volume)
-        let top_sheen = (t.sheen.3 * 1.25).clamp(0.06, 0.22);
-        cv.fill_round_vgrad_stops(r, rad, &[
-            (0.0, C(1.0, 1.0, 1.0, top_sheen)),
-            (0.18, C(1.0, 1.0, 1.0, top_sheen * 0.34)),
-            (0.52, C(1.0, 1.0, 1.0, 0.0)),
-            (0.78, t.sink.a(0.08)),
-            (1.0, t.sink.a(0.26)),
-        ]);
-        // inner 1px specular bevel: bright overhead catch-light fading into a subtle dark lower undercut
-        cv.stroke_round_vgrad_stops(inner, irad, &[
-            (0.0, C(1.0, 1.0, 1.0, 0.34)),
-            (0.14, C(1.0, 1.0, 1.0, 0.15)),
-            (0.46, C(1.0, 1.0, 1.0, 0.045)),
-            (0.84, C(0.0, 0.0, 0.0, 0.14)),
-            (1.0, C(0.0, 0.0, 0.0, 0.30)),
-        ], sw);
-        // outer 1px defining contour: separates the elevated pill cleanly from any wallpaper and feeds into the contact shadow
-        cv.stroke_round_vgrad_stops(r, rad, &[
-            (0.0, C(0.01, 0.02, 0.05, 0.28)),
-            (0.50, C(0.01, 0.02, 0.05, 0.44)),
-            (1.0, C(0.01, 0.02, 0.05, 0.68)),
-        ], sw);
-    } else {
-        let top_sheen = (t.sheen.3 * 1.12).clamp(0.22, 0.56);
-        cv.fill_round_vgrad_stops(r, rad, &[
-            (0.0, C(1.0, 1.0, 1.0, top_sheen)),
-            (0.24, C(1.0, 1.0, 1.0, top_sheen * 0.28)),
-            (0.60, C(1.0, 1.0, 1.0, 0.0)),
-            (1.0, C(0.06, 0.12, 0.22, 0.075)),
-        ]);
-        // luminous inner white top rim
-        cv.stroke_round_vgrad_stops(inner, irad, &[
-            (0.0, C(1.0, 1.0, 1.0, 0.96)),
-            (0.20, C(1.0, 1.0, 1.0, 0.52)),
-            (0.58, C(1.0, 1.0, 1.0, 0.12)),
-            (1.0, C(0.06, 0.12, 0.22, 0.08)),
-        ], sw);
-        // crisp outer slate defining edge
-        cv.stroke_round_vgrad_stops(r, rad, &[
-            (0.0, C(0.06, 0.12, 0.22, 0.12)),
-            (0.50, C(0.06, 0.12, 0.22, 0.18)),
-            (1.0, C(0.06, 0.12, 0.22, 0.30)),
-        ], sw);
-    }
+    cv.fill_round(r, rad, if !blur { t.solid } else if strong { t.glass_strong } else { t.glass });
+    cv.fill_round_vgrad_stops(r, rad, &inner_light(t));
+    let [top, mid, low] = t.edge;
+    cv.stroke_round_vgrad_stops(r, rad, &[(0.0, top), (0.5, mid), (1.0, low)], 1.0);
+}
+
+/// How far the shadow of a floating glass goes (its window is as much bigger on each side; the bar is 10 away).
+pub const FLOAT_SHADOW: f32 = 9.0;
+
+/// The glass of a window that floats above other windows (a panel, a menu): the same, on a very soft shadow.
+pub fn float_glass(cv: &Canvas, t: &Theme, r: R, rad: f32, s: f32, backdrop: Option<&ID2D1Image>, blur: bool) {
+    cv.soft_shadow(r, rad, FLOAT_SHADOW * s, if t.dark { 0.26 } else { 0.13 });
+    glass(cv, t, r, rad, s, backdrop, true, blur);
 }
 
 /// Bitmaps for icons, per canvas.
@@ -1497,8 +1435,6 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             match bmp {
                 _ if !on_icon => {}
                 Some(b) => {
-                    // a soft shadow of the icon's own shape lifts it off the glass
-                    cv.bitmap_shadow(&b, ir, 1.6 * s, 1.5 * s, if t.dark { 0.55 } else { 0.32 });
                     cv.bitmap(&b, ir, 1.0);
                 }
                 None => {
@@ -2626,7 +2562,7 @@ fn draw_qtile(cv: &Canvas, t: &Theme, m: &mut Model, tl: &Tile, r0: R, hk: f32, 
 fn draw_qtile_lifted(cv: &Canvas, t: &Theme, m: &mut Model, tl: &Tile, r: R, lift: f32, s: f32) {
     let r = r.inset(-r.w * 0.04 * lift, -r.h * 0.04 * lift);
     if lift > 0.01 {
-        cv.shadow(r, 12.0 * s, 6.0 * s * lift, 16.0 * s, 0.34 * lift);
+        cv.soft_shadow(r, 12.0 * s, 14.0 * s, 0.30 * lift);
     }
     draw_qtile(cv, t, m, tl, r, 0.0, 0.0, 0.0, s);
 }
@@ -2636,7 +2572,7 @@ fn draw_qtile_lifted(cv: &Canvas, t: &Theme, m: &mut Model, tl: &Tile, r: R, lif
 /// size and flashed).
 pub fn draw_quick(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, anchor: R, s: f32, backdrop: Option<&ID2D1Image>) -> QuickLayout {
     let panel = quick_rect(m, anchor, s);
-    glass(cv, t, panel, 20.0 * s, s, backdrop, true, m.cfg.blur);
+    float_glass(cv, t, panel, 20.0 * s, s, backdrop, m.cfg.blur);
     let k = m.qpage_t0.map(|t0| (t0.elapsed().as_secs_f32() / QPAGE_S).min(1.0)).unwrap_or(1.0);
     let e = 1.0 - (1.0 - k).powi(3);
     let (cur, prev) = (m.qpage, m.qpage_prev);
@@ -3161,7 +3097,7 @@ pub fn draw_menu(cv: &Canvas, t: &Theme, m: &Model, rows: &[(String, u32, MenuAc
     let (px, py) = pop_place(anchor, pw, ph, w, if m.scr_h > 0.0 { m.scr_h } else { 1e5 }, 12.0 * s, m.pop_edge, false, s);
     let (px, py) = to_wall(px, py, pw, ph, m.pop_isl, w, if m.scr_h > 0.0 { m.scr_h } else { 1e5 }, m.pop_edge, s);
     let panel = R::new(px, py, pw, ph);
-    glass(cv, t, panel, 16.0 * s, s, None, true, m.cfg.blur);
+    float_glass(cv, t, panel, 16.0 * s, s, None, m.cfg.blur);
     let mut hits = vec![];
     let mut y = py + pad;
     for (i, (label, gl, act)) in rows.iter().enumerate() {
