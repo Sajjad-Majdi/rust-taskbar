@@ -250,7 +250,7 @@ fn a_real_look() {
         println!("  settings: {:?}", d.sets.iter().filter(|x| sets::live().any(|l| l == x.id)).map(|x| (x.id, matches!(x.ctl, Ctl::Page))).collect::<Vec<_>>());
         let t = Instant::now();
         for q in ["c", "visual", "win", "telegarm", "zzzz"] {
-            find::find(&d, q, None, &[], false);
+            find::find(&d, &[], q, find::Kind::All);
         }
         println!("  find: {:.3} ms each", ms(t) / 5.0);
         drop(s);
