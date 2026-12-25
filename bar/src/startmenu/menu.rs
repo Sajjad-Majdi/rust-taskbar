@@ -264,7 +264,7 @@ pub fn clamp(v: f32, a: f32, b: f32) -> f32 {
 }
 
 impl Menu {
-    pub fn new(dev: &'static Dev, look: Look, place: Place, target: DesktopWindowTarget, view_wnd: windows::Win32::Foundation::HWND, load: Load, wake: impl Fn() + Send + 'static, test_glass: Option<C>) -> Result<Menu> {
+    pub fn new(dev: &'static Dev, look: Look, place: Place, target: DesktopWindowTarget, view_wnd: windows::Win32::Foundation::HWND, load: Load, wake: impl Fn() + Send + Sync + 'static, test_glass: Option<C>) -> Result<Menu> {
         let k = Kit::new(dev)?;
         super::text::sharp(&k);
         let ic = Icons::new(&k, load, wake);
@@ -2273,7 +2273,7 @@ impl Menu {
         let mut rows = f.rows;
         let top = kind == Kind::All && !t.is_empty();
         // a file whose name begins so goes before an app that only sounds like it
-        self.lead = top && f.weak && total > 0 && !self.is_late && self.files.rows.contains_key(&0) && (rows.is_empty() || mine && self.files.fit <= 1);
+        self.lead = top && total > 0 && self.files.rows.contains_key(&0) && (rows.is_empty() || f.weak && mine && !self.is_late && self.files.fit <= 1);
         if self.lead
             && let Some(h) = self.files.rows.get(&0)
         {

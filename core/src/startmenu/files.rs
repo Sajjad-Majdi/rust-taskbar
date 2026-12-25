@@ -193,6 +193,8 @@ pub struct Finder {
     no: u64,
     tiers: Vec<Tier>,
     note: &'static str,
+    /// the last text and how many files it found
+    last: (String, usize),
 }
 
 const NOT_THERE: &str = "Everything is not running. These files come from Windows' own index.";
@@ -202,13 +204,47 @@ impl Finder {
     /// A new text. `tell` gets the parts of its first rows as they come; `newer`: another text waits, this one is over.
     /// `start`: Everything may be started when it is installed and does not run.
     pub fn first(&mut self, a: &Ask, start: bool, tell: &dyn Fn(Part), newer: &dyn Fn() -> bool) {
-        *self = Finder { no: a.no, tiers: tiers(&a.text, a.kind, &a.used), note: "" };
-        if self.count(tell, newer) {
+        self.no = a.no;
+        self.note = "";
+        self.tiers.clear();
+        // a longer form of a text that found few files finds few as well; so does a long word
+        let text = a.text.trim().to_lowercase();
+        let longest = text.split_whitespace().map(|w| w.chars().count()).max().unwrap_or(0);
+        let few = if !self.last.0.is_empty() && text.contains(&self.last.0) { self.last.1 <= 3 * FEW } else { longest >= 5 };
+        self.last = (String::new(), 0);
+        if few && self.at_once(&a.text, a) {
+            if self.total() == 0 {
+                let other = find::other_layout(&a.text);
+                if other != a.text.trim() && !newer() && !has_signs(&other) && !self.at_once(&other, a) {
+                    self.tiers = tiers(&other, a.kind, &a.used);
+                }
+            }
+            if self.count(tell, newer) {
+                self.last = (text, self.total());
+            }
+            return;
+        }
+        let mut good = false;
+        // (busy with something else it may miss one question)
+        for _ in 0..2 {
+            if newer() {
+                return;
+            }
+            self.tiers = tiers(&a.text, a.kind, &a.used);
+            good = self.count(tell, newer);
+            if good || !evipc::available() {
+                break;
+            }
+        }
+        if good {
             // nothing: perhaps the keyboard has the other layout
             let other = find::other_layout(&a.text);
             if self.total() == 0 && a.text.trim().chars().count() > 1 && other != a.text.trim() && !has_signs(&a.text) && !has_signs(&other) && !newer() {
                 self.tiers = tiers(&other, a.kind, &a.used);
                 self.count(tell, newer);
+            }
+            if !has_signs(&a.text) && a.kind == Kind::All {
+                self.last = (text, self.total());
             }
             return;
         }
@@ -233,11 +269,43 @@ impl Finder {
                 return;
             }
             if evipc::available() && evipc::loaded() {
-                *self = Finder { no: a.no, tiers: tiers(&a.text, a.kind, &a.used), note: "" };
+                *self = Finder { no: a.no, tiers: tiers(&a.text, a.kind, &a.used), ..Finder::default() };
                 self.count(tell, newer);
                 return;
             }
         }
+    }
+
+    /// Most texts find only some thousand files: they come with one question and are put in order here. False: too many
+    /// (or no Everything), then it is tier after tier.
+    fn at_once(&mut self, text: &str, a: &Ask) -> bool {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if has_signs(text) || words.is_empty() {
+            return false;
+        }
+        let q = format!("{}{}", of_kind(a.kind), words.iter().map(|w| holds(w)).collect::<Vec<_>>().join(" "));
+        let Ok(r) = ask_everything(&q, 0, FEW) else { return false };
+        if r.0 > FEW {
+            return false;
+        }
+        let used: std::collections::HashMap<String, u64> = a.used.iter().map(|h| (h.path.to_lowercase(), h.when)).collect();
+        let mut v: Vec<((usize, u64), FileHit)> = r
+            .1
+            .into_iter()
+            .map(|mut h| {
+                let last = used.get(&h.path.to_lowercase()).copied();
+                h.when = last.unwrap_or(0).max(h.when);
+                let fit = find::rank(&h.name, text).unwrap_or(3);
+                let low = last.is_none() && (crate::search::junk(&h.path) || built(&h.path, h.folder));
+                ((if low { 4 + fit } else { fit }, u64::MAX - last.unwrap_or(0)), h)
+            })
+            .collect();
+        // (the newest stay first among equals)
+        v.sort_by_key(|x| x.0);
+        let fit = v.first().map(|x| x.0.0.min(4)).unwrap_or(4) as u8;
+        let list: Vec<FileHit> = v.into_iter().map(|x| x.1).collect();
+        self.tiers = vec![Tier { q: String::new(), total: Some(list.len()), list, fit }];
+        true
     }
 
     fn total(&self) -> usize {
@@ -297,12 +365,30 @@ impl Finder {
         if t.q.is_empty() {
             return Ok(t.list.iter().skip(from).take(most).cloned().collect());
         }
-        let r = evipc::query_from(&t.q, from as u32, most as u32, evipc::REQ_NAME | evipc::REQ_PATH | evipc::REQ_SIZE | evipc::REQ_MODIFIED | evipc::REQ_ATTRS, evipc::SORT_DATE_MODIFIED_DESC, false, Duration::from_millis(3000))?;
+        let (total, v) = ask_everything(&t.q, from, most)?;
         if t.total.is_none() {
-            t.total = Some(r.total as usize);
+            t.total = Some(total);
         }
-        Ok(r.items.into_iter().map(|i| FileHit { path: i.full(), name: i.name, folder: i.is_dir, size: i.size.filter(|_| !i.is_dir), when: super::reg::unix(i.modified) }).collect())
+        Ok(v)
     }
+}
+
+/// So many files come with one question.
+const FEW: usize = 1000;
+
+/// One question, the newest first: how many there are, and `most` of them from number `from` on.
+fn ask_everything(q: &str, from: usize, most: usize) -> Result<(usize, Vec<FileHit>), String> {
+    let r = evipc::query_from(q, from as u32, most as u32, evipc::REQ_NAME | evipc::REQ_PATH | evipc::REQ_SIZE | evipc::REQ_MODIFIED | evipc::REQ_ATTRS, evipc::SORT_DATE_MODIFIED_DESC, false, Duration::from_millis(2500))?;
+    Ok((r.total as usize, r.items.into_iter().map(|i| FileHit { path: i.full(), name: i.name, folder: i.is_dir, size: i.size.filter(|_| !i.is_dir), when: super::reg::unix(i.modified) }).collect()))
+}
+
+/// Does it lie in a folder that programs fill (or is it one)?
+fn built(path: &str, folder: bool) -> bool {
+    let mut parts = path.split('\\');
+    if !folder {
+        parts.next_back();
+    }
+    parts.any(|p| BUILT.iter().any(|b| p.eq_ignore_ascii_case(b)))
 }
 
 /// Starts Everything without a window, once. False: it is not on this PC.
@@ -411,11 +497,17 @@ mod tests {
         assert!(tiers("report", Kind::Image, &v[0].list).iter().all(|t| t.list.is_empty()));
     }
 
+    #[test]
+    fn build_folders_are_known() {
+        assert!(built(r"D:\p\target\x86_64\debug\deps\a.d", false) && built(r"D:\p\Node_Modules", true));
+        assert!(!built(r"D:\films\target", false) && !built(r"D:\targets\a.txt", false));
+    }
+
     /// By hand, with Everything running: how long the first part and the whole count take. Prints numbers only.
     #[test]
     #[ignore]
     fn how_quick() {
-        for (q, kind) in [("r", Kind::All), ("re", Kind::All), ("report", Kind::All), ("main", Kind::All), ("جزوه", Kind::All), ("ext:pdf", Kind::All), ("*.rs", Kind::All), ("img", Kind::Image), ("", Kind::Image), ("", Kind::All), ("قعسف", Kind::All)] {
+        for (q, kind) in [("r", Kind::All), ("re", Kind::All), ("report", Kind::All), ("main", Kind::All), ("جزوه", Kind::All), ("ext:pdf", Kind::All), ("*.rs", Kind::All), ("پایان", Kind::All), ("عکس", Kind::All), ("کتاب", Kind::All), ("img", Kind::Image), ("", Kind::Image), ("", Kind::All), ("قعسف", Kind::All)] {
             for _ in 0..2 {
                 let t = Instant::now();
                 let log = RefCell::new(vec![]);
