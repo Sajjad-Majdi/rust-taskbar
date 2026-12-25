@@ -54,6 +54,15 @@ pub struct CarryApp {
     ghost: Ghost,
 }
 
+/// The cells a pull adds: `far` is its way in cells, `now` what it has added so far. That holds until the hand is
+/// well past the middle, so nothing flickers there; a small group (`small`) opens a little sooner.
+fn cells(far: f32, now: i32, small: bool) -> i32 {
+    if small && now <= 0 && far > 0.45 {
+        return far.round().max(1.0) as i32;
+    }
+    if (far - now as f32).abs() > 0.6 { far.round() as i32 } else { now }
+}
+
 impl Menu {
     #[allow(clippy::too_many_arguments)]
     fn ghost(&mut self, id: Option<&str>, group: Option<&Fav>, x: f32, y: f32, ox: f32, oy: f32) -> windows::core::Result<Ghost> {
@@ -71,13 +80,14 @@ impl Menu {
             g.icon = Some((i, z.ic));
         }
         if let Some(Fav::Group(f)) = group {
-            let (cw, ch) = favs::span(f.size);
+            let (cw, ch) = favs::span_in(&Fav::Group(f.clone()), z.cols);
             let (w, h) = (cw as f32 * z.cw, ch as f32 * z.ch);
-            let (dc, dr) = favs::dense(f.size);
+            let (dc, dr) = favs::places(cw, ch, f.ids.len());
+            let small = (cw, ch) == (1, 1);
             let mut t = Tile::new(&cx, "ghost", &c)?;
             let d = self.data.clone();
             let name = |id: &str| super::pages::name_of(&d, id);
-            t.set(&cx, Face::Group { name: "", grid: Grid { small: f.size == 1, cols: dc, rows: dr, card: false }, list: shows(&f.ids, dc * dr, f.size == 1, true, &name) }, w, h, How::Now)?;
+            t.set(&cx, Face::Group { name: "", grid: Grid { small, cols: dc, rows: dr, card: false }, list: shows(&f.ids, dc * dr, small, true, &name) }, w, h, How::Now)?;
             if let Some(p) = &mut t.plate {
                 p.shape.fill.go(k, cx.t.pop, 0.0);
             }
@@ -285,9 +295,9 @@ impl Menu {
                         Fav::App(id) => Onto::App(id.clone()),
                         Fav::Group(g) => Onto::Group(g.key),
                     };
-                    if cell.w > 1 {
+                    if cell.w * cell.h > 1 {
                         if lx > z.p(16.0) && lx < tw - z.p(16.0) && ly > z.p(10.0) && ly < th - z.p(14.0) {
-                            let (dc, dr) = if let Fav::Group(g) = f { favs::dense(g.size) } else { (1, 1) };
+                            let (dc, dr) = if let Fav::Group(g) = f { favs::places(cell.w, cell.h, g.ids.len()) } else { (1, 1) };
                             let (px, py, pw, ph) = Tile::plate_at(&cx, false, tw, th);
                             let part = |v: f32, all: f32, n: usize| ((v / all * n as f32).max(0.0) as usize).min(n - 1);
                             let at = part(lx - px, pw, dc) + dc * part(ly - py, ph, dr);
@@ -301,7 +311,7 @@ impl Menu {
             // over its own plate, but between the places: it stays in the group
             let own = c.sub.is_some() && self.s.home.tiles.iter().find(|t| t.key == c.key).is_some_and(|t| R::new(t.x, t.y, t.w, t.h).has(x, y));
             if want.is_none() && !own {
-                let (sw, _) = favs::span_of(&c.item);
+                let (sw, _) = favs::span_in(&c.item, z.cols);
                 let (col, row) = if app { ((x / z.cw).floor(), (y / z.ch).floor()) } else { (((x - c.gx) / z.cw).round(), ((y - c.gy) / z.ch).round()) };
                 want = Some(Want::At(favs::best_index(&c.arr, &c.item, clamp(col, 0.0, (z.cols - sw) as f32), row.max(0.0), c.idx.unwrap_or(c.near) as f32, z.cols)));
             }
@@ -337,10 +347,10 @@ impl Menu {
             Some(Want::Onto(Onto::Group(g), at)) if c.sub.as_ref().is_some_and(|s| s.0 == g) => {
                 // inside its own plate the places change
                 let id = c.sub.as_ref().map(|s| s.1.clone()).unwrap_or_default();
-                let v = favs::move_inside(&self.favs, g, &id, at.unwrap_or(0));
+                let v = favs::move_inside(&self.favs, g, &id, at.unwrap_or(0), cx.z.cols);
                 if v != self.favs {
                     self.favs = v;
-                    c.arr = favs::move_inside(&c.arr, g, &id, at.unwrap_or(0));
+                    c.arr = favs::move_inside(&c.arr, g, &id, at.unwrap_or(0), cx.z.cols);
                     self.draw_favs(None);
                 }
                 if let Some(p) = self.carried_tile(c).and_then(|t| t.plate.as_mut()).and_then(|p| p.place(&id))
@@ -484,7 +494,10 @@ impl Menu {
                 self.hold = Some(Hold::App(c));
                 self.drop_it();
             }
-            Some(Hold::Edge { on: true, group, .. }) => self.end_edge(group),
+            h @ Some(Hold::Edge { on: true, .. }) => {
+                self.hold = h;
+                self.end_edge(false);
+            }
             Some(Hold::Line { was, .. }) => {
                 let cx = self.cx.clone();
                 self.split_to(was * cx.z.s);
@@ -500,8 +513,8 @@ impl Menu {
 
     // ---- the edges of a group
 
-    /// The group whose edge is under the pointer: (its key, the left one).
-    pub fn edge_at(&self, x: f32, y: f32) -> Option<(u32, bool)> {
+    /// The group whose edge or corner is under the pointer: (its key, which one).
+    pub fn edge_at(&self, x: f32, y: f32) -> Option<(u32, Grab)> {
         if self.view != View::Home || self.group.is_some() {
             return None;
         }
@@ -509,23 +522,10 @@ impl Menu {
         if y < w.y || y >= w.b() {
             return None;
         }
-        let (cx, z) = (&self.cx, &self.cx.z);
         let (x, y) = (x - w.x, y - w.y + self.s.home.fav.y.to);
-        self.s.home.tiles.iter().find_map(|t| {
-            let p = t.plate.as_ref()?;
-            let top = t.y + z.p(4.0);
-            if y < top || y >= top + z.gname_y(t.h) - z.p(6.0) {
-                return None;
-            }
-            let g = t.key[2..].parse().ok()?;
-            let on = |left: bool| {
-                let ex = t.x + t.edge_x(cx, left, p.grid.small);
-                x >= ex && x < ex + z.p(16.0)
-            };
-            [true, false].into_iter().find(|l| on(*l)).map(|left| (g, left))
-        })
+        self.s.home.tiles.iter().find_map(|t| Some((t.key.strip_prefix("g:")?.parse().ok()?, t.grab_at(&self.cx, x - t.x, y - t.y)?)))
     }
-    /// The group the pointer is over at all: both its bars are seen.
+    /// The group the pointer is over at all: its bars are seen.
     pub fn over_group(&self, x: f32, y: f32) -> Option<u32> {
         if self.view != View::Home || self.group.is_some() {
             return None;
@@ -538,79 +538,90 @@ impl Menu {
         self.s.home.tiles.iter().find(|t| t.plate.is_some() && x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h).and_then(|t| t.key[2..].parse().ok())
     }
     /// `now`: this group's bars are seen, and which of them is under the mouse.
-    pub fn edge_look(&mut self, now: Option<(u32, Option<bool>)>) {
+    pub fn edge_look(&mut self, now: Option<(u32, Option<Grab>)>) {
         if self.hover_edge == now {
             return;
         }
         let old = std::mem::replace(&mut self.hover_edge, now);
         let cx = self.cx.clone();
         for t in &mut self.s.home.tiles {
-            let me = |g: &Option<(u32, Option<bool>)>| g.is_some_and(|g| t.key == format!("g:{}", g.0));
+            let me = |g: &Option<(u32, Option<Grab>)>| g.is_some_and(|g| t.key == format!("g:{}", g.0));
             let (was, is) = (me(&old), me(&now));
             if was || is {
-                t.edges(&cx, is, now.filter(|_| is).and_then(|n| n.1), 0.0);
+                t.edges(&cx, is, now.filter(|_| is).and_then(|n| n.1), (0.0, 0.0));
             }
         }
     }
-    pub fn pull_edge(&mut self, x: f32) {
+    /// The block follows the hand, a cell at a time; the others make room.
+    pub fn pull_edge(&mut self, x: f32, y: f32) {
         let cx = self.cx.clone();
-        let Some(Hold::Edge { group, left, x: x0, base, count, size, on }) = &mut self.hold else { return };
-        let (g, left) = (*group, *left);
-        // (half a tile for each size)
-        let d = (x - *x0) * if left { -2.0 } else { 2.0 } / cx.z.cw;
-        let last = favs::STEPS.len() as f32 - 1.0;
-        let mut v = clamp((*base as f32 + d).round(), 0.0, last) as usize;
-        while v > 0 && !favs::can_size(*count, favs::STEPS[v]) {
-            v -= 1;
-        }
-        let pull = clamp((*base as f32 + d - v as f32) * cx.z.cw * 0.08, -cx.z.p(10.0), cx.z.p(10.0)) * if left { -1.0 } else { 1.0 };
+        let Some(Hold::Edge { group, grab, x: x0, y: y0, from, by, before, on }) = &mut self.hold else { return };
+        let (g, grab, from, cols) = (*group, *grab, *from, cx.z.cols);
+        let far = ((x - *x0) * grab.x as f32 / cx.z.cw, if grab.low { (y - *y0) / cx.z.ch } else { 0.0 });
+        let was = favs::stretch(from, by.0, by.1, cols);
+        *by = (cells(far.0, by.0, from == (1, 1)), cells(far.1, by.1, from == (1, 1)));
+        let to = favs::stretch(from, by.0, by.1, cols);
         let first = !std::mem::replace(on, true);
-        let new = favs::STEPS[v];
-        let changed = *size != new;
-        *size = new;
+        // (always from the list as it was: back at the old size everything stands where it stood)
+        let new = (to != was).then(|| favs::set_span(before, g, to, grab.x < 0, cols));
+        // what is left of the way: the bar gives a little
+        let rest = |far: f32, a: usize, b: usize, cell: f32| clamp((far - (b as f32 - a as f32)) * cell * 0.08, -cx.z.p(10.0), cx.z.p(10.0));
+        let pull = (if grab.x == 0 { 0.0 } else { rest(far.0, from.0, to.0, cx.z.cw) * grab.x as f32 }, if grab.low { rest(far.1, from.1, to.1, cx.z.ch) } else { 0.0 });
         let key = format!("g:{g}");
         if first {
-            self.keep(0, None, None);
             self.set_cur(None, By::None);
             if let Some(t) = self.s.home.tiles.iter_mut().find(|t| t.key == key) {
                 t.pulled(&cx, true);
             }
         }
-        if changed {
-            self.favs = favs::set_size(&self.favs, g, new, left, cx.z.cols);
+        if let Some(v) = new {
+            self.favs = v;
             self.draw_favs(None);
         }
         let w = self.window(List::Fav);
         let sc = self.s.home.fav.y.to;
         let mut at = None;
         if let Some(t) = self.s.home.tiles.iter_mut().find(|t| t.key == key) {
-            t.edges(&cx, true, Some(left), pull);
+            t.edges(&cx, true, Some(grab), pull);
             let small = t.plate.as_ref().is_some_and(|p| p.grid.small);
-            at = Some((w.x + t.x + t.edge_x(&cx, left, small) + cx.z.p(8.0), w.y + t.y - sc + cx.z.p(2.0)));
+            let mid = if grab.x == 0 { t.w / 2.0 } else { t.edge_x(&cx, grab.x < 0, small) + cx.z.p(8.0) };
+            at = Some((w.x + t.x + mid, w.y + (t.y - sc).max(0.0) + cx.z.p(2.0)));
         }
         if let Some((x, y)) = at {
-            let words = if new == 1 { "Small".to_string() } else { format!("{new} places") };
+            let words = if to == (1, 1) { "Small".to_string() } else { format!("{} \u{d7} {}", to.0, to.1) };
             let (lo, hi) = self.sides();
             self.tip.show(&cx, &words, x, y, lo, hi);
         }
     }
-    pub fn end_edge(&mut self, g: u32) {
+    /// Let go of the edge. `keep`: the new size stays (one step for undo), else the old one comes back.
+    pub fn end_edge(&mut self, keep: bool) {
+        let Some(Hold::Edge { group: g, before, .. }) = self.hold.take() else { return };
         let cx = self.cx.clone();
         self.hide_tip();
+        if !keep {
+            self.favs = before.clone();
+            self.draw_favs(None);
+        }
         let key = format!("g:{g}");
         let mut see = None;
         if let Some(t) = self.s.home.tiles.iter_mut().find(|t| t.key == key) {
             t.pulled(&cx, false);
-            t.edges(&cx, false, None, 0.0);
+            t.edges(&cx, false, None, (0.0, 0.0));
             see = Some((t.y, t.y + t.h));
         }
         self.hover_edge = None;
+        if self.favs == before {
+            return;
+        }
         // the whole group is seen
         if let Some((a, b)) = see {
             let (y, h) = (self.s.home.fav.y.to, self.s.home.fav.h);
             let to = if b > y + h { b - h } else if a < y { a } else { y };
             self.s.home.fav.to(&cx.k, to, bez(280.0, 0.2, 0.9, 0.3, 1.0));
         }
+        let now = std::mem::replace(&mut self.favs, before);
+        self.keep(0, None, None);
+        self.favs = now;
         self.tell_favs();
     }
 
@@ -641,5 +652,19 @@ impl Menu {
         let b = self.bar(l);
         let r = b.thumb(&cx, part);
         (b.on && R::new(w.x + r.x, w.y - b.top + r.y, r.w, r.h).has(x, y)).then_some(l)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pull_goes_cell_by_cell_and_does_not_flicker() {
+        assert_eq!([0.0, 0.5, 0.61, 1.7, -0.7].map(|f| cells(f, 0, false)), [0, 0, 1, 2, -1]);
+        // back only when it is well back
+        assert_eq!([0.5, 0.41, 0.39].map(|f| cells(f, 1, false)), [1, 1, 0]);
+        assert_eq!([0.4, 0.46, -0.9].map(|f| cells(f, 0, true)), [0, 1, -1]);
+        assert_eq!((cells(0.41, 1, true), cells(0.39, 1, true)), (1, 0));
     }
 }

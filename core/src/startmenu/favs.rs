@@ -1,40 +1,102 @@
 //! The favourites' grid as pure functions: where each tile stands, where a dragged one would land, and every change
-//! a hand can make to the list. The rules are the design page's (`pack`, `bestIndex`, `canZ`, `tidy`, `setZ`, ...).
+//! a hand can make to the list. The rules are the design page's (`pack`, `bestIndex`, `tidy`, `setZ`, ...).
 //! Every change takes the list and gives a new, tidy one, so the menu can show it and send it as `Act::Favs`.
 use super::{Fav, Group};
 use std::collections::HashSet;
 
 /// The columns of the page; the menu has more or fewer when Recent beside them gets narrower or wider.
 pub const COLS: usize = 5;
-/// The sizes of a group, small first.
-pub const STEPS: [u8; 6] = [1, 4, 6, 9, 12, 16];
+/// The widest and the highest block of a group, in cells of the grid.
+pub const WIDE: usize = 4;
+pub const HIGH: usize = 3;
+/// What one key for "bigger" goes through; every other size is pulled, or chosen by width and height.
+const LADDER: [(usize, usize); 5] = [(1, 1), (2, 2), (3, 2), (3, 3), (4, 3)];
 
-/// The tiles a group of this size covers: columns and rows of the favourites' grid.
+/// How a block of `w` x `h` cells is written in `Group::size`: 1 is the small group, else 100 + 10 w + h.
+pub fn size_of(w: usize, h: usize) -> u8 {
+    let (w, h) = (w.clamp(1, WIDE), h.clamp(1, HIGH));
+    if (w, h) == (1, 1) { 1 } else { (100 + 10 * w + h) as u8 }
+}
+
+/// The cells a group of this size covers: columns and rows. Older versions wrote a number of places (4 to 16);
+/// what is not known is a small group.
 pub fn span(size: u8) -> (usize, usize) {
     match size {
         4 => (2, 1),
         6 | 9 => (2, 2),
         12 => (3, 2),
         16 => (3, 3),
+        111..=143 => {
+            let (w, h) = ((size as usize - 100) / 10, size as usize % 10);
+            if (1..=HIGH).contains(&h) { (w, h) } else { (1, 1) }
+        }
         _ => (1, 1),
     }
 }
 
-/// The places inside it, closer than the grid: columns and rows.
-pub fn dense(size: u8) -> (usize, usize) {
-    match size {
-        4 => (4, 1),
-        6 => (3, 2),
-        9 => (3, 3),
-        12 => (4, 3),
-        16 => (4, 4),
-        _ => (1, 1),
-    }
+/// The small group: one cell, little pictures, a click opens it.
+pub fn is_small(size: u8) -> bool {
+    span(size) == (1, 1)
 }
 
-/// The size that shows most of this many apps, with no more room than they need.
+/// The places inside a block of `w` x `h` cells that shows `n` apps: columns and rows. The apps and the one free
+/// place share the whole block, so few stand large and many stand close. More apps than the closest grid holds: the
+/// last place is the stack of the rest.
+pub fn places(w: usize, h: usize, n: usize) -> (usize, usize) {
+    if (w, h) == (1, 1) {
+        return (1, 1);
+    }
+    let most = if h == 1 { (2 * w, 1) } else { ([2, 3, 4, 6][w.clamp(1, WIDE) - 1], [1, 3, 4][h.clamp(1, HIGH) - 1]) };
+    let need = n.max(1) + 1;
+    let (mut best, mut least) = (most, f32::MAX);
+    // (more columns first: they win when two ways are as good)
+    for c in (1..=most.0).rev() {
+        for r in 1..=most.1 {
+            if c * r < need {
+                continue;
+            }
+            // holes are bad, and so are places of another shape than the grid's cells
+            let holes = (c * r - need) as f32 / (c * r) as f32;
+            let shape = ((c * h) as f32 / (r * w) as f32).ln().abs();
+            let bad = holes + 0.6 * shape;
+            if bad < least - 1e-4 {
+                (best, least) = ((c, r), bad);
+            }
+        }
+    }
+    best
+}
+
+/// The size for a group that comes with this many apps.
 pub fn fit(count: usize) -> u8 {
-    STEPS.iter().copied().find(|s| *s as usize >= count && can_size(count, *s)).unwrap_or(if count > 16 { 16 } else { 1 })
+    match count {
+        0..=2 => 1,
+        3..=9 => size_of(2, 2),
+        10..=12 => size_of(3, 2),
+        _ => size_of(3, 3),
+    }
+}
+
+/// `dw` cells wider and `dh` cells higher. A small group gets to 2 x 2 first, whichever way it is pulled: only a big
+/// one has a width and a height of its own.
+pub fn stretch((w, h): (usize, usize), dw: i32, dh: i32, cols: usize) -> (usize, usize) {
+    let most = WIDE.min(cols) as i32;
+    if (w, h) == (1, 1) {
+        return if dw > 0 || dh > 0 { ((1 + dw).clamp(2, most) as usize, (1 + dh).clamp(2, HIGH as i32) as usize) } else { (1, 1) };
+    }
+    ((w as i32 + dw).clamp(1, most) as usize, (h as i32 + dh).clamp(1, HIGH as i32) as usize)
+}
+
+/// The next block on the way from small to the biggest one, or back.
+pub fn next_span((w, h): (usize, usize), up: bool, cols: usize) -> Option<(usize, usize)> {
+    let mut l = LADDER.iter().copied().filter(|s| s.0 <= cols);
+    if up { l.find(|s| s.0 * s.1 > w * h) } else { l.filter(|s| s.0 * s.1 < w * h).last() }
+}
+
+/// The cells an item covers on a page of `cols` columns: a block that is too wide for it gets as wide as the page.
+pub fn span_in(f: &Fav, cols: usize) -> (usize, usize) {
+    let (w, h) = span_of(f);
+    (w.min(cols), h)
 }
 
 pub fn span_of(f: &Fav) -> (usize, usize) {
@@ -42,12 +104,6 @@ pub fn span_of(f: &Fav) -> (usize, usize) {
         Fav::App(_) => (1, 1),
         Fav::Group(g) => span(g.size),
     }
-}
-
-/// Tidy: one free place at most, or the smallest size that holds all of them.
-pub fn can_size(count: usize, size: u8) -> bool {
-    let Some(i) = STEPS.iter().position(|s| *s == size) else { return false };
-    i == 0 || count + 1 >= size as usize || (i > 1 && count > STEPS[i - 1] as usize)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +129,7 @@ fn pack_spans(spans: impl Iterator<Item = (usize, usize)>, cols: usize) -> (Vec<
     // rows before this one are full: a long list does not search them again
     let mut first = 0;
     for (w, h) in spans {
+        let w = w.min(cols);
         let bits = ((1u16 << w) - 1) as u8;
         let mut r = first;
         let (row, col) = 'find: loop {
@@ -117,7 +174,7 @@ pub fn best_index(favs: &[Fav], item: &Fav, col: f32, row: f32, near: f32, cols:
     best
 }
 
-/// A group with one app becomes that app, an empty one goes, and a group shrinks until at most one place is free.
+/// A group with one app becomes that app and an empty one goes; sizes are written the way of today.
 pub fn tidy(favs: Vec<Fav>) -> Vec<Fav> {
     favs.into_iter()
         .filter_map(|f| match f {
@@ -125,10 +182,9 @@ pub fn tidy(favs: Vec<Fav>) -> Vec<Fav> {
             Fav::Group(mut g) => match g.ids.len() {
                 0 => None,
                 1 => g.ids.pop().map(Fav::App),
-                n => {
-                    if !can_size(n, g.size) || !STEPS.contains(&g.size) {
-                        g.size = STEPS.iter().rev().copied().find(|s| *s <= g.size && can_size(n, *s)).unwrap_or(1);
-                    }
+                _ => {
+                    let (w, h) = span(g.size);
+                    g.size = size_of(w, h);
                     Some(Fav::Group(g))
                 }
             },
@@ -258,18 +314,18 @@ pub fn rename(favs: &[Fav], key: u32, name: &str) -> Vec<Fav> {
         .collect()
 }
 
-/// Another size for a group. `left`: pulled by its left edge, so the right edge stays where it is.
-pub fn set_size(favs: &[Fav], key: u32, size: u8, left: bool, cols: usize) -> Vec<Fav> {
+/// Another size for a group: `w` x `h` cells. `left`: pulled by its left edge, so the right edge stays where it is.
+pub fn set_span(favs: &[Fav], key: u32, (w, h): (usize, usize), left: bool, cols: usize) -> Vec<Fav> {
     let mut v = favs.to_vec();
     let Some(i) = index_of_group(favs, key) else { return v };
     let Fav::Group(g) = &favs[i] else { return v };
-    if g.size == size || !can_size(g.ids.len(), size) {
+    let (w, h) = (w.clamp(1, WIDE.min(cols)), h.clamp(1, HIGH));
+    if span_in(&favs[i], cols) == (w, h) {
         return v;
     }
     let at = pack(favs, cols).0[i];
-    let new = Fav::Group(Group { size, ..g.clone() });
-    let w = span(size).0;
-    let col = if left { (at.col + at.w).saturating_sub(w) } else { at.col.min(cols.saturating_sub(w)) };
+    let new = Fav::Group(Group { size: size_of(w, h), ..g.clone() });
+    let col = if left { (at.col + at.w).saturating_sub(w) } else { at.col.min(cols - w) };
     v.remove(i);
     let k = best_index(&v, &new, col as f32, at.row as f32, i as f32, cols);
     v.insert(k, new);
@@ -317,13 +373,14 @@ pub fn join(favs: &[Fav], id: &str, onto: &Onto, at: Option<usize>) -> Vec<Fav> 
 }
 
 /// The app's place inside its own big group while it is dragged over its plate: the last place is the stack's.
-pub fn move_inside(favs: &[Fav], key: u32, id: &str, at: usize) -> Vec<Fav> {
+pub fn move_inside(favs: &[Fav], key: u32, id: &str, at: usize, cols: usize) -> Vec<Fav> {
     favs.iter()
         .map(|f| match f {
             Fav::Group(g) if g.key == key && g.ids.iter().any(|x| x == id) => {
                 let mut ids: Vec<String> = g.ids.iter().filter(|x| *x != id).cloned().collect();
-                let cap = (g.size as usize).saturating_sub(1);
-                let most = if g.ids.len() > g.size as usize { cap.saturating_sub(1) } else { cap };
+                let (w, h) = span_in(f, cols);
+                let (c, r) = places(w, h, g.ids.len());
+                let most = (c * r).saturating_sub(if g.ids.len() > c * r { 2 } else { 1 });
                 ids.insert(at.min(most).min(ids.len()), id.to_string());
                 Fav::Group(Group { ids, ..g.clone() })
             }
@@ -407,6 +464,18 @@ mod tests {
     }
 
     #[test]
+    fn a_page_with_fewer_columns_holds_a_wide_group() {
+        let v = [g(1, 143, 9), a("x")];
+        assert_eq!(pack(&v, 6).0[0], Cell { col: 0, row: 0, w: 4, h: 3 });
+        assert_eq!(pack(&v, 3), (vec![Cell { col: 0, row: 0, w: 3, h: 3 }, Cell { col: 0, row: 3, w: 1, h: 1 }], 4));
+        assert_eq!(best_index(&v[1..], &v[0], 0.0, 0.0, 0.0, 3), 0);
+        assert_eq!((stretch((2, 2), 5, 5, 3), stretch((2, 2), 5, 5, 6), stretch((1, 1), 9, 0, 3)), ((3, 3), (4, 3), (3, 2)));
+        // as wide as the page already: nothing changes, and on a wide page it is as wide as it was
+        assert_eq!(set_span(&v, 1, (4, 3), false, 3), v);
+        assert_eq!((next_span((3, 3), true, 3), next_span((3, 3), true, 5)), (None, Some((4, 3))));
+    }
+
+    #[test]
     fn a_long_list_packs_like_the_plain_rule() {
         // the shortcut over full rows must never change a place
         let v: Vec<Fav> = (0..80u32).map(|i| match i % 7 { 0 => g(i, 16, 16), 3 => g(i, 4, 4), 5 => g(i, 12, 12), _ => a(&i.to_string()) }).collect();
@@ -437,18 +506,44 @@ mod tests {
     }
 
     #[test]
-    fn sizes_are_full_and_tidy() {
-        assert!(can_size(0, 1) && can_size(3, 4) && !can_size(2, 4) && can_size(5, 6) && !can_size(4, 6) && can_size(7, 9) && !can_size(6, 9) && can_size(40, 9));
-        assert!(can_size(10, 12) && !can_size(9, 12) && can_size(13, 16) && !can_size(12, 16) && !can_size(9, 5));
-        assert_eq!([2, 3, 4, 5, 7, 9, 10, 12, 14, 30].map(fit), [1, 4, 4, 6, 9, 9, 12, 12, 16, 16]);
-        for s in STEPS {
-            let (w, h) = dense(s);
-            assert_eq!(w * h, s as usize);
+    fn old_sizes_are_read_right() {
+        assert_eq!([1, 4, 6, 9, 12, 16].map(span), [(1, 1), (2, 1), (2, 2), (2, 2), (3, 2), (3, 3)]);
+        for z in [0, 2, 5, 17, 99, 100, 110, 114, 120, 129, 144, 151, 255] {
+            assert!(is_small(z), "{z}");
         }
-        let v = tidy(vec![g(1, 9, 7), g(2, 9, 3), g(3, 4, 2), g(4, 6, 1), g(5, 1, 0), a("x"), g(6, 7, 9)]);
+        for w in 1..=WIDE {
+            for h in 1..=HIGH {
+                assert_eq!(span(size_of(w, h)), (w, h));
+            }
+        }
+        assert_eq!((size_of(1, 1), size_of(2, 2), size_of(9, 9)), (1, 122, 143));
+        // no size is refused for the number of apps
+        let v = tidy(vec![g(1, 9, 7), g(2, 16, 3), g(3, 4, 2), g(4, 6, 1), g(5, 1, 0), a("x"), g(6, 12, 30), g(7, 77, 5)]);
         let sizes: Vec<u8> = v.iter().map(|f| if let Fav::Group(g) = f { g.size } else { 0 }).collect();
-        assert_eq!(sizes, [9, 4, 1, 0, 0, 6]);
+        assert_eq!(sizes, [122, 133, 121, 0, 0, 132, 1]);
         assert_eq!(v[3], a("g4-0"));
+        assert_eq!([2, 3, 9, 10, 12, 14, 30].map(fit), [1, 122, 122, 132, 132, 133, 133]);
+    }
+
+    #[test]
+    fn the_places_follow_the_block_and_the_apps() {
+        // three apps and the free place: four large ones
+        assert_eq!(places(2, 2, 3), (2, 2));
+        assert_eq!([places(2, 1, 3), places(1, 2, 3), places(2, 3, 3), places(3, 2, 3)], [(4, 1), (2, 2), (2, 2), (2, 2)]);
+        assert_eq!([places(2, 2, 2), places(2, 2, 5), places(2, 2, 8), places(2, 2, 9), places(2, 2, 30)], [(2, 2), (3, 2), (3, 3), (3, 3), (3, 3)]);
+        assert_eq!([places(3, 2, 30), places(3, 3, 30), places(4, 3, 30), places(4, 1, 30), places(1, 3, 30)], [(4, 3), (4, 4), (6, 4), (8, 1), (2, 4)]);
+        for w in 1..=WIDE {
+            for h in 1..=HIGH {
+                let most = places(w, h, 99);
+                for n in 1..40 {
+                    let (c, r) = places(w, h, n);
+                    assert!(c <= most.0 && r <= most.1, "{w} {h} {n}");
+                    // all of them and the free place, or as many as there can be
+                    assert!((w, h) == (1, 1) || c * r > n || (c, r) == most, "{w} {h} {n}");
+                    assert!(c * r <= n + 1 || c * r - n - 1 < c.max(r), "a whole empty row: {w} {h} {n} {c} {r}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -492,22 +587,39 @@ mod tests {
         assert_eq!(shift(&v, 1, 0)[1], a("1"));
         let w = vec![g(1, 4, 6)];
         // the stack's place is never taken
-        assert_eq!(group(&move_inside(&w, 1, "g1-5", 3), 1).unwrap().ids[2], "g1-5");
+        assert_eq!(group(&move_inside(&w, 1, "g1-5", 3, COLS), 1).unwrap().ids[2], "g1-5");
     }
 
     #[test]
     fn a_group_grows_from_the_edge_that_is_pulled() {
         let v = vec![a("1"), a("2"), a("3"), g(1, 1, 9), a("4")];
         // right edge: it starts at the same column when there is room
-        let w = set_size(&v, 1, 9, false, COLS);
+        let w = set_span(&v, 1, (2, 2), false, COLS);
         let i = index_of_group(&w, 1).unwrap();
         assert_eq!(pack(&w, COLS).0[i], Cell { col: 3, row: 0, w: 2, h: 2 });
         // left edge: the right one stays
-        let w = set_size(&v, 1, 4, true, COLS);
+        let w = set_span(&v, 1, (2, 1), true, COLS);
         let i = index_of_group(&w, 1).unwrap();
         assert_eq!(pack(&w, COLS).0[i].col, 2);
-        // too few apps for the size: nothing changes
-        assert_eq!(set_size(&[g(1, 1, 3)], 1, 9, false, COLS), [g(1, 1, 3)]);
+        // three apps are enough for every size, and the smallest is the small group
+        let v = [g(1, 1, 3)];
+        let w = set_span(&v, 1, (2, 2), false, COLS);
+        assert_eq!(group(&w, 1).unwrap().size, 122);
+        assert_eq!(set_span(&w, 1, (1, 1), false, COLS), v);
+    }
+
+    #[test]
+    fn a_small_group_is_big_first_then_wide_or_high() {
+        // whichever way a small one is pulled: 2 x 2
+        for (dw, dh) in [(1, 0), (0, 1), (1, 1)] {
+            assert_eq!(stretch((1, 1), dw, dh, COLS), (2, 2));
+        }
+        assert_eq!((stretch((1, 1), -1, 0, COLS), stretch((1, 1), 2, 0, COLS)), ((1, 1), (3, 2)));
+        // from there each way by itself
+        let from = |dw, dh| stretch((2, 2), dw, dh, COLS);
+        assert_eq!([from(1, 0), from(0, 1), from(0, -1), from(-1, 0), from(-1, -1), from(9, 9)], [(3, 2), (2, 3), (2, 1), (1, 2), (1, 1), (4, 3)]);
+        assert_eq!((stretch((2, 1), -1, 0, COLS), stretch((1, 2), 1, 0, COLS)), ((1, 1), (2, 2)));
+        assert_eq!([next_span((1, 1), true, 5), next_span((1, 3), true, 5), next_span((2, 1), false, 5), next_span((1, 1), false, 5)], [Some((2, 2)), Some((2, 2)), Some((1, 1)), None]);
     }
 
     #[test]
@@ -515,7 +627,7 @@ mod tests {
         let v = clean(vec![a("x"), a("x"), Fav::Group(Group { key: 1, name: "A".into(), size: 4, ids: vec!["x".into(), "y".into(), "z".into()] }), g(1, 1, 2), a("")]);
         assert_eq!(v.len(), 3);
         assert_eq!(group(&v, 1).unwrap().ids, ["y", "z"]);
-        assert_eq!(group(&v, 1).unwrap().size, 1);
+        assert_eq!(group(&v, 1).unwrap().size, 121);
         assert_eq!(group(&v, 2).unwrap().ids.len(), 2);
     }
 }

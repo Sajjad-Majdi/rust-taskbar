@@ -148,6 +148,14 @@ pub struct Grid {
     pub card: bool,
 }
 
+/// What of a group's frame the hand has: a side, the bottom, or a corner (both).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grab {
+    /// -1 the left side, 1 the right one, 0 none
+    pub x: i32,
+    pub low: bool,
+}
+
 pub struct Plate {
     pub shape: Shape,
     /// the ring when something would be dropped here
@@ -290,7 +298,8 @@ impl Place {
             (self.x, self.y, self.w, self.h) = (w * (0.12 + 0.4 * c), h * (0.12 + 0.4 * r), w * 0.36, h * 0.36);
         } else {
             // close together, one beside the other: no gap where a click finds nothing
-            let (px, py) = (4.0 * z.s, 3.0 * z.s);
+            // (a block one cell wide needs its room for the names)
+            let (px, py) = (if w < z.cw { 2.0 } else { 4.0 } * z.s, 3.0 * z.s);
             let (cw, rh) = ((w - 2.0 * px) / g.cols as f32, (h - 2.0 * py) / g.rows as f32);
             (self.x, self.y) = ((cw * c + px).round(), (rh * r + py).round());
             (self.w, self.h) = ((cw * (c + 1.0) + px).round() - self.x, (rh * (r + 1.0) + py).round() - self.y);
@@ -307,7 +316,8 @@ impl Place {
         let mut st = Sty::new(fs, 400, lh).center();
         st.near = 0.15 * z.s;
         // (in steps: a width that is dragged does not write every name again for each pixel)
-        let room = ((self.w - z.s) / 4.0).floor() * 4.0;
+        let step = if self.w < 48.0 * z.s { 2.0 } else { 4.0 };
+        let room = ((self.w - z.s) / step).floor() * step;
         if g.small {
             // it fades where it stands, and takes no room
             self.label.pic.n.go(k, P::O, 0.0, How::Now);
@@ -378,7 +388,9 @@ impl Place {
         let z = &cx.z;
         let (fs, gap) = ((z.nfs - z.s).max(11.0 * z.s), 2.0 * z.s);
         let lh = 1.2 * fs;
-        let (least, most) = (24.0 * z.s, (0.9 * z.ic).max(24.0 * z.s));
+        // a place as large as a tile has the page's icon, a closer one a little less
+        let large = !g.card && self.w >= 0.8 * z.cw;
+        let (least, most) = (24.0 * z.s, (if large { z.ic } else { 0.9 * z.ic }).max(24.0 * z.s));
         let pi = if g.small { self.w.round() } else { (self.h - gap - lh - 2.0 * z.s).min(self.w - 8.0 * z.s).clamp(least, most).round() };
         (pi, fs, lh, gap, ((self.h - pi - gap - lh) / 2.0).round())
     }
@@ -458,7 +470,8 @@ pub struct Tile {
     ring: Option<Shape>,
     pub name: Label,
     pub plate: Option<Plate>,
-    edges: Option<[Shape; 2]>,
+    /// the bars that show where it can be pulled: left, right, below
+    edges: Option<[Shape; 3]>,
     /// its place on the grid, in pixels
     pub x: f32,
     pub y: f32,
@@ -548,10 +561,12 @@ impl Tile {
                     let c = k.group()?;
                     self.kids.InsertAtBottom(&c)?;
                     self.plate = Some(Plate::new(cx, &c.Children()?)?);
-                    let mut e = [Shape::new(k, z.p(2.5), cx.t.tx2, None)?, Shape::new(k, z.p(2.5), cx.t.tx2, None)?];
-                    for s in &mut e {
-                        s.n.to_wh(k, z.p(5.0), z.p(28.0), How::Now);
-                        s.n.pivot(z.p(5.0) / 2.0, z.p(28.0) / 2.0);
+                    let bar = || Shape::new(k, z.p(2.5), cx.t.tx2, None);
+                    let mut e = [bar()?, bar()?, bar()?];
+                    for (i, s) in e.iter_mut().enumerate() {
+                        let (w, h) = if i == 2 { (z.p(28.0), z.p(5.0)) } else { (z.p(5.0), z.p(28.0)) };
+                        s.n.to_wh(k, w, h, How::Now);
+                        s.n.pivot(w / 2.0, h / 2.0);
                         s.n.go(k, P::O, 0.0, How::Now);
                         s.n.go(k, P::S, 0.5, How::Now);
                         self.kids.InsertAtTop(&s.n.v)?;
@@ -567,11 +582,9 @@ impl Tile {
                 let first = self.name.x == 0.0;
                 let (nx, ny) = (((w - r) / 2.0).round(), if grid.small { under } else { z.gname_y(h) });
                 self.name.place(k, nx, ny, named);
-                for (i, _) in [0, 1].iter().enumerate() {
-                    let (x, y) = self.edge_at(cx, i == 0);
-                    if let Some(e) = &mut self.edges {
-                        e[i].n.to_xy(k, x, y, if first { How::Now } else { how });
-                    }
+                let at = self.bars(cx);
+                for (e, (x, y)) in self.edges.iter_mut().flatten().zip(at) {
+                    e.n.to_xy(k, x, y, if first { How::Now } else { how });
                 }
             }
         }
@@ -583,12 +596,32 @@ impl Tile {
         let z = &cx.z;
         if small { (((w - z.ic) / 2.0).round(), z.top, z.ic, z.ic) } else { (z.p(4.0), z.p(4.0), w - 2.0 * z.p(4.0), z.gname_y(h) - z.p(6.0)) }
     }
-    /// The bar on the left (or right) edge of a group.
-    fn edge_at(&self, cx: &Cx, left: bool) -> (f32, f32) {
+    /// Where the bars stand: on the left and the right edge of the plate, and on the one below.
+    fn bars(&self, cx: &Cx) -> [(f32, f32); 3] {
         let z = &cx.z;
-        let small = self.plate.as_ref().is_none_or(|p| p.grid.small);
+        let (small, px, low, pw) = self.plate.as_ref().map_or((true, 0.0, 0.0, 0.0), |p| (p.grid.small, p.x, p.y + p.h, p.w));
         let y = z.p(4.0) + ((z.gname_y(self.h) - z.p(6.0)) / 2.0 - z.p(14.0)).round();
-        (self.edge_x(cx, left, small) + z.p(5.5), y)
+        let side = |left: bool| (self.edge_x(cx, left, small) + z.p(5.5), y);
+        [side(true), side(false), ((px + pw / 2.0 - z.p(14.0)).round(), low + if small { z.p(1.0) } else { -z.p(2.0) })]
+    }
+    /// What the pointer would pull here (from the tile's corner).
+    pub fn grab_at(&self, cx: &Cx, x: f32, y: f32) -> Option<Grab> {
+        let z = &cx.z;
+        let p = self.plate.as_ref()?;
+        let (small, low) = (p.grid.small, p.y + p.h);
+        // (a small one's name comes close under its picture)
+        let (up, down) = if small { (z.p(3.0), z.p(7.0)) } else { (z.p(6.0), z.p(6.0)) };
+        if y < z.p(4.0) || y >= low + down {
+            return None;
+        }
+        let side = [-1, 1].into_iter().find(|s| {
+            let ex = self.edge_x(cx, *s < 0, small);
+            x >= ex && x < ex + z.p(16.0)
+        });
+        match side {
+            Some(s) => Some(Grab { x: s, low: y >= low - z.p(10.0) }),
+            None => (y >= low - up && x >= p.x && x < p.x + p.w).then_some(Grab { x: 0, low: true }),
+        }
     }
     /// The 16 pixels where the edge can be pulled.
     pub fn edge_x(&self, cx: &Cx, left: bool, small: bool) -> f32 {
@@ -602,18 +635,18 @@ impl Tile {
             (true, false) => (self.w / 2.0).round() + half - w16,
         }
     }
-    /// The edge bars: seen, the one under the mouse, how far it follows the pull.
-    pub fn edges(&mut self, cx: &Cx, seen: bool, on: Option<bool>, pull: f32) {
-        let small = self.plate.as_ref().is_none_or(|p| p.grid.small);
-        let xs = [self.edge_x(cx, true, small) + cx.z.p(5.5), self.edge_x(cx, false, small) + cx.z.p(5.5)];
+    /// The bars: seen, what is under the mouse (a corner: two of them), how far they follow the pull.
+    pub fn edges(&mut self, cx: &Cx, seen: bool, on: Option<Grab>, pull: (f32, f32)) {
+        let at = self.bars(cx);
         let Some(e) = &mut self.edges else { return };
         for (i, s) in e.iter_mut().enumerate() {
-            let me = on == Some(i == 0);
+            let me = on.is_some_and(|g| [g.x < 0, g.x > 0, g.low][i]);
             s.n.go(&cx.k, P::O, if me { 1.0 } else if seen { 0.6 } else { 0.0 }, ease(150.0));
             s.n.go(&cx.k, P::S, if me { 1.25 } else if seen { 1.0 } else { 0.5 }, LETGO);
             s.fill.go(&cx.k, if me { cx.t.acc } else { cx.t.tx2 }, 150.0);
-            let x = xs[i] + if me { pull.round() } else { 0.0 };
-            s.n.go(&cx.k, P::X, x, if pull != 0.0 { How::Spring(60.0, 1.0) } else { GROUP });
+            let how = if pull != (0.0, 0.0) { How::Spring(60.0, 1.0) } else { GROUP };
+            let (x, y) = if me { (pull.0.round(), pull.1.round()) } else { (0.0, 0.0) };
+            if i == 2 { s.n.go(&cx.k, P::Y, at[i].1 + y, how) } else { s.n.go(&cx.k, P::X, at[i].0 + x, how) }
         }
     }
     /// The frame around a group whose edge is pulled.

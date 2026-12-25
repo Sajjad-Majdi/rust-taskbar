@@ -930,8 +930,8 @@ impl Home {
                 None => t.set(cx, Face::Add, w, h, how)?,
                 Some(Fav::App(id)) => t.set(cx, Face::App { id, name: &name(id) }, w, h, how)?,
                 Some(Fav::Group(g)) => {
-                    let (gw, gh) = favs::dense(g.size);
-                    let small = g.size == 1;
+                    let (gw, gh) = favs::places(c.w, c.h, g.ids.len());
+                    let small = (c.w, c.h) == (1, 1);
                     t.set(cx, Face::Group { name: &g.name, grid: Grid { small, cols: gw, rows: gh, card: false }, list: shows(&g.ids, gw * gh, small, true, name) }, w, h, how)?;
                 }
             }

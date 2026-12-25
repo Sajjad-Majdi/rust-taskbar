@@ -70,7 +70,7 @@ pub struct Group {
     /// stays the same while the group lives (motion and the open group go by it)
     pub key: u32,
     pub name: String,
-    /// places: 1 (small), 4, 6, 9, 12 or 16
+    /// 1 (small), or the cells of its block (`favs::size_of`)
     pub size: u8,
     /// app ids
     pub ids: Vec<String>,

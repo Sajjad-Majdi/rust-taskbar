@@ -139,8 +139,9 @@ pub enum Hold {
     Press { key: Key, x: f32, y: f32 },
     /// the line between Recent and the favourites: where it was taken, and how wide Recent was
     Line { x: f32, rw: f32, was: f32 },
-    /// an edge of a group: pressed or pulled
-    Edge { group: u32, left: bool, x: f32, base: usize, count: usize, size: u8, on: bool },
+    /// an edge or a corner of a group, pressed or pulled (`on`): where it was taken, the cells of the block then, how
+    /// many the hand has added, and the list as it was
+    Edge { group: u32, grab: Grab, x: f32, y: f32, from: (usize, usize), by: (i32, i32), before: Vec<Fav>, on: bool },
     Slider(Key),
     Bar(List, f32, f32),
     Tile(super::drag::Carry),
@@ -221,7 +222,7 @@ pub struct Menu {
     pub hold: Option<Hold>,
     swallow: bool,
     pub mouse: (f32, f32),
-    pub hover_edge: Option<(u32, Option<bool>)>,
+    pub hover_edge: Option<(u32, Option<Grab>)>,
     // search
     search: u64,
     /// the magnifier opened it: the search page is its first page
@@ -1233,7 +1234,7 @@ impl Menu {
         if self.last_key
             && let Some(f) = favs::group(&self.favs, g)
         {
-            let k = if f.size > 1 { Key::Name(g) } else { Key::Tile(format!("g:{g}")) };
+            let k = if favs::is_small(f.size) { Key::Tile(format!("g:{g}")) } else { Key::Name(g) };
             self.set_cur(Some(k), By::Keys);
         }
     }
@@ -2688,12 +2689,22 @@ impl Menu {
         v
     }
     fn size_menu(&self, g: u32) -> Vec<Option<Line>> {
-        let Some(f) = favs::group(&self.favs, g) else { return vec![] };
-        [(1, "Small", "z1"), (4, "4 places", "z4"), (6, "6 places", "z6"), (9, "9 places", "z9"), (12, "12 places", "z9"), (16, "16 places", "z9")]
-            .into_iter()
-            .filter(|(z, ..)| favs::can_size(f.ids.len(), *z))
-            .map(|(z, n, i)| Some(Line { words: n.into(), sign: i, act: Do::Size(g, z), tick: f.size == z, off: false }))
-            .collect()
+        let Some(now) = self.span_of(g) else { return vec![] };
+        if now == (1, 1) {
+            return vec![line("Bigger", "z4", Do::Size(g, (2, 2)))];
+        }
+        let mut v = vec![line("Small", "z1", Do::Size(g, (1, 1)))];
+        for (words, sign, dw, dh) in [("Wider", "wider", 1, 0), ("Narrower", "narrow", -1, 0), ("Taller", "taller", 0, 1), ("Shorter", "shorter", 0, -1)] {
+            let to = favs::stretch(now, dw, dh, self.cx.z.cols);
+            if to != now && to != (1, 1) {
+                v.push(line(words, sign, Do::Size(g, to)));
+            }
+        }
+        v
+    }
+    /// The cells a group covers on this page.
+    pub fn span_of(&self, g: u32) -> Option<(usize, usize)> {
+        favs::index_of_group(&self.favs, g).map(|i| favs::span_in(&self.favs[i], self.cx.z.cols))
     }
     fn group_menu(&self, g: u32) -> Vec<Option<Line>> {
         let mut v = vec![line("Open", "open", Do::OpenGroup(g)), line("Rename", "pen", Do::Rename(g)), None];
@@ -2819,7 +2830,7 @@ impl Menu {
             Do::SetCat(id, c) => self.move_cat(&id, c),
             Do::OpenGroup(g) => self.open_group(g, false),
             Do::Rename(g) => self.open_group(g, true),
-            Do::Size(g, z) => self.resize(g, z, false),
+            Do::Size(g, to) => self.resize(g, to),
             Do::Ungroup(g) => {
                 self.keep(0, None, None);
                 let v = favs::ungroup(&self.favs, g);
@@ -2852,8 +2863,8 @@ impl Menu {
         self.out.push(Out::Act(a));
         self.close();
     }
-    pub fn resize(&mut self, g: u32, z: u8, left: bool) {
-        let v = favs::set_size(&self.favs, g, z, left, self.cx.z.cols);
+    pub fn resize(&mut self, g: u32, to: (usize, usize)) {
+        let v = favs::set_span(&self.favs, g, to, false, self.cx.z.cols);
         if v != self.favs {
             self.keep(0, None, None);
             self.change_favs(v, None);

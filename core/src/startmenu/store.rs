@@ -121,7 +121,7 @@ impl Store {
                 g if g["apps"].is_array() => Some(Fav::Group(Group {
                     key: g["key"].as_u64().unwrap_or(0) as u32,
                     name: text(&g["name"]),
-                    size: g["size"].as_u64().unwrap_or(1).min(16) as u8,
+                    size: g["size"].as_u64().and_then(|z| u8::try_from(z).ok()).unwrap_or(1),
                     ids: g["apps"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect(),
                 })),
                 _ => None,
@@ -332,7 +332,7 @@ mod tests {
         let mut s = Store { favs: vec![a("x"), g(3, &["y", "z"])], all_cats: true, split: 180.5, table: 1, migrated: json!({"at": 5}), ..Default::default() };
         // a big dense group is as big when it is read again
         let Fav::Group(mut big) = g(9, &["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"]) else { unreachable!() };
-        big.size = 16;
+        big.size = favs::size_of(4, 3);
         s.favs.push(Fav::Group(big));
         s.move_cat("x", Some(Cat::Game));
         s.move_cat("y", Some(Cat::Net));
@@ -346,6 +346,9 @@ mod tests {
         assert_eq!(s.moved[0].0, "y");
         s.move_cat("y", None);
         assert_eq!(s.moved.len(), 1);
+        // the sizes of an older version
+        let old = Store::from_json(&json!({"favs": [{"key": 1, "size": 12, "apps": ["a", "b"]}, {"key": 2, "size": 900, "apps": ["c", "d"]}]}));
+        assert_eq!([1, 2].map(|k| favs::group(&old.favs, k).unwrap().size), [favs::size_of(3, 2), 1]);
         // nonsense in parts never costs the rest
         let odd = Store::from_json(&json!({"favs": ["a", 5, {"apps": ["b", "c", 7]}], "moved": [["a", "nothing"], 3], "cats": {"a": "x"}, "seen": []}));
         assert_eq!((odd.favs.len(), odd.moved.len(), odd.cats.len()), (2, 0, 0));
