@@ -4,18 +4,37 @@
 use super::{Fav, Group};
 use std::collections::HashSet;
 
+/// The columns of the page; the menu has more or fewer when Recent beside them gets narrower or wider.
 pub const COLS: usize = 5;
 /// The sizes of a group, small first.
-pub const STEPS: [u8; 4] = [1, 4, 6, 9];
+pub const STEPS: [u8; 6] = [1, 4, 6, 9, 12, 16];
 
-/// Columns and rows of a group of this size.
+/// The tiles a group of this size covers: columns and rows of the favourites' grid.
 pub fn span(size: u8) -> (usize, usize) {
     match size {
-        4 => (2, 2),
-        6 => (3, 2),
-        9 => (3, 3),
+        4 => (2, 1),
+        6 | 9 => (2, 2),
+        12 => (3, 2),
+        16 => (3, 3),
         _ => (1, 1),
     }
+}
+
+/// The places inside it, closer than the grid: columns and rows.
+pub fn dense(size: u8) -> (usize, usize) {
+    match size {
+        4 => (4, 1),
+        6 => (3, 2),
+        9 => (3, 3),
+        12 => (4, 3),
+        16 => (4, 4),
+        _ => (1, 1),
+    }
+}
+
+/// The size that shows most of this many apps, with no more room than they need.
+pub fn fit(count: usize) -> u8 {
+    STEPS.iter().copied().find(|s| *s as usize >= count && can_size(count, *s)).unwrap_or(if count > 16 { 16 } else { 1 })
 }
 
 pub fn span_of(f: &Fav) -> (usize, usize) {
@@ -25,9 +44,10 @@ pub fn span_of(f: &Fav) -> (usize, usize) {
     }
 }
 
-/// Never more than one free place, and that one is "Add".
+/// Tidy: one free place at most, or the smallest size that holds all of them.
 pub fn can_size(count: usize, size: u8) -> bool {
-    size == 1 || (STEPS.contains(&size) && count + 1 >= size as usize)
+    let Some(i) = STEPS.iter().position(|s| *s == size) else { return false };
+    i == 0 || count + 1 >= size as usize || (i > 1 && count > STEPS[i - 1] as usize)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,11 +60,12 @@ pub struct Cell {
 
 /// The cell of every item, in the order of the list, and the number of rows. The first free place wins, so small
 /// tiles always fill the gaps beside big ones.
-pub fn pack(favs: &[Fav]) -> (Vec<Cell>, usize) {
-    pack_spans(favs.iter().map(span_of))
+pub fn pack(favs: &[Fav], cols: usize) -> (Vec<Cell>, usize) {
+    pack_spans(favs.iter().map(span_of), cols)
 }
 
-fn pack_spans(spans: impl Iterator<Item = (usize, usize)>) -> (Vec<Cell>, usize) {
+fn pack_spans(spans: impl Iterator<Item = (usize, usize)>, cols: usize) -> (Vec<Cell>, usize) {
+    let cols = cols.clamp(3, 8);
     // one bit per column
     let mut taken: Vec<u8> = vec![];
     let mut out = vec![];
@@ -55,7 +76,7 @@ fn pack_spans(spans: impl Iterator<Item = (usize, usize)>) -> (Vec<Cell>, usize)
         let bits = ((1u16 << w) - 1) as u8;
         let mut r = first;
         let (row, col) = 'find: loop {
-            for c in 0..=COLS - w {
+            for c in 0..=cols - w {
                 if (r..r + h).all(|y| taken.get(y).copied().unwrap_or(0) & (bits << c) == 0) {
                     break 'find (r, c);
                 }
@@ -68,7 +89,7 @@ fn pack_spans(spans: impl Iterator<Item = (usize, usize)>) -> (Vec<Cell>, usize)
         for t in &mut taken[row..row + h] {
             *t |= bits << col;
         }
-        while taken.get(first).is_some_and(|t| *t == (1 << COLS) - 1) {
+        while taken.get(first).is_some_and(|t| *t as u16 == (1u16 << cols) - 1) {
             first += 1;
         }
         rows = rows.max(row + h);
@@ -79,13 +100,13 @@ fn pack_spans(spans: impl Iterator<Item = (usize, usize)>) -> (Vec<Cell>, usize)
 
 /// The place in `favs` (which does not hold `item`) that brings `item` nearest to this column and row. `near`: the
 /// place it had, which decides between places alike.
-pub fn best_index(favs: &[Fav], item: &Fav, col: f32, row: f32, near: f32) -> usize {
+pub fn best_index(favs: &[Fav], item: &Fav, col: f32, row: f32, near: f32, cols: usize) -> usize {
     let mut spans: Vec<(usize, usize)> = favs.iter().map(span_of).collect();
     let me = span_of(item);
     let (mut best, mut least) = (0, f64::MAX);
     for i in 0..=favs.len() {
         spans.insert(i, me);
-        let c = pack_spans(spans[..=i].iter().copied()).0[i];
+        let c = pack_spans(spans[..=i].iter().copied(), cols).0[i];
         spans.remove(i);
         let d = (c.col as f64 - col as f64).abs() + (c.row as f64 - row as f64).abs() * 1.3 + (i as f64 - near as f64).abs() * 0.002;
         if d < least {
@@ -238,19 +259,19 @@ pub fn rename(favs: &[Fav], key: u32, name: &str) -> Vec<Fav> {
 }
 
 /// Another size for a group. `left`: pulled by its left edge, so the right edge stays where it is.
-pub fn set_size(favs: &[Fav], key: u32, size: u8, left: bool) -> Vec<Fav> {
+pub fn set_size(favs: &[Fav], key: u32, size: u8, left: bool, cols: usize) -> Vec<Fav> {
     let mut v = favs.to_vec();
     let Some(i) = index_of_group(favs, key) else { return v };
     let Fav::Group(g) = &favs[i] else { return v };
     if g.size == size || !can_size(g.ids.len(), size) {
         return v;
     }
-    let at = pack(favs).0[i];
+    let at = pack(favs, cols).0[i];
     let new = Fav::Group(Group { size, ..g.clone() });
     let w = span(size).0;
-    let col = if left { (at.col + at.w).saturating_sub(w) } else { at.col.min(COLS - w) };
+    let col = if left { (at.col + at.w).saturating_sub(w) } else { at.col.min(cols.saturating_sub(w)) };
     v.remove(i);
-    let k = best_index(&v, &new, col as f32, at.row as f32, i as f32);
+    let k = best_index(&v, &new, col as f32, at.row as f32, i as f32, cols);
     v.insert(k, new);
     v
 }
@@ -367,27 +388,29 @@ mod tests {
         Fav::Group(Group { key, name: format!("G{key}"), size, ids: (0..n).map(|i| format!("g{key}-{i}")).collect() })
     }
     fn at(v: &[Fav]) -> Vec<(usize, usize)> {
-        pack(v).0.iter().map(|c| (c.col, c.row)).collect()
+        pack(v, COLS).0.iter().map(|c| (c.col, c.row)).collect()
     }
 
     #[test]
     fn small_tiles_fill_the_gaps_beside_big_groups() {
-        // the design page's own favourites
-        let v = [a("1"), a("2"), a("3"), g(1, 4, 10), a("4"), a("5"), a("6"), a("7"), a("8"), a("9"), a("10"), g(2, 1, 3)];
+        let v = [a("1"), a("2"), a("3"), g(1, 9, 10), a("4"), a("5"), a("6"), a("7"), a("8"), a("9"), a("10"), g(2, 1, 3)];
         assert_eq!(at(&v), [(0, 0), (1, 0), (2, 0), (3, 0), (0, 1), (1, 1), (2, 1), (0, 2), (1, 2), (2, 2), (3, 2), (4, 2)]);
-        assert_eq!(pack(&v).1, 3);
+        assert_eq!(pack(&v, COLS).1, 3);
         // 3 + 3 does not fit in a row: the next small one still goes beside the first
-        let v = [g(1, 9, 9), g(2, 6, 6), a("x")];
+        let v = [g(1, 16, 16), g(2, 12, 12), a("x")];
         assert_eq!(at(&v), [(0, 0), (0, 3), (3, 0)]);
-        assert_eq!(pack(&v).1, 5);
-        assert_eq!(pack(&[]), (vec![], 0));
+        assert_eq!(pack(&v, COLS).1, 5);
+        // more columns: beside each other; three hold the widest
+        assert_eq!(pack(&v, 6).0[1], Cell { col: 3, row: 0, w: 3, h: 2 });
+        assert_eq!(pack(&v, 3).1, 6);
+        assert_eq!(pack(&[], COLS), (vec![], 0));
     }
 
     #[test]
     fn a_long_list_packs_like_the_plain_rule() {
         // the shortcut over full rows must never change a place
-        let v: Vec<Fav> = (0..80u32).map(|i| match i % 7 { 0 => g(i, 9, 9), 3 => g(i, 4, 4), 5 => g(i, 6, 6), _ => a(&i.to_string()) }).collect();
-        let (cells, rows) = pack(&v);
+        let v: Vec<Fav> = (0..80u32).map(|i| match i % 7 { 0 => g(i, 16, 16), 3 => g(i, 4, 4), 5 => g(i, 12, 12), _ => a(&i.to_string()) }).collect();
+        let (cells, rows) = pack(&v, COLS);
         let mut grid = vec![[false; COLS]; rows];
         for c in &cells {
             let free = |grid: &Vec<[bool; COLS]>, x: usize, y: usize| (y..y + c.h).all(|r| (x..x + c.w).all(|k| r >= rows || !grid[r][k]));
@@ -404,22 +427,27 @@ mod tests {
     #[test]
     fn best_place_is_the_nearest_one() {
         let v = [a("1"), a("2"), a("3"), a("4"), a("5"), a("6")];
-        assert_eq!(best_index(&v, &a("x"), 2.0, 0.0, 5.0), 2);
-        assert_eq!(best_index(&v, &a("x"), 0.0, 1.0, 0.0), 5);
-        assert_eq!(best_index(&v, &a("x"), 1.0, 9.0, 0.0), 6);
+        assert_eq!(best_index(&v, &a("x"), 2.0, 0.0, 5.0, COLS), 2);
+        assert_eq!(best_index(&v, &a("x"), 0.0, 1.0, 0.0, COLS), 5);
+        assert_eq!(best_index(&v, &a("x"), 1.0, 9.0, 0.0, COLS), 6);
         // places alike: the one nearest to where it was
-        let v = [a("1"), g(1, 4, 4), a("2"), a("3")];
-        let i = best_index(&v, &g(9, 9, 9), 0.0, 2.0, 4.0);
-        assert_eq!(pack(&{ let mut w = v.to_vec(); w.insert(i, g(9, 9, 9)); w }).0[i], Cell { col: 0, row: 2, w: 3, h: 3 });
+        let v = [a("1"), g(1, 9, 9), a("2"), a("3")];
+        let i = best_index(&v, &g(9, 16, 16), 0.0, 2.0, 4.0, COLS);
+        assert_eq!(pack(&{ let mut w = v.to_vec(); w.insert(i, g(9, 16, 16)); w }, COLS).0[i], Cell { col: 0, row: 2, w: 3, h: 3 });
     }
 
     #[test]
-    fn sizes_leave_at_most_one_place_free() {
-        assert!(can_size(0, 1) && can_size(3, 4) && !can_size(2, 4) && can_size(5, 6) && !can_size(4, 6) && can_size(8, 9) && !can_size(7, 9) && can_size(40, 9));
-        assert!(!can_size(9, 5));
+    fn sizes_are_full_and_tidy() {
+        assert!(can_size(0, 1) && can_size(3, 4) && !can_size(2, 4) && can_size(5, 6) && !can_size(4, 6) && can_size(7, 9) && !can_size(6, 9) && can_size(40, 9));
+        assert!(can_size(10, 12) && !can_size(9, 12) && can_size(13, 16) && !can_size(12, 16) && !can_size(9, 5));
+        assert_eq!([2, 3, 4, 5, 7, 9, 10, 12, 14, 30].map(fit), [1, 4, 4, 6, 9, 9, 12, 12, 16, 16]);
+        for s in STEPS {
+            let (w, h) = dense(s);
+            assert_eq!(w * h, s as usize);
+        }
         let v = tidy(vec![g(1, 9, 7), g(2, 9, 3), g(3, 4, 2), g(4, 6, 1), g(5, 1, 0), a("x"), g(6, 7, 9)]);
         let sizes: Vec<u8> = v.iter().map(|f| if let Fav::Group(g) = f { g.size } else { 0 }).collect();
-        assert_eq!(sizes, [6, 4, 1, 0, 0, 6]);
+        assert_eq!(sizes, [9, 4, 1, 0, 0, 6]);
         assert_eq!(v[3], a("g4-0"));
     }
 
@@ -471,15 +499,15 @@ mod tests {
     fn a_group_grows_from_the_edge_that_is_pulled() {
         let v = vec![a("1"), a("2"), a("3"), g(1, 1, 9), a("4")];
         // right edge: it starts at the same column when there is room
-        let w = set_size(&v, 1, 4, false);
+        let w = set_size(&v, 1, 9, false, COLS);
         let i = index_of_group(&w, 1).unwrap();
-        assert_eq!(pack(&w).0[i], Cell { col: 3, row: 0, w: 2, h: 2 });
+        assert_eq!(pack(&w, COLS).0[i], Cell { col: 3, row: 0, w: 2, h: 2 });
         // left edge: the right one stays
-        let w = set_size(&v, 1, 6, true);
+        let w = set_size(&v, 1, 4, true, COLS);
         let i = index_of_group(&w, 1).unwrap();
-        assert_eq!(pack(&w).0[i].col, 1);
+        assert_eq!(pack(&w, COLS).0[i].col, 2);
         // too few apps for the size: nothing changes
-        assert_eq!(set_size(&[g(1, 1, 3)], 1, 9, false), [g(1, 1, 3)]);
+        assert_eq!(set_size(&[g(1, 1, 3)], 1, 9, false, COLS), [g(1, 1, 3)]);
     }
 
     #[test]

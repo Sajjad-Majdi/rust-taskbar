@@ -452,14 +452,16 @@ mod tests {
     #[test]
     fn the_same_grid_as_the_design_page() {
         use crate::startmenu::{Fav, Group};
-        let make = |z: u64, i: usize| if z == 0 { Fav::App(i.to_string()) } else { Fav::Group(Group { key: i as u32, name: String::new(), size: z as u8, ids: vec![] }) };
+        // (the page held 4, 6 and 9 places on the tiles that hold 9, 12 and 16 now)
+        let size = |z: u64| match z { 4 => 9, 6 => 12, 9 => 16, z => z as u8 };
+        let make = |z: u64, i: usize| if z == 0 { Fav::App(i.to_string()) } else { Fav::Group(Group { key: i as u32, name: String::new(), size: size(z), ids: vec![] }) };
         for p in list(&page()["packs"]) {
             let v: Vec<Fav> = list(&p["sizes"]).iter().enumerate().map(|(i, z)| make(z.as_u64().unwrap(), i)).collect();
-            let (cells, rows) = favs::pack(&v);
+            let (cells, rows) = favs::pack(&v, favs::COLS);
             let mine: Vec<Value> = cells.iter().map(|c| serde_json::json!([c.col, c.row, c.w, c.h])).collect();
             assert_eq!((Value::from(mine), rows as u64), (p["cells"].clone(), p["rows"].as_u64().unwrap()));
             let n = |k: &str| p[k].as_f64().unwrap() as f32;
-            assert_eq!(favs::best_index(&v, &make(p["item"].as_u64().unwrap(), 99), n("col"), n("row"), n("near")) as u64, p["best"].as_u64().unwrap(), "{p}");
+            assert_eq!(favs::best_index(&v, &make(p["item"].as_u64().unwrap(), 99), n("col"), n("row"), n("near"), favs::COLS) as u64, p["best"].as_u64().unwrap(), "{p}");
         }
     }
 

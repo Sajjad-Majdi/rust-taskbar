@@ -78,6 +78,12 @@ impl Bar {
         into.InsertAtTop(&root)?;
         Ok(Bar { root, shape, x, top, h: s.h, th: 0.0, on: false, hot: false })
     }
+    /// It stands somewhere else (the next `sync` puts it there).
+    fn over(&mut self, x: f32) {
+        if self.x != x {
+            (self.x, self.th) = (x, 0.0);
+        }
+    }
     pub fn sync(&mut self, cx: &Cx, s: &Scroll) {
         let k = &cx.k;
         self.on = s.max > 2.0;
@@ -715,23 +721,23 @@ pub struct Home {
     rows_c: VisualCollection,
     none: (Node, Icon, Label),
     pub bars: [Bar; 2],
-    /// the Recent column
-    pub fx: f32,
-    pub fw: f32,
+    /// the line between Recent and the favourites, and its grip
+    line: Shape,
+    grip: Shape,
 }
 
 impl Home {
     fn new(cx: &Cx, into: &VisualCollection) -> Result<Home> {
         let (k, z, t) = (&cx.k, &cx.z, &cx.t);
         let p = Page::new(cx, -z.p(10.0), into)?;
-        let gw = 5.0 * z.cw;
-        let gh = 3.0 * z.ch;
+        let (gw, gh, fx, fw) = (z.gw(), z.gh, z.fx, z.rw);
         // the groups' layer over the favourites': a group opens out of its tile
         let mut lists = vec![];
         for _ in 0..2 {
             let (mut n, c) = Node::group(k)?;
-            n.at(k, 0.0, z.hd);
-            let s = Scroll::new(k, gw + z.p(8.0), gh, z.p(18.0))?;
+            n.at(k, fx, z.hd);
+            // (as wide as it can get)
+            let s = Scroll::new(k, z.bw + z.p(8.0), gh, z.p(18.0))?;
             c.InsertAtTop(&s.n.v)?;
             p.c.InsertAtTop(&n.v)?;
             lists.push((n, s, c));
@@ -739,8 +745,6 @@ impl Home {
         let (ggrp, grp, gc) = lists.pop().unwrap();
         let (gfav, fav, fc) = lists.pop().unwrap();
         let bars = [Bar::new(cx, &fav, gw, 0.0, &fc)?, Bar::new(cx, &grp, gw, 0.0, &gc)?];
-        let fx = gw + z.gap;
-        let fw = z.bw - fx;
         let (h1, c1) = Rise::new(cx, 5.0)?;
         let (h2, c2) = Rise::new(cx, 5.0)?;
         p.c.InsertAtTop(&h1.n.v)?;
@@ -753,7 +757,7 @@ impl Home {
         lgrp.go(k, P::X, z.p(12.0), How::Now);
         lgrp.show(false);
         let w1 = heading(cx, "Favourites", z.p(12.0), &lc)?;
-        let w2 = heading(cx, "Recent", fx + z.p(12.0), &c2)?;
+        let w2 = heading(cx, "Recent", z.p(12.0), &c2)?;
         let mut back = Btn::new(cx, Some("back"), None, &BtnLook { pad: (7.0, 7.0), ..BACK }, None, &gc)?;
         back.at(cx, 0.0, ((z.hd - back.h) / 2.0).round());
         let nr = R::new(back.w, ((z.hd - z.p(32.0)) / 2.0).round(), z.p(260.0), z.p(32.0));
@@ -767,19 +771,19 @@ impl Home {
         name_ring.n.go(k, P::O, 0.0, How::Now);
         let name = Edit::new(cx, Sty::new(z.fs, 600, nr.h), nr, z.p(7.0), false, &gc)?;
         let mut add = Sign::new(cx, "plus", z.p(32.0), z.p(18.0), z.p(10.0), &c1)?;
-        add.at(cx, gw - z.p(4.0) - z.p(32.0), ((z.hd - z.p(32.0)) / 2.0).round());
+        add.at(cx, fx + gw - z.p(4.0) - z.p(32.0), ((z.hd - z.p(32.0)) / 2.0).round());
         let hy = ((z.hd - z.p(30.0)) / 2.0).round();
         let mut u1 = Btn::new(cx, Some("undo"), Some("Undo"), &UNDO, None, &c1)?;
-        u1.at(cx, gw - z.p(42.0) - u1.w, hy);
+        u1.at(cx, fx + gw - z.p(42.0) - u1.w, hy);
         let mut u2 = Btn::new(cx, Some("undo"), Some("Undo"), &UNDO, None, &c2)?;
-        u2.at(cx, z.bw - z.p(4.0) - u2.w, hy);
+        u2.at(cx, fw - z.p(4.0) - u2.w, hy);
         for u in [&mut u1, &mut u2] {
             undo_look(cx, u, false);
         }
         let mut showall = Btn::new(cx, None, Some("Show all"), &SHOWALL, None, &c2)?;
-        showall.at(cx, z.bw - showall.w, hy);
+        showall.at(cx, fw - showall.w, hy);
         let (mut rn, rows_c) = Node::group(k)?;
-        rn.at(k, fx, z.hd);
+        rn.at(k, 0.0, z.hd);
         p.c.InsertAtTop(&rn.v)?;
         // "Nothing recent"
         let (mut nn, nc) = Node::group(k)?;
@@ -794,12 +798,61 @@ impl Home {
         l.place(k, 0.0, y + z.p(46.0), How::Now);
         nc.InsertAtTop(&i.visual())?;
         nc.InsertAtTop(&l.pic.sprite)?;
-        nn.at(k, fx, 0.0);
         nn.go(k, P::O, 0.0, How::Now);
         p.c.InsertAtTop(&nn.v)?;
-        let mut h = Home { p, fav, grp, lfav, lgrp, gfav, ggrp, tiles: vec![], inside: vec![], heads: [h1, h2], words: [w1, w2], back, name, name_plate, name_ring, add, undo: [u1, u2], showall, rows: vec![], rows_c, none: (nn, i, l), bars, fx, fw };
+        let line = Shape::new(k, z.hair() / 2.0, t.line, None)?;
+        let grip = Shape::new(k, z.p(2.0), t.tx2, None)?;
+        p.c.InsertAtTop(&line.n.v)?;
+        p.c.InsertAtTop(&grip.n.v)?;
+        let mut h = Home { p, fav, grp, lfav, lgrp, gfav, ggrp, tiles: vec![], inside: vec![], heads: [h1, h2], words: [w1, w2], back, name, name_plate, name_ring, add, undo: [u1, u2], showall, rows: vec![], rows_c, none: (nn, i, l), bars, line, grip };
+        h.stand(cx);
+        h.hold_line(cx, 0);
         h.opened(cx, false, None);
         Ok(h)
+    }
+
+    /// Everything beside the tiles where the line between Recent and the favourites puts it.
+    pub fn stand(&mut self, cx: &Cx) {
+        let (k, z) = (&cx.k, &cx.z);
+        let (gw, fx, rw) = (z.gw(), z.fx, z.rw);
+        self.gfav.to_xy(k, fx, z.hd, How::Now);
+        self.ggrp.to_xy(k, fx, z.hd, How::Now);
+        let on = self.lgrp.to(P::O) > 0.0;
+        self.lfav.go(k, P::X, fx - if on { z.p(12.0) } else { 0.0 }, How::Now);
+        self.lgrp.go(k, P::X, fx + if on { 0.0 } else { z.p(12.0) }, How::Now);
+        let y = self.add.y;
+        self.add.at(cx, fx + gw - z.p(4.0) - z.p(32.0), y);
+        let [u1, u2] = &mut self.undo;
+        for (u, x) in [(u1, fx + gw - z.p(42.0)), (u2, rw - z.p(4.0))] {
+            let (x, y) = (x - u.w, u.y);
+            u.at(cx, x, y);
+        }
+        let (x, y) = (rw - self.showall.w, self.showall.y);
+        self.showall.at(cx, x, y);
+        self.rows.iter_mut().for_each(|r| r.wide(cx, rw));
+        let (_, i, l) = &mut self.none;
+        let lh = (1.33 * z.fs).round();
+        let y = ((z.bh - z.p(46.0) - lh) / 2.0).round();
+        i.place(rw / 2.0, y + z.p(34.0) / 2.0, z.p(34.0), How::Now);
+        l.set(k, "Nothing recent", &Sty::new(z.fs, 400, lh).center(), (rw / 8.0).floor() * 8.0);
+        l.place(k, 0.0, y + z.p(46.0), How::Now);
+        self.bars.iter_mut().for_each(|b| b.over(gw));
+        self.bars[0].sync(cx, &self.fav);
+        self.bars[1].sync(cx, &self.grp);
+        let x = rw + (z.gap / 2.0).round();
+        self.line.n.to_xy(k, x, z.hd + z.p(6.0), How::Now);
+        self.line.n.to_wh(k, z.hair(), z.gh - z.p(12.0), How::Now);
+        self.grip.n.to_wh(k, z.p(4.0), z.p(44.0), How::Now);
+        self.grip.n.pivot(z.p(4.0) / 2.0, z.p(44.0) / 2.0);
+        self.grip.n.to_xy(k, x - z.p(2.0) + (z.hair() / 2.0).floor(), z.hd + ((z.gh - z.p(44.0)) / 2.0).round(), How::Now);
+    }
+    /// The grip of the line: 0 at rest, 1 the pointer is on it, 2 held.
+    pub fn hold_line(&mut self, cx: &Cx, how: u8) {
+        let (k, t) = (&cx.k, &cx.t);
+        self.grip.n.go(k, P::O, [0.4, 1.0, 1.0][how as usize], ease(150.0));
+        self.grip.n.go(k, P::S, [1.0, 1.15, 1.3][how as usize], LETGO);
+        self.grip.fill.go(k, if how > 0 { t.acc } else { t.tx2 }, 150.0);
+        self.line.fill.go(k, if how > 0 { t.acc(0.5) } else { t.line }, 150.0);
     }
 
     /// The page of a group is open, or not. `out_of`: the middle of its tile.
@@ -815,12 +868,12 @@ impl Home {
         self.ggrp.go(k, P::O, on as u8 as f32, ease(130.0));
         self.ggrp.go(k, P::S, if on { 1.0 } else { 0.72 }, how);
         self.lfav.go(k, P::O, !on as u8 as f32, ease(130.0));
-        self.lfav.go(k, P::X, if on { -z.p(12.0) } else { 0.0 }, ease(240.0));
+        self.lfav.go(k, P::X, z.fx - if on { z.p(12.0) } else { 0.0 }, ease(240.0));
         if on {
             self.lgrp.show(true);
         }
         self.lgrp.go(k, P::O, on as u8 as f32, ease(130.0));
-        self.lgrp.go(k, P::X, if on { 0.0 } else { z.p(12.0) }, ease(240.0));
+        self.lgrp.go(k, P::X, z.fx + if on { 0.0 } else { z.p(12.0) }, ease(240.0));
         self.add.root.go(k, P::O, !on as u8 as f32, ease(140.0));
     }
     pub fn name_look(&mut self, cx: &Cx, hover: bool) {
@@ -839,7 +892,7 @@ impl Home {
         let z = &cx.z;
         let (tiles, sc) = if group { (&mut self.inside, &mut self.grp) } else { (&mut self.tiles, &mut self.fav) };
         let into = sc.body.Children()?;
-        let (cells, rows) = favs::pack(list);
+        let (cells, rows) = favs::pack(list, z.cols);
         let keys: Vec<String> = if list.is_empty() && add { vec!["+".into()] } else { list.iter().map(tile_key).collect() };
         let mut i = 0;
         while i < tiles.len() {
@@ -872,7 +925,7 @@ impl Home {
                 None => t.set(cx, Face::Add, w, h, how)?,
                 Some(Fav::App(id)) => t.set(cx, Face::App { id, name: &name(id) }, w, h, how)?,
                 Some(Fav::Group(g)) => {
-                    let (gw, gh) = favs::span(g.size);
+                    let (gw, gh) = favs::dense(g.size);
                     let small = g.size == 1;
                     t.set(cx, Face::Group { name: &g.name, grid: Grid { small, cols: gw, rows: gh, card: false }, list: shows(&g.ids, gw * gh, small, true, name) }, w, h, how)?;
                 }
@@ -902,7 +955,7 @@ impl Home {
     /// Only the places (while something is carried); `held`: the tile that is carried itself.
     pub fn cells(&mut self, cx: &Cx, group: bool, list: &[Fav], held: Option<&str>) {
         let z = &cx.z;
-        let (cells, rows) = favs::pack(list);
+        let (cells, rows) = favs::pack(list, z.cols);
         let tiles = if group { &mut self.inside } else { &mut self.tiles };
         for (f, c) in list.iter().zip(&cells) {
             let key = tile_key(f);
@@ -918,10 +971,10 @@ impl Home {
         self.bars[group as usize].sync(cx, if group { &self.grp } else { &self.fav });
     }
 
-    /// The first six of Recent.
+    /// The first ones of Recent.
     pub fn recent(&mut self, cx: &Cx, list: &[RecItem], seen: bool) -> Result<()> {
         let z = &cx.z;
-        let show = &list[..list.len().min(6)];
+        let show = &list[..list.len().min(z.rows)];
         let mut i = 0;
         while i < self.rows.len() {
             if show.iter().any(|r| r.key == self.rows[i].key) {
@@ -937,7 +990,7 @@ impl Home {
             let at = match self.rows[i..].iter().position(|x| x.key == r.key).map(|a| a + i) {
                 Some(a) => a,
                 None => {
-                    let mut n = r.row(cx, self.fw, false, &self.rows_c)?;
+                    let mut n = r.row(cx, z.rw, false, &self.rows_c)?;
                     n.root.at(&cx.k, 0.0, i as f32 * z.fr);
                     if !seen {
                         n.rise.low(cx);
@@ -975,6 +1028,8 @@ impl Home {
         self.none.1.ink(t.tx2, ms);
         self.none.2.pic.color(k, t.tx2, ms);
         self.bars.iter_mut().for_each(|b| b.shape.fill.go(k, t.tx2, ms));
+        self.line.fill.go(k, t.line, ms);
+        self.grip.fill.go(k, t.tx2, ms);
     }
 }
 
@@ -1090,7 +1145,7 @@ impl All {
     fn new(cx: &Cx, into: &VisualCollection) -> Result<All> {
         let (k, z, t) = (&cx.k, &cx.z, &cx.t);
         let p = Page::new(cx, z.p(16.0), into)?;
-        let gh = 3.0 * z.ch;
+        let gh = z.gh;
         let hy = ((z.hd - z.p(30.0)) / 2.0).round();
         let mut back = Btn::new(cx, Some("back"), Some("All apps"), &BACK, None, &p.c)?;
         back.at(cx, 0.0, hy);
@@ -1260,7 +1315,7 @@ impl All {
         let (k, z) = (&cx.k, &cx.z);
         let gap = z.p(12.0);
         let w = (z.bw - 3.0 * gap) / 4.0;
-        let ch = (3.0 * z.ch - z.p(7.0)) / 2.0;
+        let ch = (z.gh - z.p(7.0)) / 2.0;
         for (i, (cat, _, name)) in CATS.iter().enumerate() {
             let (c, r) = ((i % 4) as f32, (i / 4) as f32);
             let x = ((w + gap) * c).round();
@@ -1280,13 +1335,14 @@ impl All {
             }
             let ids = in_cat(d, *cat, late);
             let name = |id: &str| name_of(d, id);
-            let list = shows(&ids, 4, false, false, &name);
-            self.cards[i].plate.set(cx, 0.0, 0.0, pw, ph, Grid { small: false, cols: 2, rows: 2, card: true }, &list, GROUP)?;
+            let rows = ((ph / (50.0 * z.s)) as usize).clamp(2, 6);
+            let list = shows(&ids, 3 * rows, false, false, &name);
+            self.cards[i].plate.set(cx, 0.0, 0.0, pw, ph, Grid { small: false, cols: 3, rows, card: true }, &list, GROUP)?;
         }
         Ok(())
     }
     pub fn card_h(cx: &Cx) -> f32 {
-        ((3.0 * cx.z.ch - cx.z.p(7.0)) / 2.0).round()
+        ((cx.z.gh - cx.z.p(7.0)) / 2.0).round()
     }
     /// One category's apps, by name.
     pub fn detail(&mut self, cx: &Cx, d: &Snapshot, cat: Cat) -> Result<()> {
@@ -1359,7 +1415,7 @@ impl RecPage {
         let p = Page::new(cx, z.p(16.0), into)?;
         let mut back = Btn::new(cx, Some("back"), Some("Recent"), &BACK, None, &p.c)?;
         back.at(cx, 0.0, ((z.hd - z.p(30.0)) / 2.0).round());
-        let mut list = Scroll::new(&cx.k, z.bw, 3.0 * z.ch, z.p(18.0))?;
+        let mut list = Scroll::new(&cx.k, z.bw, z.gh, z.p(18.0))?;
         list.n.at(&cx.k, 0.0, z.hd);
         p.c.InsertAtTop(&list.n.v)?;
         let bar = Bar::new(cx, &list, z.bw, z.hd, &p.c)?;
@@ -1487,7 +1543,7 @@ impl SetPage {
     pub fn fill(&mut self, cx: &Cx, d: &Snapshot) -> Result<()> {
         let (k, z) = (&cx.k, &cx.z);
         let w = ((z.bw - z.gap) / 2.0).round();
-        let rh = 3.0 * z.ch / 7.0;
+        let rh = z.gh / 7.0;
         for (i, s) in d.sets.iter().take(14).enumerate() {
             if let Some(r) = self.rows.get_mut(i).filter(|r| r.id == s.id) {
                 if let Some(n) = &mut r.knob {

@@ -144,7 +144,7 @@ pub struct Grid {
     pub small: bool,
     pub cols: usize,
     pub rows: usize,
-    /// a category's card: a little closer than a group
+    /// a category's card
     pub card: bool,
 }
 
@@ -286,32 +286,28 @@ impl Place {
         self.what = what.clone();
         let cols = if g.small { 2 } else { g.cols };
         let (c, r) = ((i % cols) as f32, (i / cols) as f32);
-        let pi = if g.small { (w * 0.36).round() } else if g.card { z.pc } else { z.pi };
         if g.small {
             (self.x, self.y, self.w, self.h) = (w * (0.12 + 0.4 * c), h * (0.12 + 0.4 * r), w * 0.36, h * 0.36);
         } else {
-            let (pq, po) = if g.card { (0.0, 7.0 * z.s) } else { (8.0 * z.s, 3.0 * z.s) };
-            let cw = (w + pq) / g.cols as f32;
-            let rh = (h - 6.0 * z.s) / g.rows as f32;
-            (self.x, self.y, self.w, self.h) = ((cw * c + po).round(), (rh * r + 3.0 * z.s).round(), (cw - 14.0 * z.s).round(), rh.round());
+            // close together, one beside the other: no gap where a click finds nothing
+            let (px, py) = (4.0 * z.s, 3.0 * z.s);
+            let (cw, rh) = ((w - 2.0 * px) / g.cols as f32, (h - 2.0 * py) / g.rows as f32);
+            (self.x, self.y) = ((cw * c + px).round(), (rh * r + py).round());
+            (self.w, self.h) = ((cw * (c + 1.0) + px).round() - self.x, (rh * (r + 1.0) + py).round() - self.y);
         }
+        let (pi, fs, lh, gap, top) = self.inner(cx, g);
         self.root.to_xy(k, self.x, self.y, how);
         self.root.pivot(self.w / 2.0, self.h / 2.0);
         // the name under the icon
-        let fs = z.fs - if g.card { 2.0 } else { 1.5 } * z.s;
-        let lh = 1.25 * fs;
-        let gap = if g.card { 4.0 } else { 5.0 } * z.s;
-        let top = ((self.h - pi - gap - lh) / 2.0).round();
         let text = match what {
             What::App(_, n) => short(n).to_string(),
             What::More(n, _) => format!("{n} more"),
             What::Add => "Add".into(),
         };
         let mut st = Sty::new(fs, 400, lh).center();
-        if g.card {
-            st.near = 0.15 * z.s;
-        }
-        let room = (self.w + if g.card { 15.0 } else { 8.0 } * z.s).round();
+        st.near = 0.15 * z.s;
+        // (in steps: a width that is dragged does not write every name again for each pixel)
+        let room = ((self.w - z.s) / 4.0).floor() * 4.0;
         if g.small {
             // it fades where it stands, and takes no room
             self.label.pic.n.go(k, P::O, 0.0, How::Now);
@@ -377,6 +373,15 @@ impl Place {
         Ok(())
     }
 
+    /// Icon, type, line, gap and the icon's top: as large as the place allows.
+    fn inner(&self, cx: &Cx, g: Grid) -> (f32, f32, f32, f32, f32) {
+        let z = &cx.z;
+        let (fs, gap) = (z.fs - 2.5 * z.s, 3.0 * z.s);
+        let lh = 1.25 * fs;
+        let pi = if g.small { self.w.round() } else { (self.h - gap - lh - 5.0 * z.s).min(self.w - 10.0 * z.s).clamp(28.0 * z.s, 36.0 * z.s).round() };
+        (pi, fs, lh, gap, ((self.h - pi - gap - lh) / 2.0).round())
+    }
+
     /// The icon's place and size, for how it is touched now.
     fn look(&self, cx: &Cx, g: Grid, how: How) {
         let z = &cx.z;
@@ -385,10 +390,7 @@ impl Place {
             i.place(self.w / 2.0, self.h / 2.0, self.w, how);
             return;
         }
-        let pi = if g.card { z.pc } else { z.pi };
-        let fs = z.fs - if g.card { 2.0 } else { 1.5 } * z.s;
-        let gap = if g.card { 4.0 } else { 5.0 } * z.s;
-        let top = ((self.h - pi - gap - 1.25 * fs) / 2.0).round();
+        let (pi, _, _, _, top) = self.inner(cx, g);
         let left = ((self.w - pi) / 2.0).round();
         let (up, big) = if self.on { (z.p(1.0), 1.07) } else { (0.0, 1.0) };
         i.place(left + pi / 2.0, top + pi / 2.0 - up, pi * big, how);
@@ -492,8 +494,15 @@ impl Tile {
 
     pub fn set(&mut self, cx: &Cx, face: Face, w: f32, h: f32, how: How) -> Result<()> {
         let (k, z) = (&cx.k, &cx.z);
+        if self.w != w
+            && let Some(r) = self.ring.take()
+        {
+            r.n.off();
+        }
         (self.w, self.h) = (w, h);
         self.wrap.pivot(w / 2.0, h / 2.0);
+        // (in steps, see `Place::set`)
+        let room = |side: f32| ((w - side) / 8.0).floor() * 8.0;
         let st = Sty::new(z.fs, 400, 1.28 * z.fs).center();
         match face {
             Face::App { id, name } => {
@@ -502,26 +511,30 @@ impl Tile {
                     self.kids.InsertAtBottom(&i.visual())?;
                     self.icon = Some(i);
                 }
-                self.name.set(k, name, &st.lines(2), w - z.p(12.0));
-                self.name.place(k, z.p(6.0), z.p(11.0) + z.ic + z.p(7.0), How::Now);
+                let r = room(z.p(8.0));
+                self.name.set(k, name, &st.lines(2), r);
+                self.name.place(k, ((w - r) / 2.0).round(), z.p(11.0) + z.ic + z.p(7.0), How::Now);
                 self.look(cx, how);
             }
             Face::Add => {
                 if self.plus.is_none() {
                     let mut s = Shape::new(k, z.ic * 0.27, cx.t.fill, Some((z.p(1.5), cx.t.fill2)))?;
                     let i = sign_icon(k, &cx.ic, "plus", cx.t.tx2)?;
-                    let (mx, my) = Self::mid(cx);
-                    s.n.at(k, mx - z.ic / 2.0, my - z.ic / 2.0);
                     s.n.to_wh(k, z.ic, z.ic, How::Now);
                     s.n.pivot(z.ic / 2.0, z.ic / 2.0);
-                    i.place(mx, my, z.ic * 0.44, How::Now);
                     self.kids.InsertAtTop(&s.n.v)?;
                     self.kids.InsertAtTop(&i.visual())?;
                     self.plus = Some((s, i));
                 }
-                self.name.set(k, "Add", &st, w - z.p(12.0));
+                if let Some((s, i)) = &mut self.plus {
+                    let (mx, my) = Self::mid(cx);
+                    s.n.to_xy(k, mx - z.ic / 2.0, my - z.ic / 2.0, how);
+                    i.place(mx, my, z.ic * 0.44, how);
+                }
+                let r = room(z.p(8.0));
+                self.name.set(k, "Add", &st, r);
                 self.name.pic.color(k, cx.t.tx2, 0.0);
-                self.name.place(k, z.p(6.0), z.p(11.0) + z.ic + z.p(7.0), How::Now);
+                self.name.place(k, ((w - r) / 2.0).round(), z.p(11.0) + z.ic + z.p(7.0), How::Now);
             }
             Face::Group { name, grid, list } => {
                 if self.plate.is_none() {
@@ -542,9 +555,10 @@ impl Tile {
                 if let Some(p) = &mut self.plate {
                     p.set(cx, px, py, pw, ph, grid, &list, how)?;
                 }
-                self.name.set(k, name, &st, w - z.p(8.0) - z.p(12.0));
+                let r = room(z.p(20.0));
+                self.name.set(k, name, &st, r);
                 let first = self.name.x == 0.0;
-                let (nx, ny) = (z.p(4.0) + z.p(6.0), h - z.ch + z.ic + z.p(15.0) + z.p(4.0));
+                let (nx, ny) = (((w - r) / 2.0).round(), h - z.ch + z.ic + z.p(15.0) + z.p(4.0));
                 self.name.place(k, nx, ny, if first { How::Now } else { how });
                 for (i, _) in [0, 1].iter().enumerate() {
                     let (x, y) = self.edge_at(cx, i == 0);
@@ -560,13 +574,13 @@ impl Tile {
     /// The plate in a tile of this size.
     pub fn plate_at(cx: &Cx, small: bool, w: f32, h: f32) -> (f32, f32, f32, f32) {
         let z = &cx.z;
-        if small { (((w - z.ic) / 2.0).round(), z.p(11.0), z.ic, z.ic) } else { (z.p(4.0), z.p(6.0), w - 2.0 * z.p(4.0), h - z.ch + z.ic + z.p(6.0)) }
+        if small { (((w - z.ic) / 2.0).round(), z.p(11.0), z.ic, z.ic) } else { (z.p(4.0), z.p(4.0), w - 2.0 * z.p(4.0), h - z.ch + z.ic + z.p(11.0)) }
     }
     /// The bar on the left (or right) edge of a group.
     fn edge_at(&self, cx: &Cx, left: bool) -> (f32, f32) {
         let z = &cx.z;
         let small = self.plate.as_ref().is_none_or(|p| p.grid.small);
-        let y = z.p(6.0) + ((self.h - z.ch + z.ic + z.p(6.0)) / 2.0 - z.p(14.0)).round();
+        let y = z.p(4.0) + ((self.h - z.ch + z.ic + z.p(11.0)) / 2.0 - z.p(14.0)).round();
         (self.edge_x(cx, left, small) + z.p(5.5), y)
     }
     /// The 16 pixels where the edge can be pulled.
@@ -730,13 +744,23 @@ impl RecRow {
     fn words(&mut self, cx: &Cx, name: &str, sub: &str) {
         let (k, z) = (&cx.k, &cx.z);
         let x = z.p(12.0) + z.p(31.0) + z.p(12.0);
-        let room = self.w - x - z.p(12.0);
+        let room = ((self.w - x - z.p(8.0)) / 8.0).floor() * 8.0;
         let (a, b) = (1.35 * z.fs, 1.35 * 0.9 * z.fs);
         let top = (z.fr - a - b) / 2.0;
         self.name.set(k, name, &Sty::new(z.fs, 400, a), room);
         self.name.place(k, x, top, How::Now);
         self.sub.set(k, sub, &Sty::new(z.fs * 0.9, 400, b), room);
         self.sub.place(k, x, top + a, How::Now);
+    }
+    /// Another width (the line beside Recent is dragged). The words are only cut anew every few pixels.
+    pub fn wide(&mut self, cx: &Cx, w: f32) {
+        if self.w == w {
+            return;
+        }
+        self.w = w;
+        self.wrap.pivot(w / 2.0, cx.z.fr / 2.0);
+        let (name, sub) = (self.name.text.clone(), self.sub.text.clone());
+        self.words(cx, &name, &sub);
     }
     pub fn sub(&mut self, cx: &Cx, sub: &str) {
         let name = self.name.text.clone();

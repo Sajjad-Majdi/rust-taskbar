@@ -69,7 +69,7 @@ pub struct Group {
     /// stays the same while the group lives (motion and the open group go by it)
     pub key: u32,
     pub name: String,
-    /// places: 1 (small), 4, 6 or 9
+    /// places: 1 (small), 4, 6, 9, 12 or 16
     pub size: u8,
     /// app ids
     pub ids: Vec<String>,
@@ -128,6 +128,8 @@ pub struct Snapshot {
     pub sets: Vec<Set>,
     /// All apps opens with the categories (the last choice)
     pub all_cats: bool,
+    /// how wide Recent stands beside the favourites, in units of the page (0: as it is made)
+    pub split: f32,
 }
 
 /// What the user did. The service carries it out (or only notes it, `dry`), saves, and sends a new `Snapshot` when
@@ -137,6 +139,8 @@ pub enum Act {
     /// the whole new order (drag, group, resize, rename, remove, undo): the menu holds the list while it is open
     Favs(Vec<Fav>),
     AllCats(bool),
+    /// the line between Recent and the favourites was moved
+    Split(f32),
     MoveCat { id: String, cat: Cat },
     /// undo of a move: the hand's choice as it was before
     UnmoveCat { id: String, before: Option<Cat> },

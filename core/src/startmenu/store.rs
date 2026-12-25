@@ -23,6 +23,7 @@ pub struct Store {
     /// moved by hand, the last one first
     pub moved: Vec<(String, Cat)>,
     pub all_cats: bool,
+    pub split: f32,
     pub cats: BTreeMap<String, Answer>,
     /// the table of known names the answers come from
     pub table: u32,
@@ -118,14 +119,14 @@ impl Store {
                 g if g["apps"].is_array() => Some(Fav::Group(Group {
                     key: g["key"].as_u64().unwrap_or(0) as u32,
                     name: text(&g["name"]),
-                    size: g["size"].as_u64().unwrap_or(1).min(9) as u8,
+                    size: g["size"].as_u64().unwrap_or(1).min(16) as u8,
                     ids: g["apps"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect(),
                 })),
                 _ => None,
             })
             .collect();
         let mut rest = v.as_object().cloned().unwrap_or_default();
-        for k in ["v", "favs", "moved", "all_cats", "cats", "table", "seen", "hidden", "names", "gone", "migrated"] {
+        for k in ["v", "favs", "moved", "all_cats", "split", "cats", "table", "seen", "hidden", "names", "gone", "migrated"] {
             rest.remove(k);
         }
         let times = |k: &str| map(k).into_iter().filter_map(|(k, x)| Some((k, x.as_u64()?))).collect();
@@ -133,6 +134,7 @@ impl Store {
             favs: favs::clean(favs),
             moved: v["moved"].as_array().into_iter().flatten().filter_map(|x| Some((x[0].as_str()?.to_string(), cats::from_key(x[1].as_str()?)?))).collect(),
             all_cats: v["all_cats"].as_bool().unwrap_or(false),
+            split: v["split"].as_f64().filter(|w| (0.0..2000.0).contains(w)).unwrap_or(0.0) as f32,
             cats: map("cats").into_iter().filter_map(|(k, x)| Some((k, Answer { cat: cats::from_key(x[0].as_str()?)?, step: x[1].as_u64()? as u8 }))).collect(),
             table: v["table"].as_u64().unwrap_or(0) as u32,
             seen: map("seen").into_iter().map(|(k, x)| (k, Seen { name: text(&x[0]), added: x[1].as_u64().unwrap_or(0) })).collect(),
@@ -158,6 +160,7 @@ impl Store {
         v.insert("favs".into(), json!(favs));
         v.insert("moved".into(), self.moved.iter().map(|(id, c)| json!([id, cats::key(*c)])).collect());
         v.insert("all_cats".into(), json!(self.all_cats));
+        v.insert("split".into(), json!(self.split));
         v.insert("cats".into(), Value::Object(self.cats.iter().map(|(k, a)| (k.clone(), json!([cats::key(a.cat), a.step]))).collect()));
         v.insert("table".into(), json!(self.table));
         v.insert("seen".into(), Value::Object(self.seen.iter().map(|(k, s)| (k.clone(), json!([s.name, s.added]))).collect()));
@@ -320,7 +323,11 @@ mod tests {
 
     #[test]
     fn everything_comes_back_from_the_file() {
-        let mut s = Store { favs: vec![a("x"), g(3, &["y", "z"])], all_cats: true, table: 1, migrated: json!({"at": 5}), ..Default::default() };
+        let mut s = Store { favs: vec![a("x"), g(3, &["y", "z"])], all_cats: true, split: 180.5, table: 1, migrated: json!({"at": 5}), ..Default::default() };
+        // a big dense group is as big when it is read again
+        let Fav::Group(mut big) = g(9, &["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"]) else { unreachable!() };
+        big.size = 16;
+        s.favs.push(Fav::Group(big));
         s.move_cat("x", Some(Cat::Game));
         s.move_cat("y", Some(Cat::Net));
         s.cats.insert("x".into(), Answer { cat: Cat::Dev, step: 6 });

@@ -597,7 +597,7 @@ unsafe extern "system" fn hand_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
 fn ime_place(h: HWND) {
     let Some((x, y, hh, at, mon)) = read(|m| {
         let z = &m.cx.z;
-        let (e, dx, dy) = if m.s.home.name.focus { (&m.s.home.name, z.bx, z.by) } else { (&m.s.search.edit, 0.0, 0.0) };
+        let (e, dx, dy) = if m.s.home.name.focus { (&m.s.home.name, z.bx + z.fx, z.by) } else { (&m.s.search.edit, 0.0, 0.0) };
         let (x, y, hh) = e.caret_at();
         (x + dx, y + dy, hh, m.at, m.place.mon)
     }) else {

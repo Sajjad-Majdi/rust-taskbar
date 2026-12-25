@@ -84,7 +84,7 @@ pub fn plan(bar: &Value, apps: &[App]) -> Plan {
         Some(why) => {
             key += 1;
             made.push(json!([ids.len(), why]));
-            out.push(Fav::Group(Group { key, name: name.trim().to_string(), size: 1, ids: ids.to_vec() }));
+            out.push(Fav::Group(Group { key, name: name.trim().to_string(), size: favs::fit(ids.len()), ids: ids.to_vec() }));
         }
         None => left.push(json!(ids.len())),
     };

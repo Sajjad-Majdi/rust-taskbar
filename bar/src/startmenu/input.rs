@@ -34,11 +34,17 @@ impl Menu {
     /// The box a group's name is written in.
     fn name_box(&self) -> Option<R> {
         let n = &self.s.home.name;
-        (self.view == View::Home && self.group.is_some()).then(|| R::new(self.cx.z.bx + n.x, self.cx.z.by + n.y, n.w, n.h))
+        (self.view == View::Home && self.group.is_some()).then(|| R::new(self.cx.z.bx + self.cx.z.fx + n.x, self.cx.z.by + n.y, n.w, n.h))
+    }
+    /// The line between Recent and the favourites is easy to take: it is as wide as the room around it.
+    fn on_line(&self, x: f32, y: f32) -> bool {
+        let z = &self.cx.z;
+        let mid = z.bx + z.rw + z.gap / 2.0;
+        self.view == View::Home && (x - mid).abs() <= z.p(8.0) && y >= z.by + z.hd && y < z.by + z.bh
     }
     pub fn pointer(&self) -> Pointer {
         let (x, y) = self.mouse;
-        if matches!(self.hold, Some(Hold::Edge { .. })) {
+        if matches!(self.hold, Some(Hold::Edge { .. } | Hold::Line { .. })) {
             return Pointer::Wide;
         }
         if matches!(self.hold, Some(Hold::Text(_))) {
@@ -47,7 +53,7 @@ impl Menu {
         if self.hold.is_some() || self.pop.open && self.pop.r.has(x, y) {
             return Pointer::Arrow;
         }
-        if self.edge_at(x, y).is_some() {
+        if self.edge_at(x, y).is_some() || self.on_line(x, y) {
             return Pointer::Wide;
         }
         let clear = &self.s.search.clear;
@@ -67,7 +73,7 @@ impl Menu {
         let cx = self.cx.clone();
         match &self.hold {
             Some(Hold::Text(name)) => {
-                let (name, dx) = (*name, if *name { cx.z.bx } else { 0.0 });
+                let (name, dx) = (*name, if *name { cx.z.bx + cx.z.fx } else { 0.0 });
                 let e = if name { &mut self.s.home.name } else { &mut self.s.search.edit };
                 e.drag(&cx, x - dx);
                 return;
@@ -87,6 +93,10 @@ impl Menu {
                     self.press_look(&key, false);
                 }
                 return;
+            }
+            Some(Hold::Line { x: sx, rw, .. }) => {
+                let to = (rw + x - sx).max(1.0);
+                return self.split_to(to);
             }
             Some(Hold::Edge { x: sx, on, .. }) => {
                 if *on || (x - sx).abs() >= 7.0 * cx.z.s {
@@ -138,6 +148,8 @@ impl Menu {
         if let Some(l) = self.list_now() {
             self.bar_look(l, bar == Some(l));
         }
+        let line = self.on_line(x, y);
+        self.s.home.hold_line(&cx, line as u8);
         let edge = self.edge_at(x, y);
         let group = self.over_group(x, y).or(edge.map(|e| e.0));
         self.edge_look(group.map(|g| (g, edge.filter(|e| e.0 == g).map(|e| e.1))));
@@ -194,7 +206,7 @@ impl Menu {
                 self.focus_name(true);
             }
             self.set_cur(None, By::None);
-            self.s.home.name.down(&cx, x - cx.z.bx, shift, clicks);
+            self.s.home.name.down(&cx, x - cx.z.bx - cx.z.fx, shift, clicks);
             self.hold = Some(Hold::Text(true));
             return;
         }
@@ -220,6 +232,18 @@ impl Menu {
             let s = self.scroll_mut(l).y.now();
             self.hold = Some(Hold::Bar(l, y, s));
             return self.bar_look(l, true);
+        }
+        if self.on_line(x, y) {
+            self.set_cur(None, By::None);
+            if clicks == 2 {
+                // back to how it is made
+                self.split_to(0.0);
+                self.out.push(Out::Act(rtbcore::startmenu::Act::Split(0.0)));
+            } else {
+                self.s.home.hold_line(&cx, 2);
+                self.hold = Some(Hold::Line { x, rw: cx.z.rw, was: self.split });
+            }
+            return;
         }
         if let Some((g, left)) = self.edge_at(x, y) {
             let Some(f) = favs::group(&self.favs, g) else { return };
@@ -280,6 +304,13 @@ impl Menu {
                 let on = self.bar_at(x, y) == Some(l);
                 self.bar_look(l, on);
             }
+            Some(Hold::Line { was, .. }) => {
+                let on = self.on_line(x, y);
+                self.s.home.hold_line(&cx, on as u8);
+                if self.split != was {
+                    self.out.push(Out::Act(rtbcore::startmenu::Act::Split(self.split)));
+                }
+            }
             Some(Hold::Edge { group, on: true, .. }) => self.end_edge(group),
             h @ Some(Hold::Tile(_) | Hold::App(_)) => {
                 self.hold = h;
@@ -301,7 +332,7 @@ impl Menu {
                 self.focus_name(name);
             }
             // the caret goes to the pointer, unless it is on the selected text
-            let dx = if name { cx.z.bx } else { 0.0 };
+            let dx = if name { cx.z.bx + cx.z.fx } else { 0.0 };
             let e = self.field();
             if !e.on_sel(x - dx) {
                 e.down(&cx, x - dx, false, 1);
@@ -359,7 +390,7 @@ impl Menu {
         if self.pop.open {
             return self.hide_pop();
         }
-        if matches!(self.hold, Some(Hold::Tile(_) | Hold::App(_) | Hold::Edge { .. })) {
+        if matches!(self.hold, Some(Hold::Tile(_) | Hold::App(_) | Hold::Edge { .. } | Hold::Line { .. })) {
             return self.stop_hold();
         }
         if !self.s.search.edit.text().is_empty() {
@@ -406,7 +437,7 @@ impl Menu {
             return true;
         }
         // while something is in the hand only Esc counts (a change now would be taken back by the drop)
-        if matches!(self.hold, Some(Hold::Tile(_) | Hold::App(_) | Hold::Edge { .. })) {
+        if matches!(self.hold, Some(Hold::Tile(_) | Hold::App(_) | Hold::Edge { .. } | Hold::Line { .. })) {
             if vk == VK_ESCAPE {
                 self.stop_hold();
             }
@@ -442,7 +473,7 @@ impl Menu {
                 }
                 0x5D => {
                     let (x, y, h) = self.s.home.name.caret_at();
-                    self.text_menu(cx.z.bx + x, cx.z.by + y + h, can_paste);
+                    self.text_menu(cx.z.bx + cx.z.fx + x, cx.z.by + y + h, can_paste);
                 }
                 _ => return self.field_key(vk, ctrl, shift),
             }
@@ -676,10 +707,10 @@ impl Menu {
         };
         let Some(i) = self.favs.iter().position(|f| super::pages::tile_key(f) == key) else { return false };
         self.last_key = true;
-        let c = favs::pack(&self.favs).0[i];
+        let c = favs::pack(&self.favs, self.cx.z.cols).0[i];
         let mut v: Vec<Fav> = self.favs.clone();
         let f = v.remove(i);
-        let j = favs::best_index(&v, &f, clamp(c.col as f32 + dx as f32, 0.0, (favs::COLS - c.w) as f32), (c.row as f32 + dy as f32).max(0.0), i as f32 + dx as f32 * 0.5);
+        let j = favs::best_index(&v, &f, clamp(c.col as f32 + dx as f32, 0.0, (self.cx.z.cols - c.w) as f32), (c.row as f32 + dy as f32).max(0.0), i as f32 + dx as f32 * 0.5, self.cx.z.cols);
         v.insert(j, f);
         self.change_favs(v, None);
         if let Some(i) = self.cur.clone().and_then(|k| self.item(&k)) {

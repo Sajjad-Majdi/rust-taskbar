@@ -94,7 +94,7 @@ fn a_life_of_the_menu() {
     assert_eq!(s.favs.len(), 3);
     assert_eq!(s.favs[0], Fav::App(id("Elm")));
     // an app that is not there now is not shown, and not forgotten
-    assert!(matches!(&s.favs[1], Fav::Group(g) if g.name == "درس" && g.ids == [id("Alba"), id("Birch")] && g.size == 1));
+    assert!(matches!(&s.favs[1], Fav::Group(g) if g.name == "درس" && g.ids == [id("Alba"), id("Birch")]));
     assert_eq!(s.favs[2], Fav::App(id("Cedar")));
     // his name for an app, and the order that follows it
     assert_eq!(s.apps.last().unwrap().app.name, "Zebra");

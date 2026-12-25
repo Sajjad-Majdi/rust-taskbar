@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use windows::UI::Composition::{CompositionMaskBrush, CompositionSurfaceBrush, SpriteVisual};
+use windows::UI::Composition::{CompositionMaskBrush, CompositionStretch, CompositionSurfaceBrush, SpriteVisual};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::core::Result;
@@ -365,6 +365,7 @@ impl Icons {
             }
             cv.bitmap(&b, r, 1.0);
         }) {
+            let _ = e.brush.SetStretch(CompositionStretch::None);
             let _ = e.brush.SetSurface(&p);
             e.got.set(true);
         }
@@ -426,6 +427,14 @@ impl Icons {
         if let Some(p) = pic {
             let _ = e.brush.SetSurface(&p);
             e.got.set(true);
+        } else {
+            // until it is read, the nearest size that is there already stands in for it: never an empty place
+            let map = self.map.borrow();
+            let near = map.iter().filter(|((w, _, sh), o)| w == what && *sh == shadow && o.got.get()).min_by_key(|((_, p, _), _)| p.abs_diff(px));
+            if let Some(p) = near.and_then(|(_, o)| o.brush.Surface().ok()) {
+                let _ = e.brush.SetStretch(CompositionStretch::Fill);
+                let _ = e.brush.SetSurface(&p);
+            }
         }
         self.map.borrow_mut().insert(key, e.clone());
         Some(e)

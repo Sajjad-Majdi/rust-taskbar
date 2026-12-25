@@ -117,14 +117,20 @@ pub struct Sz {
     pub w: f32,
     pub h: f32,
     pub pad: f32,
+    /// a tile of the favourites
     pub cw: f32,
     pub ch: f32,
-    /// a row of Recent
+    /// its width before Recent beside it is made wider or narrower
+    cw0: f32,
+    /// the columns of the favourites
+    pub cols: usize,
+    /// how wide Recent is, and where the favourites begin
+    pub rw: f32,
+    pub fx: f32,
+    /// a row of Recent, and how many there are
     pub fr: f32,
+    pub rows: usize,
     pub ic: f32,
-    /// icons in a group's plate; in a category's card
-    pub pi: f32,
-    pub pc: f32,
     pub gap: f32,
     pub sh: f32,
     pub hd: f32,
@@ -138,6 +144,8 @@ pub struct Sz {
     pub by: f32,
     pub bw: f32,
     pub bh: f32,
+    /// the height of its lists (under the heading)
+    pub gh: f32,
 }
 
 impl Sz {
@@ -151,21 +159,41 @@ impl Sz {
         } else {
             2
         };
-        // (W, pad, cw, ch, fr, ic, pi, gap, fs, sh, hd, ft, sfs, ib)
-        let t: [f32; 14] = [
-            [796.0, 16.0, 99.0, 97.0, 48.5, 42.0, 35.0, 22.0, 13.0, 50.0, 34.0, 56.0, 18.0, 40.0],
-            [880.0, 20.0, 108.0, 108.0, 54.0, 48.0, 40.0, 28.0, 13.5, 54.0, 36.0, 62.0, 19.0, 42.0],
-            [1010.0, 20.0, 124.0, 122.0, 61.0, 56.0, 47.0, 32.0, 14.5, 60.0, 40.0, 70.0, 20.5, 46.0],
+        // (W, pad, cw, ch, fr, ic, gap, fs, sh, hd, ft, sfs, ib)
+        let t: [f32; 13] = [
+            [796.0, 16.0, 99.0, 94.0, 48.0, 42.0, 22.0, 13.0, 50.0, 34.0, 56.0, 18.0, 40.0],
+            [880.0, 20.0, 108.0, 102.0, 51.0, 48.0, 28.0, 13.5, 54.0, 36.0, 62.0, 19.0, 42.0],
+            [1010.0, 20.0, 124.0, 114.0, 57.0, 56.0, 32.0, 14.5, 60.0, 40.0, 70.0, 20.5, 46.0],
         ][class as usize];
-        let high = t[1] + t[9] + 12.0 + t[10] + t[3] * 3.0 + 14.0 + t[11];
+        // five rows where there is room for them: three quarters of the free height at most, three rows at least
+        let rest = t[1] + t[8] + 12.0 + t[9] + 14.0 + t[10];
+        let list = (uh * 0.75 - rest).clamp(t[3] * 3.0, t[3] * 5.0);
+        let high = rest + list;
         // too small a monitor: everything a little smaller
         let s = scale.min((w - 24.0 * scale).max(300.0) / t[0]).min((h - 18.0 * scale).max(200.0) / high);
         let p = |v: f32| (v * s).round();
-        let (pad, cw, ch, hd, sh, ft) = (p(t[1]), p(t[2]), p(t[3]), p(t[10]), p(t[9]), p(t[11]));
+        let (pad, cw, ch, hd, sh, ft) = (p(t[1]), p(t[2]), p(t[3]), p(t[9]), p(t[8]), p(t[10]));
         let w = p(t[0]);
         let by = pad + sh + p(12.0);
-        let bh = hd + 3.0 * ch;
-        Sz { class, s, w, h: by + bh + p(14.0) + ft, pad, cw, ch, fr: ch / 2.0, ic: p(t[5]), pi: p(t[6]), pc: p(t[5] * 0.75), gap: p(t[7]), sh, hd, ft, ib: p(t[13]), fs: t[8] * s, sfs: t[12] * s, bx: pad, by, bw: w - 2.0 * pad, bh }
+        let (gh, fr) = (p(list), p(t[4]));
+        let bh = hd + gh;
+        let mut z = Sz { class, s, w, h: by + bh + p(14.0) + ft, pad, cw, ch, cw0: cw, cols: 5, rw: 0.0, fx: 0.0, fr, rows: ((gh + 1.0) / fr) as usize, ic: p(t[5]), gap: p(t[6]), sh, hd, ft, ib: p(t[12]), fs: t[7] * s, sfs: t[11] * s, bx: pad, by, bw: w - 2.0 * pad, bh, gh };
+        z.split(0.0);
+        z
+    }
+    /// Recent gets `rw` pixels (0: what five columns leave), the favourites the rest, with as many columns as fit.
+    pub fn split(&mut self, rw: f32) {
+        let made = self.bw - self.gap - 5.0 * self.cw0;
+        let rw = if rw > 0.0 { rw } else { made };
+        self.rw = rw.min((self.bw / 2.0).floor()).max(self.p(170.0)).round();
+        self.fx = self.rw + self.gap;
+        let w = self.bw - self.fx;
+        self.cols = ((w / (self.cw0 * 0.92)) as usize).clamp(3, 8);
+        self.cw = (w / self.cols as f32).floor();
+    }
+    /// The favourites' width.
+    pub fn gw(&self) -> f32 {
+        self.cols as f32 * self.cw
     }
     /// `v` units of the page in whole pixels.
     pub fn p(&self, v: f32) -> f32 {
@@ -183,17 +211,22 @@ mod tests {
 
     #[test]
     fn the_three_sizes_are_the_pages() {
-        for (w, h, pw, ph) in [(1366.0, 718.0, 796.0, 473.0), (1920.0, 1030.0, 880.0, 522.0), (2560.0, 1390.0, 1010.0, 582.0)] {
+        for (w, h, pw, ph) in [(1366.0, 718.0, 796.0, 539.0), (1920.0, 1030.0, 880.0, 708.0), (2560.0, 1390.0, 1010.0, 786.0)] {
             let z = Sz::new(w, h, 1.0);
             assert_eq!((z.w, z.h), (pw, ph));
             for s in [1.25, 1.5, 1.75, 2.0] {
                 let z = Sz::new(w * s, h * s, s);
                 assert!((z.w - pw * s).abs() < 1.0 && (z.h - ph * s).abs() < 5.0, "{s}: {} {}", z.w, z.h);
                 // everything on whole pixels
-                for v in [z.w, z.h, z.pad, z.cw, z.ch, z.ic, z.pi, z.by, z.bh] {
+                for v in [z.w, z.h, z.pad, z.cw, z.ch, z.ic, z.rw, z.fx, z.by, z.bh] {
                     assert_eq!(v, v.round());
                 }
-                assert!(z.w - 2.0 * z.pad >= 5.0 * z.cw + z.gap);
+                assert!(z.h <= h * s * 0.75 + 2.0 && z.cols == 5 && z.fx + z.gw() <= z.bw);
+                for (rw, cols) in [(1.0, 6), (9999.0, 3)] {
+                    let mut z = z;
+                    z.split(rw);
+                    assert!(z.cols == cols && z.fx + z.gw() <= z.bw && z.rw >= 169.0 * s && z.rw <= z.bw / 2.0, "{z:?}");
+                }
             }
         }
         // too small: it shrinks and still fits

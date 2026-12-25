@@ -129,6 +129,8 @@ pub enum Hold {
     Text(bool),
     /// pressed, not yet moved
     Press { key: Key, x: f32, y: f32 },
+    /// the line between Recent and the favourites: where it was taken, and how wide Recent was
+    Line { x: f32, rw: f32, was: f32 },
     /// an edge of a group: pressed or pulled
     Edge { group: u32, left: bool, x: f32, base: usize, count: usize, size: u8, on: bool },
     Slider(Key),
@@ -185,6 +187,8 @@ pub struct Menu {
     pub group: Option<u32>,
     pub view: View,
     under: View,
+    /// how wide Recent stands, in units of the page (0: as it is made)
+    pub split: f32,
     pub cats: bool,
     pub cat: Option<Cat>,
     pub choose: bool,
@@ -283,6 +287,7 @@ impl Menu {
             group: None,
             view: View::Home,
             under: View::Home,
+            split: 0.0,
             cats: false,
             cat: None,
             choose: false,
@@ -327,6 +332,7 @@ impl Menu {
         k.motion.set(false);
         self.cx.ic.clear();
         self.cx.z = sizes(&self.place);
+        self.cx.z.split(self.split * self.cx.z.s);
         self.cx.ic.scale.set(self.cx.z.s);
         self.behind = if self.look.blur { behind(&self.cx, self.view_wnd, self.test_glass).ok() } else { None };
         self.cx.t = Rc::new(Ton::new(&Look { blur: self.behind.is_some(), ..self.look }));
@@ -427,6 +433,7 @@ impl Menu {
                         self.favs = self.data.favs.clone();
                     }
                     self.cats = self.data.all_cats;
+                    self.split_to(self.data.split * self.cx.z.s);
                 }
                 self.fill_first();
                 if apps {
@@ -494,6 +501,20 @@ impl Menu {
             RecItem { key, r: r.clone(), when: w, day }
         };
         self.recent = self.data.recent.iter().map(list).collect();
+    }
+    /// Recent gets this many pixels (0: as it is made), the favourites the rest.
+    pub fn split_to(&mut self, rw: f32) {
+        let old = (self.cx.z.rw, self.cx.z.cols);
+        self.cx.z.split(rw);
+        self.split = if rw > 0.0 { self.cx.z.rw / self.cx.z.s } else { 0.0 };
+        if old == (self.cx.z.rw, self.cx.z.cols) {
+            return;
+        }
+        let cx = self.cx.clone();
+        self.s.home.stand(&cx);
+        self.undo_buttons();
+        self.draw_favs(None);
+        self.after_change();
     }
     /// The first page.
     fn fill_first(&mut self) {
@@ -611,7 +632,7 @@ impl Menu {
         }
     }
     fn showall_look(&mut self) {
-        let seen = self.recent.len() > 6 && !self.undo.as_ref().is_some_and(|u| u.which == 1);
+        let seen = self.recent.len() > self.cx.z.rows && !self.undo.as_ref().is_some_and(|u| u.which == 1);
         self.s.home.showall.root.go(&self.cx.k, P::O, seen as u8 as f32, ease(150.0));
     }
     /// The list was changed by hand: show it, tell the service.
@@ -1095,11 +1116,11 @@ impl Menu {
 
     fn list(&self, l: List) -> (&Scroll, R) {
         let (h, z) = (&self.s.home, &self.cx.z);
-        let gh = 3.0 * z.ch;
-        let page = |w: f32| R::new(z.bx, z.by + z.hd, w, gh);
+        let page = |w: f32| R::new(z.bx, z.by + z.hd, w, z.gh);
+        let favs = R::new(z.bx + z.fx, z.by + z.hd, z.gw(), z.gh);
         match l {
-            List::Fav => (&h.fav, page(5.0 * z.cw)),
-            List::Grp => (&h.grp, page(5.0 * z.cw)),
+            List::Fav => (&h.fav, favs),
+            List::Grp => (&h.grp, favs),
             List::All => (&self.s.all.list, page(z.bw)),
             List::Det => (&self.s.all.det, page(z.bw)),
             List::Rec => (&self.s.rec.list, page(z.bw)),
@@ -1153,6 +1174,14 @@ impl Menu {
         match self.view {
             View::Home => {
                 let h = &s.home;
+                for r in &h.rows {
+                    add(Key::Rec(r.key.clone()), R::new(z.bx, z.by + z.hd + r.y, z.rw, z.fr), None, 6, 3, 0);
+                }
+                if undo == Some(1) {
+                    add(Key::Undo(1), btn(&h.undo[1]), None, 3, 0, 10);
+                } else if self.recent.len() > self.cx.z.rows {
+                    add(Key::ShowAll, btn(&h.showall), None, 7, 0, 10);
+                }
                 if self.group.is_none() {
                     let (ox, oy) = off(List::Fav);
                     let l = Some(List::Fav);
@@ -1162,11 +1191,11 @@ impl Menu {
                             Some(p) if !p.grid.small => {
                                 let g = t.key[2..].parse().unwrap_or(0);
                                 for x in &p.places {
-                                    add(Key::Place(g, x.what.key().into()), R::new(r.x + p.x + x.x, r.y + p.y + x.y, x.w, x.h), l, 2, 1, 0);
+                                    add(Key::Place(g, x.what.key().into()), R::new(r.x + p.x + x.x, r.y + p.y + x.y, x.w, x.h), l, 2, 1, 1);
                                 }
-                                add(Key::Name(g), R::new(r.x + z.p(4.0), r.b() - z.ch + z.ic + z.p(15.0), r.w - 2.0 * z.p(4.0), z.p(27.0)), l, 2, 1, 0);
+                                add(Key::Name(g), R::new(r.x + z.p(4.0), r.b() - z.ch + z.ic + z.p(15.0), r.w - 2.0 * z.p(4.0), z.p(27.0)), l, 2, 1, 1);
                             }
-                            _ => add(Key::Tile(t.key.clone()), r, l, 2, 1, 0),
+                            _ => add(Key::Tile(t.key.clone()), r, l, 2, 1, 1),
                         }
                     }
                     let a = &h.add;
@@ -1175,22 +1204,15 @@ impl Menu {
                     }
                     add(Key::Add, R::new(z.bx + a.x, z.by + a.y, a.side, a.side), None, 4, 0, 10);
                 } else {
-                    add(Key::Back, btn(&h.back), None, 5, 0, 10);
+                    let b = btn(&h.back);
+                    add(Key::Back, R::new(b.x + z.fx, b.y, b.w, b.h), None, 5, 0, 10);
                     let (ox, oy) = off(List::Grp);
                     for t in &h.inside {
-                        add(Key::Inside(t.key[2..].into()), R::new(ox + t.x, oy + t.y, t.w, t.h), Some(List::Grp), 2, 2, 0);
+                        add(Key::Inside(t.key[2..].into()), R::new(ox + t.x, oy + t.y, t.w, t.h), Some(List::Grp), 2, 2, 1);
                     }
                     if undo == Some(0) {
                         add(Key::Undo(0), btn(&h.undo[0]), None, 3, 0, 10);
                     }
-                }
-                for r in &h.rows {
-                    add(Key::Rec(r.key.clone()), R::new(z.bx + h.fx, z.by + z.hd + r.y, h.fw, z.fr), None, 6, 3, 1);
-                }
-                if undo == Some(1) {
-                    add(Key::Undo(1), btn(&h.undo[1]), None, 3, 0, 10);
-                } else if self.recent.len() > 6 {
-                    add(Key::ShowAll, btn(&h.showall), None, 7, 0, 10);
                 }
             }
             View::All => {
@@ -2187,7 +2209,7 @@ impl Menu {
     }
     fn size_menu(&self, g: u32) -> Vec<Option<Line>> {
         let Some(f) = favs::group(&self.favs, g) else { return vec![] };
-        [(1, "Small", "z1"), (4, "4 places", "z4"), (6, "6 places", "z6"), (9, "9 places", "z9")]
+        [(1, "Small", "z1"), (4, "4 places", "z4"), (6, "6 places", "z6"), (9, "9 places", "z9"), (12, "12 places", "z9"), (16, "16 places", "z9")]
             .into_iter()
             .filter(|(z, ..)| favs::can_size(f.ids.len(), *z))
             .map(|(z, n, i)| Some(Line { words: n.into(), sign: i, act: Do::Size(g, z), tick: f.size == z, off: false }))
@@ -2334,7 +2356,7 @@ impl Menu {
         self.close();
     }
     pub fn resize(&mut self, g: u32, z: u8, left: bool) {
-        let v = favs::set_size(&self.favs, g, z, left);
+        let v = favs::set_size(&self.favs, g, z, left, self.cx.z.cols);
         if v != self.favs {
             self.keep(0, None, None);
             self.change_favs(v, None);

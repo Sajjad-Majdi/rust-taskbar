@@ -73,10 +73,11 @@ impl Menu {
         if let Some(Fav::Group(f)) = group {
             let (cw, ch) = favs::span(f.size);
             let (w, h) = (cw as f32 * z.cw, ch as f32 * z.ch);
+            let (dc, dr) = favs::dense(f.size);
             let mut t = Tile::new(&cx, "ghost", &c)?;
             let d = self.data.clone();
             let name = |id: &str| super::pages::name_of(&d, id);
-            t.set(&cx, Face::Group { name: "", grid: Grid { small: f.size == 1, cols: cw, rows: ch, card: false }, list: shows(&f.ids, cw * ch, f.size == 1, true, &name) }, w, h, How::Now)?;
+            t.set(&cx, Face::Group { name: "", grid: Grid { small: f.size == 1, cols: dc, rows: dr, card: false }, list: shows(&f.ids, dc * dr, f.size == 1, true, &name) }, w, h, How::Now)?;
             if let Some(p) = &mut t.plate {
                 p.shape.fill.go(k, cx.t.pop, 0.0);
             }
@@ -269,7 +270,7 @@ impl Menu {
             if let Some(i) = c.idx {
                 view.insert(i.min(view.len()), c.item.clone());
             }
-            let cells = favs::pack(&view).0;
+            let cells = favs::pack(&view, z.cols).0;
             if app && !c.inside {
                 for (f, cell) in view.iter().zip(&cells) {
                     if *f == c.item {
@@ -286,7 +287,10 @@ impl Menu {
                     };
                     if cell.w > 1 {
                         if lx > z.p(16.0) && lx < tw - z.p(16.0) && ly > z.p(10.0) && ly < th - z.p(14.0) {
-                            let at = ((lx / z.cw) as usize).min(cell.w - 1) + cell.w * ((ly / ((th - z.ch * 0.42) / cell.h as f32)) as usize).min(cell.h - 1);
+                            let (dc, dr) = if let Fav::Group(g) = f { favs::dense(g.size) } else { (1, 1) };
+                            let (px, py, pw, ph) = Tile::plate_at(&cx, false, tw, th);
+                            let part = |v: f32, all: f32, n: usize| ((v / all * n as f32).max(0.0) as usize).min(n - 1);
+                            let at = part(lx - px, pw, dc) + dc * part(ly - py, ph, dr);
                             want = Some(Want::Onto(onto, Some(at)));
                         }
                     } else if (lx - z.cw / 2.0).abs() < z.cw * 0.25 && (ly - z.ch * 0.38).abs() < z.ch * 0.3 {
@@ -299,7 +303,7 @@ impl Menu {
             if want.is_none() && !own {
                 let (sw, _) = favs::span_of(&c.item);
                 let (col, row) = if app { ((x / z.cw).floor(), (y / z.ch).floor()) } else { (((x - c.gx) / z.cw).round(), ((y - c.gy) / z.ch).round()) };
-                want = Some(Want::At(favs::best_index(&c.arr, &c.item, clamp(col, 0.0, (favs::COLS - sw) as f32), row.max(0.0), c.idx.unwrap_or(c.near) as f32)));
+                want = Some(Want::At(favs::best_index(&c.arr, &c.item, clamp(col, 0.0, (z.cols - sw) as f32), row.max(0.0), c.idx.unwrap_or(c.near) as f32, z.cols)));
             }
         }
         // where in a plate counts only for the app's own group: in another one it is all the same until it is let go
@@ -481,6 +485,11 @@ impl Menu {
                 self.drop_it();
             }
             Some(Hold::Edge { on: true, group, .. }) => self.end_edge(group),
+            Some(Hold::Line { was, .. }) => {
+                let cx = self.cx.clone();
+                self.split_to(was * cx.z.s);
+                self.s.home.hold_line(&cx, 0);
+            }
             Some(Hold::Press { key, .. }) => self.press_look(&key, false),
             Some(Hold::Slider(k)) => self.slider_look(&k, 0),
             Some(Hold::Bar(l, ..)) => self.bar_look(l, false),
@@ -504,8 +513,8 @@ impl Menu {
         let (x, y) = (x - w.x, y - w.y + self.s.home.fav.y.to);
         self.s.home.tiles.iter().find_map(|t| {
             let p = t.plate.as_ref()?;
-            let top = t.y + z.p(6.0);
-            if y < top || y >= top + t.h - z.ch + z.ic + z.p(6.0) {
+            let top = t.y + z.p(4.0);
+            if y < top || y >= top + t.h - z.ch + z.ic + z.p(11.0) {
                 return None;
             }
             let g = t.key[2..].parse().ok()?;
@@ -547,13 +556,14 @@ impl Menu {
         let cx = self.cx.clone();
         let Some(Hold::Edge { group, left, x: x0, base, count, size, on }) = &mut self.hold else { return };
         let (g, left) = (*group, *left);
-        let d = (x - *x0) * if left { -1.0 } else { 1.0 } / cx.z.cw;
-        let f = clamp(*base as f32 + d, -0.3, 3.3);
-        let mut v = clamp(f.round(), 0.0, 3.0) as usize;
+        // (half a tile for each size)
+        let d = (x - *x0) * if left { -2.0 } else { 2.0 } / cx.z.cw;
+        let last = favs::STEPS.len() as f32 - 1.0;
+        let mut v = clamp((*base as f32 + d).round(), 0.0, last) as usize;
         while v > 0 && !favs::can_size(*count, favs::STEPS[v]) {
             v -= 1;
         }
-        let pull = clamp((*base as f32 + d - v as f32) * cx.z.cw * 0.16, -cx.z.p(10.0), cx.z.p(10.0)) * if left { -1.0 } else { 1.0 };
+        let pull = clamp((*base as f32 + d - v as f32) * cx.z.cw * 0.08, -cx.z.p(10.0), cx.z.p(10.0)) * if left { -1.0 } else { 1.0 };
         let first = !std::mem::replace(on, true);
         let new = favs::STEPS[v];
         let changed = *size != new;
@@ -567,7 +577,7 @@ impl Menu {
             }
         }
         if changed {
-            self.favs = favs::set_size(&self.favs, g, new, left);
+            self.favs = favs::set_size(&self.favs, g, new, left, cx.z.cols);
             self.draw_favs(None);
         }
         let w = self.window(List::Fav);
