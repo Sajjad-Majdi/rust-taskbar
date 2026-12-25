@@ -59,8 +59,9 @@ impl Menu {
         if (x, y) == self.mouse {
             return;
         }
+        let first = self.mouse.0.is_nan();
         self.mouse = (x, y);
-        if !self.open {
+        if !self.open || first && self.hold.is_none() {
             return;
         }
         let cx = self.cx.clone();
@@ -201,6 +202,11 @@ impl Menu {
             self.focus_name(false);
         }
         let hit = self.hit(x, y);
+        // the second click of a double click that opened a page or a group: not for what now lies under it
+        let double = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+        if clicks > 1 && !self.search_box().has(x, y) && self.turned.elapsed().as_millis() <= double as u128 {
+            return self.swallow();
+        }
         if self.search_box().has(x, y) && !matches!(&hit, Some(It { key: Key::Clear, .. })) {
             if self.view != View::Res {
                 self.set_cur(None, By::None);
@@ -320,7 +326,14 @@ impl Menu {
             && let Some((id, r)) = self.slider_of(&k)
             && r.has(x, y)
         {
-            return self.nudge(id, if d > 0.0 { 0.05 } else { -0.05 });
+            // a touchpad sends small parts of a notch: one step for each whole one
+            self.notch = if fresh { d } else { self.notch + d };
+            let steps = self.notch.trunc();
+            self.notch -= steps;
+            if steps != 0.0 {
+                self.nudge(id, steps * 0.05);
+            }
+            return;
         }
         if !R::new(z.bx, z.by, z.bw + z.pad, z.bh).has(x, y) {
             return;
@@ -389,6 +402,13 @@ impl Menu {
                 }
                 VK_ESCAPE => self.hide_pop(),
                 _ => {}
+            }
+            return true;
+        }
+        // while something is in the hand only Esc counts (a change now would be taken back by the drop)
+        if matches!(self.hold, Some(Hold::Tile(_) | Hold::App(_) | Hold::Edge { .. })) {
+            if vk == VK_ESCAPE {
+                self.stop_hold();
             }
             return true;
         }

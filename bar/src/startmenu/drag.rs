@@ -484,6 +484,7 @@ impl Menu {
             Some(Hold::Press { key, .. }) => self.press_look(&key, false),
             Some(Hold::Slider(k)) => self.slider_look(&k, 0),
             Some(Hold::Bar(l, ..)) => self.bar_look(l, false),
+            Some(Hold::Text(_)) => self.field().f.end_drag(),
             _ => {}
         }
     }

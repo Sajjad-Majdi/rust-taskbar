@@ -298,6 +298,8 @@ pub struct Icons {
     pub scale: Cell<f32>,
     pub drop: Cell<f32>,
     pub waiting: Cell<usize>,
+    /// the light theme: a plain light glyph is painted dark, as on the bar
+    light: Cell<bool>,
 }
 
 impl Icons {
@@ -315,7 +317,7 @@ impl Icons {
                 wake();
             }
         });
-        Rc::new(Icons { k: k.clone(), map: RefCell::default(), ask, got, colors: RefCell::default(), scale: Cell::new(1.0), drop: Cell::new(0.2), waiting: Cell::new(0) })
+        Rc::new(Icons { k: k.clone(), map: RefCell::default(), ask, got, colors: RefCell::default(), scale: Cell::new(1.0), drop: Cell::new(0.2), waiting: Cell::new(0), light: Cell::new(false) })
     }
 
     /// Paints what the worker has brought (a few each time). True: there is more. The second: apps whose colour is new.
@@ -340,12 +342,24 @@ impl Icons {
     }
     fn app(&self, e: &Entry, img: &Image, px: u32, shadow: bool) {
         let k = &self.k;
+        let dark;
+        let img = if self.light.get() {
+            dark = img.clone().for_light_bar();
+            &dark
+        } else {
+            img
+        };
         let Some(b) = k.cv.make_bitmap(img.w, img.h, &img.px) else { return };
         let m = self.margin(shadow);
         let (s, a) = (self.scale.get(), self.drop.get());
         let r = R::new(m, m, px as f32, px as f32);
         let n = px as i32 + 2 * m as i32;
+        let pale = is_pale(img);
         if let Ok(p) = k.picture(n, n, false, &|cv| {
+            if pale {
+                // a white icon on the light glass: a soft edge all round (on the dark one it is not seen)
+                cv.bitmap_shadow(&b, r, 1.5 * s, 0.0, 0.4);
+            }
             if shadow {
                 cv.bitmap_shadow(&b, r, 3.0 * s, 2.0 * s, a);
             }
@@ -361,6 +375,23 @@ impl Icons {
     }
     pub fn color(&self, id: &str) -> Option<u32> {
         self.colors.borrow().get(id).copied().flatten()
+    }
+    /// The theme changed: the app icons are read and painted again, in their places.
+    pub fn set_light(&self, on: bool) {
+        if self.light.replace(on) == on {
+            return;
+        }
+        let mut again = std::collections::HashSet::new();
+        for ((what, px, _), e) in self.map.borrow().iter() {
+            if let Pict::App(id) = what {
+                e.got.set(false);
+                again.insert((id.clone(), *px));
+            }
+        }
+        for a in again {
+            self.waiting.set(self.waiting.get() + 1);
+            let _ = self.ask.send(a);
+        }
     }
     /// Forget pictures nobody shows any more (a new scale).
     pub fn clear(&self) {
@@ -399,6 +430,13 @@ impl Icons {
         self.map.borrow_mut().insert(key, e.clone());
         Some(e)
     }
+}
+
+/// Mostly almost white: it needs an edge to be seen on a light ground.
+fn is_pale(img: &Image) -> bool {
+    let solid = img.px.chunks_exact(4).filter(|p| p[3] >= 120);
+    let (all, white) = solid.fold((0u32, 0u32), |(all, white), p| (all + 1, white + (p[0].min(p[1]).min(p[2]) >= 215) as u32));
+    all > 0 && white * 10 >= all * 6
 }
 
 /// The page's rule for the light: the main colour of the icon; grey icons have none.

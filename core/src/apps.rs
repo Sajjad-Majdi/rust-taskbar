@@ -19,7 +19,20 @@ pub struct App {
     pub desktop: bool,
 }
 
+/// A program pinned by its file, no app of Windows' list: "path:" and the path is its id.
+pub const PATH: &str = "path:";
+
 impl App {
+    /// Such a program as an app of its own.
+    pub fn of_file(id: &str) -> Option<App> {
+        let path = id.strip_prefix(PATH)?;
+        let name = path.trim_end_matches('\\').rsplit('\\').next().filter(|n| !n.is_empty())?;
+        let name = match name.rsplit_once('.') {
+            Some((n, e)) if ["exe", "lnk", "bat", "cmd", "msc", "url"].contains(&e.to_lowercase().as_str()) => n,
+            _ => name,
+        };
+        Some(App { name: name.into(), id: id.into(), path: path.into(), packaged: false, desktop: false })
+    }
     pub fn json(&self) -> Value {
         json!({"name": self.name, "id": self.id, "path": self.path, "packaged": self.packaged, "desktop": self.desktop})
     }
@@ -29,7 +42,7 @@ impl App {
     }
     /// What starts it.
     pub fn launch_target(&self) -> String {
-        format!("shell:AppsFolder\\{}", self.id)
+        self.id.strip_prefix(PATH).map(String::from).unwrap_or_else(|| format!("shell:AppsFolder\\{}", self.id))
     }
 }
 
@@ -111,7 +124,7 @@ pub fn list() -> Res<Vec<App>> {
 
 /// Start an app. `dry`: only say what would run.
 pub fn launch(id: &str, dry: bool) -> Res<String> {
-    let target = format!("shell:AppsFolder\\{id}");
+    let target = id.strip_prefix(PATH).map(String::from).unwrap_or_else(|| format!("shell:AppsFolder\\{id}"));
     if dry {
         return Ok(format!("would open {target}"));
     }
@@ -274,7 +287,11 @@ pub fn uninstall(app: &App, dry: bool) -> Res<String> {
     match cmd {
         Some(c) => {
             // "exe" args, or a bare command line (MsiExec.exe /X{...})
-            let (exe, args) = split_command(&c);
+            let (exe, mut args) = split_command(&c);
+            // an MSI entry often says /I, which opens "repair or remove": /X is the uninstall
+            if exe.to_ascii_lowercase().trim_end_matches(".exe").ends_with("msiexec") && args.get(..2).is_some_and(|a| a.eq_ignore_ascii_case("/i")) {
+                args.replace_range(..2, "/X");
+            }
             let (we, wa) = (wide(&exe), wide(&args));
             let r = unsafe { ShellExecuteW(None, windows::core::w!("open"), PCWSTR(we.as_ptr()), PCWSTR(wa.as_ptr()), PCWSTR::null(), windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
             if r.0 as isize > 32 { Ok(format!("started {}'s uninstaller", app.name)) } else { Err(format!("could not start {}'s uninstaller", app.name)) }

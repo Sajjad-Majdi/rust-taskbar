@@ -12,8 +12,9 @@ use windows::core::{Interface, Result, h};
 
 /// The page's caret: slides 75 ms.
 const SLIDE: How = bez(75.0, 0.2, 0.8, 0.3, 1.0);
-/// More than anybody types, less than what makes the layout slow.
-const MOST: usize = 2000;
+/// More than anybody types. The line is one picture, and the graphics card takes none wider than 16384 pixels: this many
+/// wide letters still fit at 200 %.
+const MOST: usize = 400;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Run {

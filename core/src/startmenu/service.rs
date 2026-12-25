@@ -485,6 +485,10 @@ impl Core {
                 if self.apps.is_empty() {
                     self.look(Look::Apps);
                 }
+                // the old settings could not be read when the apps came: tried again
+                if self.store.migrated.is_null() {
+                    self.sort_new();
+                }
             }
             Msg::Refresh => {
                 self.tries = 5;
@@ -575,6 +579,7 @@ impl Core {
         self.short = false;
         self.tries = 5;
         self.times = Some(t);
+        self.pinned_files(&mut v);
         if self.apps != v {
             self.apps = v;
             self.later(Due::Cache, 500);
@@ -586,12 +591,31 @@ impl Core {
         self.sort_new();
     }
 
+    /// Favourites by a program's path: an app that starts this file takes the place, else the file stands as an app of
+    /// its own.
+    fn pinned_files(&mut self, v: &mut Vec<App>) {
+        for id in self.store.fav_ids() {
+            let Some(p) = id.strip_prefix(crate::apps::PATH) else { continue };
+            let app = v.iter().filter(|a| a.id != id && a.path.eq_ignore_ascii_case(p)).min_by_key(|a| (installs::is_host(&a.path), a.name.len())).map(|a| a.id.clone());
+            if let Some(app) = app {
+                self.store.renamed(&id, &app);
+                self.save = true;
+            } else if !v.iter().any(|a| a.id == id)
+                && there(p).is_ok()
+                && let Some(a) = App::of_file(&id)
+            {
+                v.push(a);
+            }
+        }
+    }
+
     /// After a new list (or the file could be opened at last): what is new, what changed its id, what has no category.
     fn sort_new(&mut self) {
-        let Some(t) = self.times.as_ref().filter(|_| self.state != State::Locked && !self.apps.is_empty()) else { return };
+        if self.times.is_none() || self.state == State::Locked || self.apps.is_empty() {
+            return;
+        }
         let now = installs::now();
         let before = self.store.clone();
-        let there: HashSet<&str> = self.apps.iter().map(|a| a.id.as_str()).collect();
 
         if self.store.migrated.is_null() {
             match migrate::old_settings() {
@@ -620,7 +644,12 @@ impl Core {
                 }
                 Err(e) => log(&format!("{e}: the old Start page is taken over later")),
             }
+            let mut v = std::mem::take(&mut self.apps);
+            self.pinned_files(&mut v);
+            self.apps = v;
         }
+        let Some(t) = self.times.as_ref() else { return };
+        let there: HashSet<&str> = self.apps.iter().map(|a| a.id.as_str()).collect();
 
         // an update can change an app's id: the one that went and the one that came have the same name
         let first = self.store.seen.is_empty();
@@ -642,7 +671,7 @@ impl Core {
                 continue;
             }
             let came = t.came(a).map(|c| c.min(now)).filter(|c| now - c < recent::NEW);
-            let added = if cats::extra(a) || installs::in_windows(&a.path) {
+            let added = if cats::extra(a) || a.id.starts_with(crate::apps::PATH) || installs::in_windows(&a.path) {
                 0
             } else if first || settling || a.packaged {
                 came.unwrap_or(0)
@@ -776,7 +805,11 @@ impl Core {
                 if self.state == State::Locked {
                     return self.failed(a, "The menu's file is in use by another program");
                 }
-                let there: HashSet<&str> = self.apps.iter().map(|a| a.id.as_str()).collect();
+                // what the menu could show: an app that came back since its list was sent is still away for it
+                let there: HashSet<&str> = match &self.last {
+                    Some(s) => s.apps.iter().map(|i| i.app.id.as_str()).collect(),
+                    None => self.apps.iter().map(|a| a.id.as_str()).collect(),
+                };
                 self.store.favs = store::merge(v, &self.store.favs, |id| there.contains(id));
                 self.save = true;
             }
@@ -830,7 +863,17 @@ impl Core {
                 None => self.failed(a, "This app is not there any more"),
             },
             Act::Uninstall(id) => match app(&id) {
-                Some(x) => self.beside(a, move |dry| crate::apps::uninstall(&x, dry).map(|_| ())),
+                Some(mut x) => self.beside(a, move |dry| {
+                    // a web app or a script starts another program: that program's uninstaller is not the app's
+                    if installs::is_host(&x.path) {
+                        x.path.clear();
+                    }
+                    // Windows removes a Store app with its data and asks nothing by itself
+                    if x.packaged && !dry && !sure(&x.name) {
+                        return Ok(());
+                    }
+                    crate::apps::uninstall(&x, dry).map(|_| ())
+                }),
                 None => self.failed(a, "This app is not there any more"),
             },
             Act::OpenFile(path) => self.beside(a, move |dry| {
@@ -975,6 +1018,14 @@ fn shell(verb: &str, what: &str, args: &str, dry: bool) -> Res<bool> {
     }
 }
 
+/// The second question before a Store app is removed; Enter alone says no.
+fn sure(name: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let text = wide(&format!("Uninstall {name}?\nThe app and its data are removed from this account."));
+    let how = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST;
+    unsafe { MessageBoxW(None, windows::core::PCWSTR(text.as_ptr()), windows::core::w!("Uninstall"), how) == IDYES }
+}
+
 /// Show a file in its folder, selected.
 fn show(path: &str, dry: bool) -> Res<()> {
     shell("open", "explorer.exe", &format!("/select,\"{path}\""), dry).map(|_| ())
@@ -1041,4 +1092,27 @@ fn sort(new: Vec<App>, apps: Vec<App>, answers: BTreeMap<String, Answer>, times:
         out.push((a.id.clone(), x, true));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pin_by_its_path_is_never_lost() {
+        let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let app = App { name: "Editor".into(), id: "Example.Editor".into(), path: r"C:\x\editor.exe".into(), ..Default::default() };
+        let mut c = Core::new(true, Arc::new(|| None), Arc::new(|_| {}), channel().0);
+        c.store.favs = vec![Fav::App(format!("path:{me}")), Fav::App(r"path:c:\X\Editor.exe".into()), Fav::App(r"path:C:\gone\x.exe".into())];
+        // the list is short at the first look: the file on this PC stands for itself, the others wait
+        let mut v = vec![];
+        c.pinned_files(&mut v);
+        assert_eq!(v.iter().map(|a| a.path.clone()).collect::<Vec<_>>(), [me.clone()]);
+        assert_eq!(c.store.favs.len(), 3);
+        // then the app is there: it takes its pin's place
+        let mut v = vec![app];
+        c.pinned_files(&mut v);
+        assert_eq!(c.store.favs[1], Fav::App("Example.Editor".into()));
+        assert_eq!((v.len(), c.store.favs.len()), (2, 3));
+    }
 }

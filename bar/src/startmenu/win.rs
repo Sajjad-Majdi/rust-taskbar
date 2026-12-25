@@ -28,6 +28,8 @@ const WM_LOOKED: u32 = WM_APP + 2;
 const WM_AGAIN: u32 = WM_APP + 3;
 const T_JOBS: usize = 1;
 const T_STEP: usize = 2;
+/// only while the menu is open and could not get the keys: a click beside it must still close it
+const T_WATCH: usize = 3;
 
 type Acts = Rc<dyn Fn(Act)>;
 type Files = Rc<dyn Fn(u64, &str)>;
@@ -49,6 +51,12 @@ thread_local! {
     static WHEEL: Cell<Option<Instant>> = const { Cell::new(None) };
     static TRACK: Cell<bool> = const { Cell::new(false) };
     static HALF: Cell<u16> = const { Cell::new(0) };
+    /// the window that was in front when the menu opened (0: it gets nothing back)
+    static BEFORE: Cell<isize> = const { Cell::new(0) };
+    /// it closes only to open at another bar: the keys stay with us
+    static MOVING: Cell<bool> = const { Cell::new(false) };
+    /// who was in front when the keys were refused
+    static REFUSED: Cell<isize> = const { Cell::new(0) };
 }
 
 /// Where the icons come from; tests: one colour in the place of the screen behind.
@@ -104,12 +112,25 @@ fn outside(o: Out) {
     let Some(h) = host() else { return };
     unsafe {
         match o {
-            Out::Act(a) => (h.act)(a),
+            Out::Act(a) => {
+                // something else is opened now: that comes in front, not the window from before
+                if !matches!(a, Act::Favs(_) | Act::AllCats(_) | Act::MoveCat { .. } | Act::UnmoveCat { .. } | Act::DropRecent(_) | Act::KeepRecent(_) | Act::Switch { .. } | Act::Slider { .. }) {
+                    BEFORE.set(0);
+                }
+                (h.act)(a)
+            }
             Out::Files(n, t) => (h.files)(n, &t),
             Out::Tell(t) => (h.tell)(t),
             Out::Show => {
                 let Some(p) = read(|m| m.place) else { return };
                 let r = p.mon;
+                let fg = GetForegroundWindow();
+                // (never one of the bar's own windows: it would keep the keys from the app)
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(fg, Some(&mut pid));
+                if pid != 0 && pid != std::process::id() {
+                    BEFORE.set(fg.0 as isize);
+                }
                 // (one row less than the monitor: Windows takes no fullscreen program for it)
                 let _ = SetWindowPos(h.view, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top - 1, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 let _ = ShowWindow(h.hand, SW_SHOWNA);
@@ -117,11 +138,27 @@ fn outside(o: Out) {
                     let _ = m.cx.k.comp.RequestCommitAsync();
                 });
                 focus(h.hand);
+                if GetForegroundWindow() != h.hand {
+                    // once more, as the bar switches to a window
+                    SwitchToThisWindow(h.hand, true);
+                    focus(h.hand);
+                }
+                if GetForegroundWindow() != h.hand {
+                    REFUSED.set(GetForegroundWindow().0 as isize);
+                    SetTimer(Some(h.hand), T_WATCH, 50, None);
+                }
             }
             Out::Hide => {
                 if GetCapture() == h.hand {
                     let _ = ReleaseCapture();
                 }
+                // closed while it still had the keys (Esc, the Win key, its button): the app before gets them again
+                let moving = MOVING.replace(false);
+                let b = HWND(if moving { 0 } else { BEFORE.replace(0) } as *mut _);
+                if GetForegroundWindow() == h.hand && !b.0.is_null() && IsWindow(Some(b)).as_bool() && IsWindowVisible(b).as_bool() && !IsIconic(b).as_bool() {
+                    let _ = SetForegroundWindow(b);
+                }
+                let _ = KillTimer(Some(h.hand), T_WATCH);
                 let _ = ShowWindow(h.hand, SW_HIDE);
             }
             Out::Gone => {
@@ -194,6 +231,35 @@ fn focus(h: HWND) {
     }
 }
 
+/// The next close is only a move to another bar.
+pub fn moving() {
+    MOVING.set(true);
+}
+
+/// Without the keys no message says that something else was clicked: it is looked for.
+fn watch(h: HWND) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg == h || !read(|m| m.open).unwrap_or(false) {
+            let _ = KillTimer(Some(h), T_WATCH);
+            return;
+        }
+        let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0);
+        let beside = down && {
+            let mut p = POINT::default();
+            let mut pid = 0u32;
+            let _ = GetCursorPos(&mut p);
+            GetWindowThreadProcessId(WindowFromPoint(p), Some(&mut pid));
+            // (the bar's own windows close it themselves; its button would else open it again)
+            pid != std::process::id()
+        };
+        if beside || fg.0 as isize != REFUSED.get() {
+            let _ = KillTimer(Some(h), T_WATCH);
+            with(|m| m.close());
+        }
+    }
+}
+
 // ---- the clipboard
 
 const TEXT: u32 = 13;
@@ -245,7 +311,8 @@ fn can_paste() -> bool {
     unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(TEXT).is_ok() }
 }
 fn mods() -> (bool, bool) {
-    unsafe { (GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0) }
+    // (AltGr comes as Ctrl and Alt: it writes letters, it is no Ctrl)
+    unsafe { (GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0, GetKeyState(VK_SHIFT.0 as i32) < 0) }
 }
 
 // ---- making and ending
@@ -373,6 +440,7 @@ unsafe extern "system" fn hand_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                             let _ = KillTimer(Some(h), T_STEP);
                         }
                     }
+                    T_WATCH => watch(h),
                     _ => {}
                 }
                 return zero;

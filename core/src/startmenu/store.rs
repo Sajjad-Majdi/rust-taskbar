@@ -259,7 +259,7 @@ pub fn merge(new: Vec<Fav>, old: &[Fav], there: impl Fn(&str) -> bool) -> Vec<Fa
 }
 
 impl Store {
-    fn fav_ids(&self) -> Vec<String> {
+    pub fn fav_ids(&self) -> Vec<String> {
         self.favs.iter().flat_map(|f| match f { Fav::App(id) => vec![id.clone()], Fav::Group(g) => g.ids.clone() }).collect()
     }
 

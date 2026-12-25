@@ -56,13 +56,15 @@ pub fn find(data: &Snapshot, text: &str, files: Option<&[FileHit]>, more: &[Kind
     let most = data.apps.iter().map(|a| a.used).fold(0.0f32, f32::max);
     let scale = if most > 99.0 { 99.0 / most as f64 } else { 1.0 };
     let use_of = |i: usize| (data.apps[i].used as f64 * scale).max(0.0) / 4.0;
+    // a favourite goes before others that match as well and are used no more than a little: less than one step of the match
+    let liked = |i: usize| if super::favs::has(&data.favs, &data.apps[i].app.id) { (use_of(i) + 1.5).min(99.0 / 4.0) } else { use_of(i) };
     let set_bonus = |i: usize| match data.sets[i].ctl {
         Ctl::Page => 0.0,
         Ctl::Power => -9.0,
         _ => 3.0,
     };
     let files = files.unwrap_or(&[]);
-    let apps = run(data.apps.iter().map(|a| (a.app.name.as_str(), "")), &typed, other, |_| true, use_of);
+    let apps = run(data.apps.iter().map(|a| (a.app.name.as_str(), "")), &typed, other, |_| true, liked);
     let sets = run(data.sets.iter().map(|s| (s.name, s.words)), &typed, other, |i| data.sets[i].ctl != Ctl::Power || typed.letters >= power_letters(data.sets[i].id), set_bonus);
     let files_found = run(files.iter().map(|f| (f.name.as_str(), "")), &typed, other, |_| true, |_| 0.0);
 
@@ -95,11 +97,21 @@ pub fn find(data: &Snapshot, text: &str, files: Option<&[FileHit]>, more: &[Kind
     };
     for (kind, hits, least, _) in kinds {
         let whole = more.contains(&kind);
+        let mut hits = hits;
+        // copies of one folder: a file name stands once (the newest), its twins wait behind "more files"
+        let mut single = hits.len();
+        if kind == Kind::File && !whole {
+            let mut names = std::collections::HashSet::new();
+            let (first, twins): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| names.insert(files[h.at].name.to_lowercase()));
+            single = first.len();
+            hits = first.into_iter().chain(twins).collect();
+        }
         let mut n = if whole { hits.len() } else { least.max(room) };
         // "1 more" takes the same row as the one it hides
         if !whole && hits.len() == n + 1 {
             n += 1;
         }
+        let n = n.min(single);
         let rest = hits.len().saturating_sub(n);
         for (i, h) in hits.into_iter().take(n).enumerate() {
             let row = match kind {
@@ -258,7 +270,7 @@ fn matched(n: &[char], q: &Terms, words: &str) -> Option<(f64, Vec<usize>)> {
         } else if let Some((first, m)) = initials(n, t).filter(|_| t.len() > 1) {
             marks.extend(m);
             if first { 72.0 } else { 52.0 }
-        } else if t.len() > 2 && !words.is_empty() && words.split(' ').any(|w| starts(w, t)) {
+        } else if (t.len() > 2 || t.len() > 1 && q.words.len() > 1) && !words.is_empty() && words.split(' ').any(|w| word_starts(w, t)) {
             42.0
         } else if t.len() > 3 && n.split(|c| *c == ' ').any(|w| near(t, &w[..w.len().min(t.len())]) || near(t, &w[..w.len().min(t.len() + 1)])) {
             30.0
@@ -275,6 +287,11 @@ fn matched(n: &[char], q: &Terms, words: &str) -> Option<(f64, Vec<usize>)> {
 fn starts(word: &str, t: &[char]) -> bool {
     let mut w = word.chars().map(norm_char);
     t.iter().all(|c| w.next() == Some(*c))
+}
+
+/// A Persian word with a half space is found by each of its parts, and written as one.
+fn word_starts(word: &str, t: &[char]) -> bool {
+    starts(word, t) || word.contains('\u{200c}') && (word.split('\u{200c}').any(|p| starts(p, t)) || starts(&word.replace('\u{200c}', ""), t))
 }
 
 /// The starts of words one after another: "vsc", "viscode" -> Visual Studio Code. (It begins at the first word, places.)
@@ -453,6 +470,31 @@ mod tests {
         assert!(!power("lo") && power("loc") && !power("res") && power("rest") && !power("shu") && power("shut") && !power("sig") && power("sign"));
         // the same keys on the Persian layout
         assert!(!power("سا") && !power("قثس") && power("قثسف"));
+    }
+
+    #[test]
+    fn a_favourite_wins_among_equals() {
+        use crate::startmenu::{Fav, Group};
+        let app = |n: &str, used: f32| Item { app: App { name: n.into(), id: n.into(), ..Default::default() }, cat: Cat::Tool, hand: false, extra: false, used };
+        let group = Fav::Group(Group { key: 1, name: "G".into(), size: 1, ids: vec!["Visual Code".into()] });
+        let data = Snapshot { apps: vec![app("Virtual Assistant", 1.0), app("Visual Code", 0.0), app("Devi", 0.0)], favs: vec![group, Fav::App("Devi".into())], ..Default::default() };
+        let first = |q: &str| match &find(&data, q, None, &[], false).rows[0].0 {
+            Row::App { id, .. } => id.clone(),
+            r => format!("{r:?}"),
+        };
+        assert_eq!(first("vi"), "Visual Code");
+    }
+
+    #[test]
+    fn one_file_name_stands_once() {
+        let file = |p: &str, n: &str| FileHit { path: p.into(), name: n.into(), place: String::new(), folder: false, when: 0 };
+        let files = [file("new", "plan.txt"), file("old", "Plan.txt"), file("x", "plan b.txt")];
+        let rows = |more: &[Kind]| find(&Snapshot::default(), "plan", Some(&files), more, false).rows;
+        let paths = |v: &[(Row, bool)]| v.iter().filter_map(|(r, _)| match r { Row::File { hit, .. } => Some(hit.path.clone()), _ => None }).collect::<Vec<_>>();
+        let v = rows(&[]);
+        assert_eq!(paths(&v), ["new", "x"]);
+        assert!(v.iter().any(|(r, _)| *r == Row::More { kind: Kind::File, n: 1 }));
+        assert_eq!(paths(&rows(&[Kind::File])), ["new", "old", "x"]);
     }
 
     #[test]

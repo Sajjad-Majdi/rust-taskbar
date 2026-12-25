@@ -17,9 +17,21 @@ pub fn search(text: &str) -> Vec<FileHit> {
         Err(_) => index(&typed),
     };
     // both sources match in the middle of a word too: what the menu would not show is not sent
-    v.retain(|h| find::shows(&h.name, text));
+    v.retain(|h| find::shows(&h.name, text) && !built(&h.path, h.folder));
     v.truncate(MOST);
     v
+}
+
+/// Folders that programs fill by themselves: build output, packages, version control.
+const BUILT: [&str; 8] = ["target", "deps", "obj", "node_modules", ".git", "__pycache__", ".venv", "venv"];
+
+/// Does it lie in such a folder (or is it one)?
+fn built(path: &str, folder: bool) -> bool {
+    let mut parts = path.split('\\');
+    if !folder {
+        parts.next_back();
+    }
+    parts.any(|p| BUILT.iter().any(|b| p.eq_ignore_ascii_case(b)))
 }
 
 /// The words as typed, and as the same keys give them on the other layout.
@@ -54,7 +66,9 @@ fn everything(typed: &[String], other: Option<&[String]>) -> Result<Vec<FileHit>
         Some(o) => format!("<<{}>|<{}>>", query(typed), query(o)),
         None => format!("<{}>", query(typed)),
     };
-    let r = evipc::query(&format!("{q} {}", crate::search::JUNK_TERMS), 400, evipc::REQ_NAME | evipc::REQ_PATH | evipc::REQ_MODIFIED | evipc::REQ_ATTRS, evipc::SORT_DATE_MODIFIED_DESC, false, Duration::from_millis(1500))?;
+    // left out by Everything itself, or thousands of them would fill the answer
+    let out = BUILT.map(|b| format!("!\\{b}\\")).join(" ");
+    let r = evipc::query(&format!("{q} {} {out}", crate::search::JUNK_TERMS), 400, evipc::REQ_NAME | evipc::REQ_PATH | evipc::REQ_MODIFIED | evipc::REQ_ATTRS, evipc::SORT_DATE_MODIFIED_DESC, false, Duration::from_millis(1500))?;
     Ok(r.items
         .into_iter()
         .filter(|i| !crate::search::junk(&i.full()))
@@ -130,6 +144,12 @@ mod tests {
         assert_eq!(words("قعسف").1, Some(vec!["rust".to_string()]));
         assert_eq!(words("12 34").1, None);
         assert_eq!(search("a"), vec![]);
+    }
+
+    #[test]
+    fn build_output_is_left_out() {
+        assert!(built(r"D:\p\target\x86_64\debug\deps\a.d", false) && built(r"D:\p\Node_Modules", true));
+        assert!(!built(r"D:\films\target", false) && !built(r"D:\targets\a.txt", false));
     }
 
     /// By hand: how long both sources take on this PC. Prints numbers only.

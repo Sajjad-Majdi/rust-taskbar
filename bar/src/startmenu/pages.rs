@@ -281,15 +281,15 @@ impl Panel {
         let (k, t) = (&cx.k, &cx.t);
         self.surf.fill.go(k, t.surf, ms);
         self.shade.color(k, t.shade[0].2.a(1.0), 0.0);
+        // (`ms` is 0 only when the panel is made: then nothing has moved yet and the colour is simply set)
+        let to = |s: &CompositionColorGradientStop, c: C| {
+            let _ = if ms <= 0.0 { s.SetColor(color(c)) } else { fade_color(k, s, c, if k.motion.get() { ms } else { 0.0 }) };
+        };
         if let Some((_, _, s)) = &self.glow {
-            for (s, c) in s.iter().zip([t.acc(0.24), t.acc(0.0)]) {
-                let _ = s.SetColor(color(c));
-            }
+            s.iter().zip([t.acc(0.24), t.acc(0.0)]).for_each(|(s, c)| to(s, c));
         }
         if let Some((_, s, ink)) = &mut self.edge {
-            for (s, c) in s.iter().zip([t.edge1, t.edge2]) {
-                let _ = s.SetColor(color(c));
-            }
+            s.iter().zip([t.edge1, t.edge2]).for_each(|(s, c)| to(s, c));
             ink.go(k, t.edge2, ms);
         }
     }
@@ -855,7 +855,8 @@ impl Home {
         for (i, key) in keys.iter().enumerate() {
             let c = cells.get(i).copied().unwrap_or(favs::Cell { col: 0, row: 0, w: 1, h: 1 });
             let (x, y, w, h) = (c.col as f32 * z.cw, c.row as f32 * z.ch, c.w as f32 * z.cw, c.h as f32 * z.ch);
-            let at = tiles.iter().position(|t| t.key == *key);
+            // (the same key twice in a list: the second one gets its own tile)
+            let at = tiles[i..].iter().position(|t| t.key == *key).map(|a| a + i);
             let fresh = at.is_none();
             let at = match at {
                 Some(a) => a,
@@ -933,7 +934,7 @@ impl Home {
             leave(cx, &mut wrap, root, r);
         }
         for (i, r) in show.iter().enumerate() {
-            let at = match self.rows.iter().position(|x| x.key == r.key) {
+            let at = match self.rows[i..].iter().position(|x| x.key == r.key).map(|a| a + i) {
                 Some(a) => a,
                 None => {
                     let mut n = r.row(cx, self.fw, false, &self.rows_c)?;
@@ -1803,7 +1804,7 @@ impl ResPage {
             if i > 0 && f.gap {
                 y += z.p(8.0);
             }
-            let at = self.rows.iter().position(|r| r.key == f.key);
+            let at = self.rows[i..].iter().position(|r| r.key == f.key).map(|a| a + i);
             let fresh = at.is_none();
             let at = match at {
                 Some(a) => a,
@@ -1825,6 +1826,21 @@ impl ResPage {
         }
         self.list.len(k, y);
         self.bar.sync(cx, &self.list);
+        Ok(())
+    }
+    /// Every title gets an empty picture that fades in while the old one fades out; `fill` paints it.
+    pub fn new_titles(&mut self, cx: &Cx) -> Result<()> {
+        let k = &cx.k;
+        for r in &mut self.rows {
+            let mut l = Label::new(k, cx.t.tx)?;
+            l.pic = Pic::new(k, None)?;
+            r.kids.InsertAtTop(&l.pic.sprite)?;
+            l.pic.n.start(k, P::O, Some(0.0), 1.0, ease(300.0));
+            let mut old = std::mem::replace(&mut r.label, l);
+            old.pic.n.go(k, P::O, 0.0, ease(300.0));
+            let off = move || old.pic.n.off();
+            if k.motion.get() { k.later(0.32, off) } else { off() }
+        }
         Ok(())
     }
     fn tint(&mut self, cx: &Cx, ms: f32) {

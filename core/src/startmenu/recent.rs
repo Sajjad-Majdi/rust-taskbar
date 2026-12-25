@@ -68,7 +68,7 @@ impl Files {
         }
         self.lists.retain(|p, _| seen.contains(p));
 
-        let mut v: Vec<(String, Option<bool>, u64)> = all.into_values().filter(|x| x.2 > 0 && !crate::search::junk(&format!("{}\\", x.0)) && !program(&x.0)).collect();
+        let mut v: Vec<(String, Option<bool>, u64)> = all.into_values().filter(|x| x.2 > 0 && !passing(&x.0) && !program(&x.0)).collect();
         v.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
         let mut out = vec![];
         for (path, folder, when) in v {
@@ -88,6 +88,12 @@ impl Files {
         }
         out
     }
+}
+
+/// Temporary files, the lock files of Office and system folders are nothing to come back to.
+fn passing(path: &str) -> bool {
+    let name = path.rsplit('\\').next().unwrap_or(path);
+    name.starts_with("~$") || crate::search::junk(path) || crate::search::junk(&format!("{path}\\"))
 }
 
 /// Programs and shortcuts are not files somebody worked on.
@@ -127,22 +133,47 @@ impl Link {
     }
 }
 
-/// When Windows saw programs started: (app id or program path, Unix seconds). From Explorer's own counts.
+/// What starts by itself after the sign-in comes within this time.
+const SIGN_IN: u64 = 30 * 60;
+
+/// When this session was signed in, Unix seconds (0: not known).
+fn signed_in() -> u64 {
+    use windows::Win32::System::RemoteDesktop::*;
+    let mut p = windows::core::PWSTR::null();
+    let mut len = 0u32;
+    unsafe {
+        if WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, WTSSessionInfo, &mut p, &mut len).is_err() || p.is_null() {
+            return 0;
+        }
+        let t = if len as usize >= size_of::<WTSINFOW>() { unix(std::ptr::read_unaligned(p.0 as *const WTSINFOW).LogonTime as u64) } else { 0 };
+        WTSFreeMemory(p.0 as *mut _);
+        t
+    }
+}
+
+/// Did the person open it? Not what was never in front, and not what came up with the sign-in: Windows counts both.
+/// (What is started from the menu or the bar in that time is counted by `Usage`.)
+fn opened_by_hand(starts: u32, fronted: u32, when: u64, logon: u64) -> bool {
+    starts > 0 && fronted > 0 && when > 0 && !(logon > 0 && when + 60 >= logon && when < logon + SIGN_IN)
+}
+
+/// When Windows saw programs opened: (app id or program path, Unix seconds). From Explorer's own counts.
 pub fn started() -> Vec<(String, u64)> {
     let mut out = vec![];
     let Some(k) = Key::open(HKCU, r"Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist") else { return out };
+    let logon = signed_in();
     for g in k.keys() {
         let Some(c) = k.sub(&format!(r"{g}\Count")) else { continue };
         for n in c.names() {
             let b = c.bytes(&n);
-            // version 5 of the record: the number of starts at 4, the last one at 60
+            // version 5 of the record: the number of starts at 4, of times in front at 8, the last start at 60
             if b.len() != 72 {
                 continue;
             }
             let num = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
             let when = unix((num(64) as u64) << 32 | num(60) as u64);
             let name = rot13(&n);
-            if num(4) > 0 && when > 0 && !name.starts_with("UEME_") {
+            if opened_by_hand(num(4), num(8), when, logon) && !name.starts_with("UEME_") {
                 out.push((name, when));
             }
         }
@@ -251,6 +282,29 @@ mod tests {
         assert_eq!(get(&hidden).len(), 5);
         hidden.insert(key(&v[4].kind), now);
         assert_eq!(get(&hidden).len(), 4);
+    }
+
+    #[test]
+    fn what_came_with_the_sign_in_was_not_opened() {
+        let t = 1_000_000;
+        assert!(!opened_by_hand(3, 9, t + 20 * 60, t) && !opened_by_hand(1, 0, t + 9999, t) && !opened_by_hand(0, 1, t + 9999, t));
+        assert!(opened_by_hand(1, 1, t + SIGN_IN, t) && opened_by_hand(1, 1, t - 3600, t) && opened_by_hand(1, 1, t, 0));
+    }
+
+    /// By hand: what this PC gives. Prints numbers only.
+    #[test]
+    #[ignore]
+    fn files_of_this_pc() {
+        let _c = crate::util::Com::init();
+        let f = Files::default().read();
+        let now = installs::now();
+        println!("files {} (folders {}), newest minutes ago {:?}", f.len(), f.iter().filter(|x| x.folder).count(), f.iter().take(6).map(|x| now.saturating_sub(x.when) / 60).collect::<Vec<_>>());
+        let lists: Vec<_> = listing(&folder().unwrap().join("AutomaticDestinations"), "automaticDestinations-ms").iter().flat_map(|x| crate::jumplist::opened_files(&x.0)).collect();
+        let mut ages: Vec<u64> = lists.iter().map(|x| now.saturating_sub(x.1) / 60).collect();
+        ages.sort();
+        let left: Vec<u64> = lists.iter().filter(|x| !passing(&x.0) && !program(&x.0) && std::fs::metadata(&x.0).is_ok()).map(|x| now.saturating_sub(x.1) / 60).collect();
+        println!("jump lists {}, newest {:?}; of them files that count {}, newest {:?}", lists.len(), &ages[..ages.len().min(8)], left.len(), left.iter().min());
+        println!("signed in minutes ago {}, apps opened since {}", now.saturating_sub(signed_in()) / 60, started().iter().filter(|x| x.1 > signed_in()).count());
     }
 
     #[test]

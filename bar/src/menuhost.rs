@@ -130,12 +130,15 @@ pub(super) fn said() {
                 }
             }
             Msg::Tell(Tell::Closed) => {
-                with_app(|a| {
-                    if a.menu_on.take().is_some() {
-                        a.mark_page_buttons();
-                        a.fold_check();
-                    }
-                });
+                // (it may stand open again already, on another bar: then that one stays)
+                if !menu::is_open() {
+                    with_app(|a| {
+                        if a.menu_on.take().is_some() {
+                            a.mark_page_buttons();
+                            a.fold_check();
+                        }
+                    });
+                }
             }
             Msg::Tell(Tell::Launched(id)) => {
                 let at = with_app(|a| a.tile_on_screen(&id)).flatten();
@@ -150,10 +153,11 @@ impl App {
     pub(super) fn toggle_menu(&mut self, i: usize, key: bool) {
         let here = self.menu_on == Some(i);
         if menu::is_open() {
-            menu::close();
             if here {
+                menu::close();
                 return;
             }
+            menu::close_to_move();
         }
         let Some(place) = self.menu_place(i) else { return };
         self.unfocus_bar();

@@ -21,8 +21,9 @@ fn path() -> PathBuf {
 
 impl Usage {
     pub fn read() -> Usage {
-        match std::fs::read_to_string(path()) {
-            Ok(s) => match parse(&s) {
+        // bytes that are no text are a broken file, not a held one: counting goes on
+        match std::fs::read(path()) {
+            Ok(b) => match parse(&String::from_utf8_lossy(&b)) {
                 Some(data) => Usage { data, locked: false },
                 None => {
                     // broken: kept beside, and counted anew

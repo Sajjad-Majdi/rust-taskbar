@@ -215,7 +215,7 @@ impl Plate {
             if k.motion.get() { k.later(0.23, off) } else { off() }
         }
         for (i, s) in list.iter().enumerate() {
-            let at = match self.places.iter().position(|p| p.what.key() == s.key()) {
+            let at = match self.places[i..].iter().position(|p| p.what.key() == s.key()).map(|a| a + i) {
                 Some(at) => at,
                 None => {
                     self.places.push(Place::new(cx, s.clone(), &self.kids)?);

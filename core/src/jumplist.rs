@@ -220,7 +220,8 @@ pub fn parse_dest_list(data: &[u8]) -> Vec<DestEntry> {
     let total = u32_at(4).unwrap_or(0).min(256) as usize;
     let (fixed_len, trailing_len, count_is_u32) = match version {
         1 => (112usize, 0usize, false),
-        3 | 4 => (128usize, 4usize, true),
+        // 6: current Windows 11, the same entry
+        3 | 4 | 6 => (128usize, 4usize, true),
         _ => return vec![],
     };
     let mut off = 32usize;
@@ -245,7 +246,9 @@ pub fn parse_dest_list(data: &[u8]) -> Vec<DestEntry> {
         }
         let u16s: Vec<u16> = data[str_start..str_end].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         let path = String::from_utf16_lossy(&u16s).trim_end_matches('\0').to_string();
-        let next = match str_end.checked_add(trailing_len) {
+        // after the path: the size of a property blob, and the blob
+        let blob = if version == 6 { u32_at(str_end).unwrap_or(0) as usize } else { 0 };
+        let next = match str_end.checked_add(trailing_len).and_then(|n| n.checked_add(blob)) {
             Some(n) if n <= data.len() => n,
             _ => break,
         };
@@ -283,7 +286,7 @@ pub fn opened_files(file: &Path) -> Vec<(String, u64)> {
     unsafe {
         let w = wide(&file.to_string_lossy());
         let mut stg: Option<IStorage> = None;
-        if StgOpenStorageEx(PCWSTR(w.as_ptr()), STGM_READ | STGM_SHARE_DENY_NONE, STGFMT_STORAGE, 0, None, None, &IStorage::IID, &mut stg as *mut _ as *mut *mut core::ffi::c_void).is_err() {
+        if StgOpenStorageEx(PCWSTR(w.as_ptr()), STGM_READ | STGM_SHARE_DENY_WRITE, STGFMT_STORAGE, 0, None, None, &IStorage::IID, &mut stg as *mut _ as *mut *mut core::ffi::c_void).is_err() {
             return vec![];
         }
         let list = stg.as_ref().and_then(|s| dest_list(s)).unwrap_or_default();
@@ -301,7 +304,7 @@ fn load_automatic_destinations(file: &Path) -> (Vec<JumpItem>, Vec<JumpItem>) {
     unsafe {
         let w = wide(&file.to_string_lossy());
         let mut stg: Option<IStorage> = None;
-        let hr = StgOpenStorageEx(PCWSTR(w.as_ptr()), STGM_READ | STGM_SHARE_DENY_NONE, STGFMT_STORAGE, 0, None, None, &IStorage::IID, &mut stg as *mut _ as *mut *mut core::ffi::c_void);
+        let hr = StgOpenStorageEx(PCWSTR(w.as_ptr()), STGM_READ | STGM_SHARE_DENY_WRITE, STGFMT_STORAGE, 0, None, None, &IStorage::IID, &mut stg as *mut _ as *mut *mut core::ffi::c_void);
         if hr.is_err() {
             return (vec![], vec![]);
         }

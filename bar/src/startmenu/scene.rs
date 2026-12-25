@@ -487,7 +487,7 @@ impl Ink {
     }
 }
 
-fn fade_color(k: &Kit, o: &impl Interface, c: C, ms: f32) -> Result<()> {
+pub fn fade_color(k: &Kit, o: &impl Interface, c: C, ms: f32) -> Result<()> {
     let a = k.comp.CreateColorKeyFrameAnimation()?;
     if ms <= 0.0 {
         a.InsertKeyFrame(0.0, color(c))?;

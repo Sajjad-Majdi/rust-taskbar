@@ -59,6 +59,9 @@ pub enum Tell {
 /// An app's icon through Windows' shell. The id may be a file.
 fn shell(id: &str, px: u32) -> Option<rtbcore::icons::Image> {
     let of = |s: &str| rtbcore::icons::shell_icon(s, px);
+    if let Some(file) = id.strip_prefix(rtbcore::apps::PATH) {
+        return of(file);
+    }
     of(&format!("shell:AppsFolder\\{id}")).or_else(|| of(id))
 }
 
@@ -77,6 +80,11 @@ pub fn open(at: Place, key: bool) {
 }
 pub fn close() {
     win::with(|m| m.close())
+}
+/// Closes it to open it again at another bar.
+pub fn close_to_move() {
+    win::moving();
+    close()
 }
 pub fn is_open() -> bool {
     win::read(|m| m.open).unwrap_or(false)

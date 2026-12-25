@@ -2311,6 +2311,8 @@ impl App {
         self.build_bars();
         self.paint_all();
         menuhost::remake(dev, &self.m);
+        // (a new menu is closed: no bar holds its island out for it)
+        self.menu_on = None;
     }
 
     /// Explorer came after the bar (sign-in) or started again: what it could not give before is asked for again.
@@ -5340,6 +5342,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let Some((i, ox, oy)) = a.bar_of(h) else { return };
             let Some(hit) = a.bars[i].lay.hit(x + ox, y + oy) else { return };
             let open = a.panel.as_ref().map(|p| (p.kind, p.bar));
+            // a click on anything else of the bar is a click outside the Start menu
+            if !matches!(hit, Hit::Start | Hit::Search) && crate::startmenu::is_open() {
+                crate::startmenu::close();
+            }
             match hit {
                 Hit::Start | Hit::Search => a.toggle_menu(i, false),
                 Hit::Dock(d) => {
@@ -5567,6 +5573,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let now = monitors::list();
             let same = now.len() == a.bars.len() && a.bars.iter().all(|b| now.iter().any(|m| m.handle == b.mon.handle && m.dpi == b.mon.dpi && util::rect_eq(&m.rect, &b.mon.rect)));
             if !same {
+                crate::startmenu::close();
                 a.close_panel();
                 a.request_rebuild();
             }
@@ -5653,6 +5660,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         .is_some(),
         WM_DISPLAYCHANGE | WM_DPICHANGED if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) => with_app(|a| {
             rtbcore::ddc::invalidate_cache();
+            // (the Start menu would stand at the old place in the old size)
+            crate::startmenu::close();
             a.close_panel();
             a.request_rebuild();
         })

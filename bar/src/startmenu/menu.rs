@@ -217,6 +217,10 @@ pub struct Menu {
     pub out: Vec<Out>,
     scrolling: bool,
     pub opened_at: Instant,
+    /// when another page, list or group came last: the second click of a double click is not for it
+    pub turned: Instant,
+    /// the wheel over a slider, not yet a whole notch
+    pub notch: f32,
 }
 
 pub fn clamp(v: f32, a: f32, b: f32) -> f32 {
@@ -230,6 +234,7 @@ impl Menu {
         let ic = Icons::new(&k, load, wake);
         let z = sizes(&place);
         ic.scale.set(z.s);
+        ic.set_light(!look.dark);
         let cx = Cx { t: Rc::new(Ton::new(&look)), z, k: k.clone(), ic };
         let root = k.group()?;
         target.SetRoot(&root)?;
@@ -307,6 +312,8 @@ impl Menu {
             out: vec![],
             scrolling: false,
             opened_at: Instant::now(),
+            turned: Instant::now(),
+            notch: 0.0,
         };
         m.stand(place);
         m.s.home.p.show(&m.cx, true);
@@ -621,6 +628,7 @@ impl Menu {
     /// The service hears of it; what it sent before is out of date.
     pub fn tell_favs(&mut self) {
         Arc::make_mut(&mut self.data).favs = self.favs.clone();
+        self.fresh_data = false;
         self.out.push(Out::Act(Act::Favs(self.favs.clone())));
     }
     /// Things moved: the light follows what it stands on, or goes when that is gone.
@@ -697,7 +705,8 @@ impl Menu {
             let _ = self.rebuild();
         }
         // it was closing: it turns round where it is; else it starts from below
-        let turning = self.s.panel.cont.to(P::O) == 0.0 && self.s.panel.cont.now(P::O) > 0.0;
+        // (only at the same button: at another bar's it starts anew there)
+        let turning = self.s.panel.cont.to(P::O) == 0.0 && self.s.panel.cont.now(P::O) > 0.0 && old.0.mon == at.mon && old.0.start == at.start;
         if !turning {
             k.motion.set(false);
             self.reset();
@@ -708,6 +717,8 @@ impl Menu {
         k.motion.set(self.look.motion);
         self.last_key = key;
         self.by = By::None;
+        // (Windows reports a resting pointer as a move when the window appears under it)
+        self.mouse = (f32::NAN, f32::NAN);
         let cx = self.cx.clone();
         self.s.panel.up(&cx, self.at.0, self.at.1);
         self.s.search.rise.up(&cx);
@@ -811,6 +822,7 @@ impl Menu {
         if self.open {
             self.cx.k.motion.set(l.motion);
         }
+        self.cx.ic.set_light(!l.dark);
         if old.blur != l.blur {
             let open = self.open;
             let _ = self.rebuild();
@@ -827,6 +839,8 @@ impl Menu {
             self.tip.tint(&cx, 300.0);
             self.foot_look();
             if self.view == View::Res {
+                // (their two colours are in the picture: the old one fades into the new one)
+                let _ = self.s.res.new_titles(&cx);
                 self.results();
             }
             let c = self.light_color();
@@ -842,7 +856,7 @@ impl Menu {
         self.s.panel.up(&cx, self.at.0, self.at.1);
         self.s.search.rise.up(&cx);
         self.s.home.rises().into_iter().for_each(|r| r.up(&cx));
-        let v = self.view;
+        let v = if self.view == View::Res { View::Home } else { self.view };
         self.whole(v);
         self.view = View::Home;
         self.set_view(v);
@@ -857,6 +871,7 @@ impl Menu {
         if !self.cats { 0 } else if self.cat.is_some() { 2 } else { 1 }
     }
     pub fn set_view(&mut self, v: View) {
+        self.turned = Instant::now();
         self.whole(v);
         self.view = v;
         let cx = self.cx.clone();
@@ -934,6 +949,7 @@ impl Menu {
     }
     /// A to Z (false) or the categories.
     fn set_cats(&mut self, cats: bool) {
+        self.turned = Instant::now();
         self.cats = cats;
         if !cats {
             self.cat = None;
@@ -1013,6 +1029,7 @@ impl Menu {
     pub fn open_group(&mut self, g: u32, rename: bool) {
         let Some(name) = favs::group(&self.favs, g).map(|g| g.name.clone()) else { return };
         let cx = self.cx.clone();
+        self.turned = Instant::now();
         self.group = Some(g);
         self.s.home.name.set(&cx, &name);
         let key = format!("g:{g}");
@@ -1037,6 +1054,7 @@ impl Menu {
         let Some(g) = self.group else { return };
         self.commit_name();
         let cx = self.cx.clone();
+        self.turned = Instant::now();
         self.group = None;
         self.s.home.opened(&cx, false, None);
         self.set_cur(None, By::None);

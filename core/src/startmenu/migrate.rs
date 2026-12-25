@@ -59,14 +59,15 @@ pub fn plan(bar: &Value, apps: &[App]) -> Plan {
     let find = |id: &str| apps.iter().find(|a| a.id == id);
     let look = &bar["start_look"];
     let unknown = std::cell::RefCell::new(std::collections::BTreeSet::new());
-    // a pinned program file is the app that starts it
+    // a pinned program file is the app that starts it; one that no app starts (or not yet: the list may be short at a
+    // first start) stays a favourite by its path
     let real = |id: &str| -> Option<String> {
-        let Some(p) = id.strip_prefix("path:") else { return Some(id.to_string()) };
+        let Some(p) = id.strip_prefix(crate::apps::PATH) else { return Some(id.to_string()) };
         let hit = apps.iter().filter(|a| a.path.eq_ignore_ascii_case(p)).min_by_key(|a| (installs::is_host(&a.path), a.name.len())).map(|a| a.id.clone());
         if hit.is_none() {
             unknown.borrow_mut().insert(p.to_lowercase());
         }
-        hit
+        hit.or_else(|| Some(id.to_string()))
     };
     let mut out: Vec<Fav> = vec![];
     let own = strs(&look["pinned"]);
@@ -197,7 +198,8 @@ mod tests {
     fn no_own_pins_take_the_bars() {
         let bar = json!({"pins": ["path:c:\\X\\opera.EXE", "id.Slack", "path:C:\\no.exe"]});
         let p = plan(&bar, &all());
-        assert_eq!(p.favs, [one("Opera"), one("Slack")]);
+        // none is lost: a file that no app starts stays by its path
+        assert_eq!(p.favs, [one("Opera"), one("Slack"), Fav::App("path:C:\\no.exe".into())]);
         assert_eq!((p.note["from_bar"] == true, p.note["unknown_pins"].as_u64()), (true, Some(1)));
         assert_eq!(plan(&json!({}), &all()).favs, []);
     }
