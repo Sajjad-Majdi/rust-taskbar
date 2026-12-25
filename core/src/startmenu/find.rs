@@ -97,8 +97,11 @@ pub struct Found {
     pub rows: Vec<(Row, bool)>,
     /// how many there are of the kind that is looked for (files not counted)
     pub count: usize,
-    /// nothing here matches by a start or a part of its name: a file that does goes before it
+    /// the first one is no app or window with the text in its name, and no setting whose name begins with it: a file
+    /// with the text in its name goes before it
     pub weak: bool,
+    /// found only by a hidden word or with a wrong letter: they stand under every hit in a name
+    pub hidden: Vec<Row>,
 }
 
 /// Apps, settings, windows and sums. With `Kind::All` the best of each, else everything of that kind.
@@ -128,11 +131,11 @@ pub fn find(data: &Snapshot, wins: &[WinInfo], text: &str, kind: Kind) -> Found 
     let mut kinds: Vec<(Vec<(Row, f64)>, usize)> = vec![];
     if want(Kind::App) {
         let v = run(data.apps.iter().map(|a| (a.app.name.as_str(), "")), &typed, other, |_| true, liked);
-        kinds.push((v.into_iter().map(|h| (Row::App { id: data.apps[h.at].app.id.clone(), marks: h.marks }, h.score + if h.score >= 48.0 { 6.0 } else { 0.0 } + use_of(h.at))).collect(), 4));
+        kinds.push((v.into_iter().map(|h| (Row::App { id: data.apps[h.at].app.id.clone(), marks: h.marks }, if h.score >= NAMED { h.score + 6.0 + use_of(h.at) } else { h.score })).collect(), 4));
     }
     if want(Kind::Set) {
         let v = run(data.sets.iter().map(|s| (s.name, s.words)), &typed, other, |i| data.sets[i].ctl != Ctl::Power || typed.letters >= power_letters(data.sets[i].id), set_bonus);
-        let mut v: Vec<(Row, f64)> = v.into_iter().map(|h| (Row::Set { id: data.sets[h.at].id, marks: h.marks }, h.score + set_bonus(h.at))).collect();
+        let mut v: Vec<(Row, f64)> = v.into_iter().map(|h| (Row::Set { id: data.sets[h.at].id, marks: h.marks }, set_points(data.sets[h.at].id, data.sets[h.at].name, text, h.score, set_bonus(h.at)))).collect();
         // every other page and dialog of Windows, in both languages
         let mut pages = pages(text);
         if pages.is_empty() && v.is_empty() && typed.letters > 2 {
@@ -151,7 +154,9 @@ pub fn find(data: &Snapshot, wins: &[WinInfo], text: &str, kind: Kind) -> Found 
 
     let mut rows: Vec<(Row, bool)> = vec![];
     let count = kinds.iter().map(|k| k.0.len()).sum();
-    let weak = kinds.first().is_none_or(|k| k.0[0].1 < 45.0);
+    let first = kinds.first().map(|k| &k.0[0]);
+    let weak = first.is_none_or(|(r, score)| *score < NAMED || matches!(r, Row::Set { .. } | Row::Page { .. }) && *score < BEGINS);
+    let mut hidden = vec![];
     if kind == Kind::All {
         if let Some((shown, copy)) = sum(text) {
             rows.push((Row::Sum { shown, copy }, false));
@@ -162,18 +167,41 @@ pub fn find(data: &Snapshot, wins: &[WinInfo], text: &str, kind: Kind) -> Found 
         }
     }
     let sure = !rows.is_empty();
-    for (i, (v, few)) in kinds.into_iter().enumerate() {
-        // weak ones (by another word, by a wrong letter) only when nothing better is there
-        let good = v[0].1 >= 45.0;
-        let most = if kind != Kind::All { usize::MAX } else if good { few } else { 2 };
-        for (n, (row, score)) in v.into_iter().take(most).enumerate() {
-            if kind == Kind::All && good && score < 40.0 {
-                break;
-            }
-            rows.push((row, n == 0 && i > 0 && kind == Kind::All));
+    for (v, few) in kinds {
+        if kind != Kind::All {
+            rows.extend(v.into_iter().map(|x| (x.0, false)));
+            continue;
         }
+        let (named, other): (Vec<_>, Vec<_>) = v.into_iter().partition(|x| x.1 >= NAMED);
+        for (n, (row, _)) in named.into_iter().take(few).enumerate() {
+            let gap = n == 0 && !rows.is_empty();
+            rows.push((row, gap));
+        }
+        hidden.extend(other.into_iter().take(2).map(|x| x.0));
     }
-    Found { rows, count, weak: weak && !sure }
+    Found { rows, count, weak: weak && !sure, hidden }
+}
+
+/// From so many points on the text stands in the name; from so many on a setting's name begins with it.
+const NAMED: f64 = 45.0;
+const BEGINS: f64 = 80.0;
+
+/// The points of a setting: by its shown or its Persian name. One whose name does not begin with the text stands after
+/// the apps with the text in theirs; one found by another word only is under all of them.
+fn set_points(id: &str, shown: &str, text: &str, score: f64, bonus: f64) -> f64 {
+    let page = crate::setcat::find(super::sets::page(id).unwrap_or(id));
+    let names = [Some(shown), page.map(|p| p.fa), page.map(|p| p.en).filter(|_| super::sets::page(id).is_none())].into_iter().flatten();
+    let other = other_layout(text);
+    let fit = names.clone().filter_map(|n| rank(n, text)).min().or_else(|| names.filter_map(|n| rank(n, &other)).min().filter(|_| score >= 44.0));
+    match fit {
+        Some(0) => 100.0 + bonus,
+        Some(1) => 90.0 + bonus,
+        Some(2) => 50.0,
+        Some(_) => 47.0,
+        // the first letters of its words, or the keys of the other layout
+        None if score >= 68.0 => 49.0,
+        None => score.min(42.0),
+    }
 }
 
 /// The points of the design page for a score of the old search.
@@ -198,7 +226,7 @@ fn pages(text: &str) -> Vec<(Row, f64)> {
     crate::setcat::search(text, 60)
         .into_iter()
         .filter(|h| !own(&h.target))
-        .filter_map(|h| Some((Row::Page { id: crate::setcat::find(&h.target)?.id, title: h.title, marks: h.matched }, points(h.score) - 1.0)))
+        .filter_map(|h| Some((Row::Page { id: crate::setcat::find(&h.target)?.id, title: h.title.clone(), marks: h.matched.clone() }, set_points(&h.target, &h.title, text, points(h.score).min(60.0), -1.0))))
         .collect()
 }
 
@@ -218,7 +246,7 @@ fn all_of(data: &Snapshot, wins: &[WinInfo], kind: Kind) -> Found {
         Kind::Window => wins.iter().filter(|w| !w.title.is_empty()).map(|w| window(w, vec![])).collect(),
         _ => vec![],
     };
-    Found { count: rows.len(), rows: rows.into_iter().map(|r| (r, false)).collect(), weak: true }
+    Found { count: rows.len(), rows: rows.into_iter().map(|r| (r, false)).collect(), weak: true, hidden: vec![] }
 }
 
 /// How well a name fits, as the files are ordered: 0 the whole name, 1 its start, 2 the start of a word, 3 the middle.
@@ -401,7 +429,7 @@ fn matched(n: &[char], q: &Terms, words: &str) -> Option<(f64, Vec<usize>)> {
             42.0
         } else if let Some(i) = position(n, t).filter(|_| t.len() == 2) {
             marks.extend(i..i + 2);
-            41.0
+            46.0
         } else if t.len() > 3 && n.split(|c| *c == ' ').any(|w| near(t, &w[..w.len().min(t.len())]) || near(t, &w[..w.len().min(t.len() + 1)])) {
             30.0
         } else {
@@ -607,10 +635,23 @@ mod tests {
     #[test]
     fn windows_pages_and_dialogs_are_found_in_both_languages() {
         let data = Snapshot { sets: crate::startmenu::sets::list(&Default::default()), ..Default::default() };
-        let has = |q: &str, id: &str| find(&data, &[], q, Kind::All).rows.iter().any(|(r, _)| matches!(r, Row::Page { id: x, .. } | Row::Set { id: x, .. } if *x == id));
+        let has = |q: &str, id: &str| find(&data, &[], q, Kind::Set).rows.iter().any(|(r, _)| matches!(r, Row::Page { id: x, .. } | Row::Set { id: x, .. } if *x == id));
         assert!(has("bluetooth", "bt") && has("بلوتوث", "bt") && has("device manager", "run:devmgmt.msc") && has("متغیرهای محیطی", "run:envvars"));
         let v = find(&data, &[], "", Kind::Set);
         assert!(v.rows.len() > 100);
+    }
+
+    #[test]
+    fn a_hidden_word_never_leads() {
+        let data = Snapshot { sets: crate::startmenu::sets::list(&Default::default()), ..Default::default() };
+        let f = find(&data, &[], "عکس", Kind::All);
+        assert!(f.weak && f.rows.is_empty() && !f.hidden.is_empty(), "{f:?}");
+        // its Persian name begins with the text
+        let f = find(&data, &[], "بلوتوث", Kind::All);
+        assert!(!f.weak && matches!(f.rows[0].0, Row::Set { id: "bt", .. }), "{f:?}");
+        // inside the name: it is there, but a file goes first
+        let f = find(&data, &[], "encryption", Kind::All);
+        assert!(f.weak && !f.rows.is_empty(), "{f:?}");
     }
 
     #[test]

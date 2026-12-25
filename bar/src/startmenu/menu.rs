@@ -2275,7 +2275,7 @@ impl Menu {
         let mut rows = f.rows;
         let top = kind == Kind::All && !t.is_empty();
         // a file whose name begins so goes before an app that only sounds like it
-        self.lead = top && total > 0 && self.files.rows.contains_key(&0) && (rows.is_empty() || f.weak && mine && !self.is_late && self.files.fit <= 1);
+        self.lead = top && total > 0 && self.files.rows.contains_key(&0) && (rows.is_empty() || f.weak && mine && self.files.fit <= 4);
         if self.lead
             && let Some(h) = self.files.rows.get(&0)
         {
@@ -2285,12 +2285,23 @@ impl Menu {
             }
             rows.insert(0, (Row::File { hit: h.clone(), marks }, false));
         }
+        // what only a hidden word found: under the files, or here when there are none (until that is known, nowhere)
+        let under = total > 0 && mine;
+        if !under && (mine && self.files.done || self.is_late) {
+            let gap = !rows.is_empty();
+            rows.extend(f.hidden.iter().enumerate().map(|(i, r)| (r.clone(), gap && i == 0)));
+        }
         let mut head: Vec<ResFace> = rows.iter().map(|(r, gap)| self.face(r, *gap, now, off)).collect();
         // (the same key twice would take each other's place)
         let mut have = std::collections::HashSet::new();
         head.retain(|f| have.insert(f.key.clone()));
         self.head = head;
-        self.tail = if t.is_empty() { vec![] } else { vec![self.face(&Row::Web(t.clone()), true, now, off)] };
+        self.tail = if t.is_empty() { vec![] } else { {
+            let mut v: Vec<ResFace> = if under { f.hidden.iter().enumerate().map(|(i, r)| self.face(r, i == 0, now, off)).collect() } else { vec![] };
+            v.retain(|f| have.insert(f.key.clone()));
+            v.push(self.face(&Row::Web(t.clone()), true, now, off));
+            v
+        } };
         let nothing = self.head.is_empty() && total == 0 && (mine && self.files.done);
         let files = total - (self.lead as usize).min(total);
         let words = if !self.files.note.is_empty() && kind.files() {
