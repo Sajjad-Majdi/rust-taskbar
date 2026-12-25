@@ -1,6 +1,6 @@
 [package]
 name = "rustbar"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 description = "Rust Taskbar: the bar, the launcher and the quick panel (Win32 + Direct2D + DirectComposition)"
 
@@ -26,4 +26,7 @@ windows = { version = "0.61", features = [
   # the blurred backdrop inside a rounded shape (Windows.UI.Composition host backdrop brush)
   "Foundation", "Foundation_Numerics", "Graphics", "Graphics_DirectX", "System", "UI_Composition", "UI_Composition_Desktop", "UI_ViewManagement",
   "Win32_System_WinRT", "Win32_System_WinRT_Composition", "Win32_System_Power",
+  # the Start menu: the soft edges of its lists and the colour of its glass (effects), text put together by an input
+  # method (Persian, Chinese, ..)
+  "Graphics_Effects", "Win32_System_WinRT_Graphics_Direct2D", "Win32_UI_Input_Ime", "Win32_System_SystemInformation",
 ] }

@@ -5,7 +5,19 @@
 use crate::apps::App;
 use std::sync::Arc;
 
+pub mod cats;
+pub mod facts;
+pub mod favs;
+pub mod files;
 pub mod find;
+pub mod installs;
+pub mod known;
+pub mod migrate;
+pub mod recent;
+pub mod reg;
+pub mod sets;
+pub mod store;
+pub mod usage;
 pub mod service;
 
 /// The eight categories, in the order the page shows them.
@@ -37,6 +49,8 @@ pub const CATS: [(Cat, &str, &str); 8] = [
 pub struct Item {
     pub app: App,
     pub cat: Cat,
+    /// put into this category by hand: stands first there
+    pub hand: bool,
     /// a help file, web link or uninstaller: stands last in the category of its app
     pub extra: bool,
     /// how much it is used (`score`: a start's weight halves every 30 days)

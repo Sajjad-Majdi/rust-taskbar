@@ -1,0 +1,2466 @@
+//! What the menu knows and does: which page is open, what the mouse and the keyboard stand on, what a click, a key, a
+//! line of a small menu does. The page's own code (index.html) is the measure for every rule here.
+use super::icons::{Icon, Icons, Load, Pict, sheet_of};
+use super::look::{Sz, Ton};
+use super::pages::*;
+use super::parts::*;
+use super::popup::*;
+use super::scene::*;
+use rtbcore::startmenu::favs;
+use rtbcore::startmenu::find::find;
+use super::when;
+use super::{Look, Place, Tell};
+use crate::gfx::{C, Dev, R};
+use rtbcore::startmenu::find::{FileHit, Kind, Row};
+use rtbcore::startmenu::{Act, CATS, Cat, Ctl, Fav, News, Recent, RecentKind, Snapshot};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{CompositionBrush, VisualCollection};
+use windows::core::Result;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    Home,
+    All,
+    Rec,
+    Set,
+    Res,
+}
+
+/// Where the bar is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Edge {
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+/// Something the light can stand on.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Key {
+    /// a tile of the favourites ("a:id", "g:key", "+")
+    Tile(String),
+    /// a place in a group's plate
+    Place(u32, String),
+    /// the name under a big group
+    Name(u32),
+    /// a tile on the page of a group
+    Inside(String),
+    Rec(String),
+    RecAll(String),
+    App(String),
+    CPlace(Cat, String),
+    CName(Cat),
+    Det(String),
+    Set(&'static str),
+    Res(String),
+    Letter(usize),
+    AllBtn,
+    Gear,
+    Power,
+    Add,
+    ShowAll,
+    /// 0 favourites, 1 recent, 2 categories
+    Undo(u8),
+    Back,
+    Seg(u8),
+    Done,
+    Clear,
+}
+
+/// The lists that scroll.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum List {
+    Fav,
+    Grp,
+    All,
+    Det,
+    Rec,
+    Res,
+}
+
+/// One thing on the screen: where (in the panel, scrolled), in which list, and to which groups it belongs: `g` the
+/// light glides inside one, `b` the arrows stay in one first, `tab` the stops of the Tab key.
+#[derive(Clone, Debug)]
+pub struct It {
+    pub key: Key,
+    pub r: R,
+    pub list: Option<List>,
+    g: u8,
+    b: u8,
+    tab: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum By {
+    None,
+    Mouse,
+    Keys,
+    Auto,
+}
+
+/// What must be done outside the menu, after it has let go of itself.
+#[derive(Debug)]
+pub enum Out {
+    Act(Act),
+    Files(u64, String),
+    Tell(Tell),
+    Show,
+    /// clicks and keys go to other windows again
+    Hide,
+    /// nothing is seen any more
+    Gone,
+    /// the parts of the screen that take the mouse (in the panel), the first one is the panel
+    Region(Vec<R>),
+    Clip(String),
+    Paste,
+    /// is this file still there? (`Menu::looked`)
+    Look(String),
+    /// the rest of the pages is made when nothing else is to do
+    Step,
+}
+
+/// What the hand holds.
+pub enum Hold {
+    /// text of the search field (false) or of the name (true)
+    Text(bool),
+    /// pressed, not yet moved
+    Press { key: Key, x: f32, y: f32 },
+    /// an edge of a group: pressed or pulled
+    Edge { group: u32, left: bool, x: f32, base: usize, count: usize, size: u8, on: bool },
+    Slider(Key),
+    Bar(List, f32, f32),
+    Tile(super::drag::Carry),
+    App(super::drag::CarryApp),
+    /// pressed on a letter, sliding over the others
+    Scrub(usize),
+}
+
+pub struct Undo {
+    favs: Vec<Fav>,
+    dropped: Option<Recent>,
+    moved: Option<(String, Cat, bool)>,
+    which: u8,
+    no: u64,
+}
+
+struct Fly {
+    icon: Icon,
+    node: Node,
+    size: f32,
+    x: f32,
+    y: f32,
+    no: u64,
+}
+
+pub struct Menu {
+    pub cx: Cx,
+    pub look: Look,
+    pub place: Place,
+    pub at: (f32, f32),
+    base: VisualCollection,
+    _target: DesktopWindowTarget,
+    behind: Option<CompositionBrush>,
+    view_wnd: windows::Win32::Foundation::HWND,
+    test_glass: Option<C>,
+    pub s: Stage,
+    /// in the panel's place, but it does not grow with it
+    top: Node,
+    pub pop: Popup,
+    pub tip: Tip,
+    fly: Option<Fly>,
+    /// pictures on their way to the bar
+    flying: u32,
+    fly_kids: VisualCollection,
+
+    pub data: Arc<Snapshot>,
+    pub favs: Vec<Fav>,
+    pub recent: Vec<RecItem>,
+    fresh_data: bool,
+    pub open: bool,
+    /// the page of this group
+    pub group: Option<u32>,
+    pub view: View,
+    under: View,
+    pub cats: bool,
+    pub cat: Option<Cat>,
+    pub choose: bool,
+    add_to: Option<u32>,
+    late: Vec<String>,
+    undo: Option<Undo>,
+    pub cur: Option<Key>,
+    pub by: By,
+    pub last_key: bool,
+    pub hold: Option<Hold>,
+    swallow: bool,
+    pub mouse: (f32, f32),
+    pub hover_edge: Option<(u32, Option<bool>)>,
+    // search
+    search: u64,
+    files: Option<Vec<FileHit>>,
+    files_for: u64,
+    is_late: bool,
+    more: Vec<Kind>,
+    found: Vec<Key>,
+    pow: bool,
+    /// the small menu belongs to the text field
+    pop_text: bool,
+    pop_for: Option<Key>,
+    // the pages' rows still to be made
+    plan: Vec<(String, String)>,
+    made: usize,
+    steps: u8,
+    count: u64,
+    pub out: Vec<Out>,
+    scrolling: bool,
+    pub opened_at: Instant,
+}
+
+pub fn clamp(v: f32, a: f32, b: f32) -> f32 {
+    v.min(b).max(a)
+}
+
+impl Menu {
+    pub fn new(dev: &'static Dev, look: Look, place: Place, target: DesktopWindowTarget, view_wnd: windows::Win32::Foundation::HWND, load: Load, wake: impl Fn() + Send + 'static, test_glass: Option<C>) -> Result<Menu> {
+        let k = Kit::new(dev)?;
+        super::text::sharp(&k);
+        let ic = Icons::new(&k, load, wake);
+        let z = sizes(&place);
+        ic.scale.set(z.s);
+        let cx = Cx { t: Rc::new(Ton::new(&look)), z, k: k.clone(), ic };
+        let root = k.group()?;
+        target.SetRoot(&root)?;
+        let base = root.Children()?;
+        if let Some(c) = test_glass {
+            let v = k.comp.CreateSpriteVisual()?;
+            v.SetSize(v2(8000.0, 5000.0))?;
+            v.SetBrush(&k.comp.CreateColorBrushWithColor(color(c))?)?;
+            base.InsertAtTop(&v)?;
+        }
+        let behind = if look.blur { behind(&cx, view_wnd, test_glass).ok() } else { None };
+        // without a blurred screen behind it the glass would be a window to the sharp one
+        let mut cx = cx;
+        if behind.is_none() && look.blur {
+            cx.t = Rc::new(Ton::new(&Look { blur: false, ..look }));
+        }
+        let s = Stage::new(&cx, behind.as_ref(), &base)?;
+        let (top, tk) = Node::group(&k)?;
+        base.InsertAtTop(&top.v)?;
+        let pop = Popup::new(&cx, &tk)?;
+        let tip = Tip::new(&cx, &tk)?;
+        let fk = k.group()?;
+        tk.InsertAtTop(&fk)?;
+        let mut m = Menu {
+            cx,
+            look,
+            place,
+            at: (0.0, 0.0),
+            base,
+            _target: target,
+            behind,
+            view_wnd,
+            test_glass,
+            s,
+            top,
+            pop,
+            tip,
+            fly: None,
+            flying: 0,
+            fly_kids: fk.Children()?,
+            data: Arc::new(Snapshot::default()),
+            favs: vec![],
+            recent: vec![],
+            fresh_data: false,
+            open: false,
+            group: None,
+            view: View::Home,
+            under: View::Home,
+            cats: false,
+            cat: None,
+            choose: false,
+            add_to: None,
+            late: vec![],
+            undo: None,
+            cur: None,
+            by: By::None,
+            last_key: false,
+            hold: None,
+            swallow: false,
+            mouse: (-1.0, -1.0),
+            hover_edge: None,
+            search: 0,
+            files: None,
+            files_for: 0,
+            is_late: false,
+            more: vec![],
+            found: vec![],
+            pow: false,
+            pop_text: false,
+            pop_for: None,
+            plan: vec![],
+            made: 0,
+            steps: 0,
+            count: 0,
+            out: vec![],
+            scrolling: false,
+            opened_at: Instant::now(),
+        };
+        m.stand(place);
+        m.s.home.p.show(&m.cx, true);
+        m.low();
+        Ok(m)
+    }
+
+    /// Everything again: another scale, another size, a new graphics device, the blur switched on or off.
+    fn rebuild(&mut self) -> Result<()> {
+        let k = self.cx.k.clone();
+        k.motion.set(false);
+        self.cx.ic.clear();
+        self.cx.z = sizes(&self.place);
+        self.cx.ic.scale.set(self.cx.z.s);
+        self.behind = if self.look.blur { behind(&self.cx, self.view_wnd, self.test_glass).ok() } else { None };
+        self.cx.t = Rc::new(Ton::new(&Look { blur: self.behind.is_some(), ..self.look }));
+        self.s.panel.root.off();
+        self.top.off();
+        self.s = Stage::new(&self.cx, self.behind.as_ref(), &self.base)?;
+        let (top, tk) = Node::group(&k)?;
+        self.base.InsertAtTop(&top.v)?;
+        self.top = top;
+        self.pop = Popup::new(&self.cx, &tk)?;
+        self.tip = Tip::new(&self.cx, &tk)?;
+        let fk = k.group()?;
+        tk.InsertAtTop(&fk)?;
+        self.fly_kids = fk.Children()?;
+        self.fly = None;
+        (self.cur, self.hold, self.hover_edge) = (None, None, None);
+        self.stand(self.place);
+        self.s.home.p.show(&self.cx, true);
+        self.low();
+        self.fill_first();
+        self.start_rest();
+        Ok(())
+    }
+
+    /// The edge of the monitor the bar is at: as `work` says, else the one nearest to the Start button.
+    fn edge(&self) -> Edge {
+        let (m, w, s) = (self.place.mon, self.place.work, self.place.start);
+        let taken = [(w.left - m.left, Edge::Left), (m.right - w.right, Edge::Right), (w.top - m.top, Edge::Top), (m.bottom - w.bottom, Edge::Bottom)];
+        if let Some((_, e)) = taken.into_iter().filter(|t| t.0 > 0).max_by_key(|t| t.0) {
+            return e;
+        }
+        let far = [(m.bottom - s.bottom, Edge::Bottom), (s.top - m.top, Edge::Top), (s.left - m.left, Edge::Left), (m.right - s.right, Edge::Right)];
+        far.into_iter().min_by_key(|t| t.0).map(|t| t.1).unwrap_or(Edge::Bottom)
+    }
+    /// How far the closed panel is moved towards the bar.
+    fn away(&self) -> (f32, f32) {
+        let d = self.cx.z.p(16.0);
+        match self.edge() {
+            Edge::Bottom => (0.0, d),
+            Edge::Top => (0.0, -d),
+            Edge::Left => (-d, 0.0),
+            Edge::Right => (d, 0.0),
+        }
+    }
+    /// Where the panel stands on the monitor: at the Start button, 10 units from the bar, 12 from the sides.
+    fn stand(&mut self, at: Place) {
+        self.place = at;
+        let z = self.cx.z;
+        let (l, r) = ((at.work.left - at.mon.left) as f32, (at.work.right - at.mon.left) as f32);
+        let (t, b) = ((at.work.top - at.mon.top) as f32, (at.work.bottom - at.mon.top) as f32);
+        let mx = (at.start.left + at.start.right) as f32 / 2.0 - at.mon.left as f32;
+        let my = (at.start.top + at.start.bottom) as f32 / 2.0 - at.mon.top as f32;
+        let (gap, side) = (z.p(10.0), z.p(12.0));
+        let x0 = clamp(mx - z.w / 2.0, l + side, r - z.w - side).round();
+        let y0 = clamp(my - z.h / 2.0, t + side, b - z.h - side).round();
+        let edge = self.edge();
+        let (x, y) = match edge {
+            Edge::Bottom => (x0, b - gap - z.h),
+            Edge::Top => (x0, t + gap),
+            Edge::Left => (l + gap, y0),
+            Edge::Right => (r - gap - z.w, y0),
+        };
+        self.at = (x, y);
+        let (ox, oy) = (clamp(mx - x, 0.0, z.w), clamp(my - y, 0.0, z.h));
+        let (ox, oy) = match edge {
+            Edge::Bottom => (ox, z.h),
+            Edge::Top => (ox, 0.0),
+            Edge::Left => (0.0, oy),
+            Edge::Right => (z.w, oy),
+        };
+        self.s.panel.grow_from(&self.cx, ox, oy);
+        let (dx, dy) = if self.open { (0.0, 0.0) } else { self.away() };
+        let k = &self.cx.k;
+        self.s.panel.root.at(k, x + dx, y + dy);
+        self.top.at(k, x, y);
+    }
+    /// As it is before it opens.
+    fn low(&mut self) {
+        self.s.panel.low(&self.cx);
+        let (dx, dy) = self.away();
+        self.s.panel.root.at(&self.cx.k, self.at.0 + dx, self.at.1 + dy);
+        let cx = self.cx.clone();
+        self.s.search.rise.low(&cx);
+        self.s.home.rises().into_iter().for_each(|r| r.low(&cx));
+    }
+
+    // ---- data
+
+    pub fn news(&mut self, n: News) {
+        match n {
+            News::Data(d) => {
+                let old = std::mem::replace(&mut self.data, d);
+                self.fresh_data = true;
+                let first = old.apps.is_empty();
+                let apps = old.apps != self.data.apps;
+                if !self.open || first {
+                    if self.favs != self.data.favs || first {
+                        self.favs = self.data.favs.clone();
+                    }
+                    self.cats = self.data.all_cats;
+                }
+                self.fill_first();
+                if apps {
+                    self.start_rest();
+                } else {
+                    let (cx, d) = (self.cx.clone(), self.data.clone());
+                    let _ = self.s.set.fill(&cx, &d);
+                    if self.view == View::Rec {
+                        let _ = self.s.rec.fill(&cx, &self.recent);
+                    }
+                }
+                if self.open {
+                    match self.view {
+                        View::Res => self.results(),
+                        v => {
+                            self.whole(v);
+                        }
+                    }
+                    self.after_change();
+                }
+            }
+            News::Files { search, files } => {
+                if search != self.search {
+                    return;
+                }
+                self.files = Some(files);
+                self.files_for = search;
+                let cx = self.cx.clone();
+                self.s.search.busy(&cx, false);
+                if self.open && self.view == View::Res {
+                    self.results();
+                    self.keep_first();
+                }
+            }
+            News::Failed { act, why } => {
+                if let Act::OpenFile(p) = &act {
+                    let key = format!("f:{p}");
+                    if self.open {
+                        self.missing(&key);
+                    }
+                    return;
+                }
+                if self.open {
+                    let z = self.cx.z;
+                    let cx = self.cx.clone();
+                    let (lo, hi) = self.sides();
+                    self.tip.show(&cx, &why, z.w / 2.0, z.h - z.ft - z.p(8.0), lo, hi);
+                    self.later(3.0, |m| {
+                        let cx = m.cx.clone();
+                        m.tip.hide(&cx)
+                    });
+                }
+            }
+        }
+    }
+    /// Local times and names of the recent items.
+    fn read_recent(&mut self) {
+        let (now, off) = (when::now(), when::offset());
+        let list = |r: &Recent| {
+            let (w, day) = when::say(r.when, now, off);
+            let key = match &r.kind {
+                RecentKind::App(id) => format!("a:{id}"),
+                RecentKind::File { path, .. } => format!("f:{path}"),
+            };
+            RecItem { key, r: r.clone(), when: w, day }
+        };
+        self.recent = self.data.recent.iter().map(list).collect();
+    }
+    /// The first page.
+    fn fill_first(&mut self) {
+        self.read_recent();
+        self.draw_favs(None);
+        self.draw_recent();
+        let mut l: Vec<String> = vec![];
+        for a in &self.data.apps {
+            let x = letter_of(&a.app.name);
+            if !l.contains(&x) {
+                l.push(x);
+            }
+        }
+        l.sort_by(|a, b| {
+            let r = |s: &str| (match s.as_bytes().first() { Some(b'#') => 0, Some(b'A'..=b'Z') => 1, _ => 2 }, s.to_string());
+            r(a).cmp(&r(b))
+        });
+        let cx = self.cx.clone();
+        let _ = self.s.foot.set_letters(&cx, &l);
+    }
+    /// The other pages are made in small steps.
+    fn start_rest(&mut self) {
+        let (cx, d) = (self.cx.clone(), self.data.clone());
+        self.plan = self.s.all.plan(&cx, &d);
+        self.made = 0;
+        self.steps = 0;
+        self.out.push(Out::Step);
+    }
+    /// One step (some milliseconds). True: there is more.
+    pub fn step(&mut self) -> bool {
+        let (cx, d) = (self.cx.clone(), self.data.clone());
+        let t0 = Instant::now();
+        loop {
+            match self.steps {
+                0 => {
+                    if self.made < self.plan.len() {
+                        let (id, name) = self.plan[self.made].clone();
+                        let _ = self.s.all.more(&cx, self.made, &id, &name);
+                        self.made += 1;
+                    } else {
+                        self.steps = 1;
+                        self.mark_favs();
+                    }
+                }
+                1 => {
+                    let _ = self.s.all.categories(&cx, &d, &self.late);
+                    self.steps = 2;
+                }
+                2 => {
+                    let _ = self.s.set.fill(&cx, &d);
+                    self.steps = 3;
+                }
+                3 => {
+                    let _ = self.s.rec.fill(&cx, &self.recent);
+                    self.steps = 4;
+                }
+                _ => return false,
+            }
+            if t0.elapsed().as_micros() > 4000 {
+                return self.steps < 4;
+            }
+        }
+    }
+    /// A page is needed now: what is still missing of it is made at once.
+    fn whole(&mut self, v: View) {
+        let need = match v {
+            View::All => 2,
+            View::Set => 3,
+            View::Rec => 4,
+            _ => return,
+        };
+        while self.steps < need {
+            if !self.step() {
+                break;
+            }
+        }
+    }
+
+    pub fn name(&self, id: &str) -> String {
+        name_of(&self.data, id)
+    }
+    pub fn inside_list(&self) -> Vec<Fav> {
+        self.group.and_then(|g| favs::group(&self.favs, g)).map(|g| g.ids.iter().cloned().map(Fav::App).collect()).unwrap_or_default()
+    }
+    pub fn draw_favs(&mut self, drop_at: Option<(f32, f32)>) {
+        let (cx, d) = (self.cx.clone(), self.data.clone());
+        let name = |id: &str| name_of(&d, id);
+        let list = self.favs.clone();
+        let _ = self.s.home.grid(&cx, false, &list, &name, true, drop_at.filter(|_| self.group.is_none()), self.open);
+        if let Some(g) = self.group {
+            if favs::group(&self.favs, g).is_some() {
+                let list = self.inside_list();
+                let _ = self.s.home.grid(&cx, true, &list, &name, false, None, true);
+            } else {
+                self.close_group();
+            }
+        }
+        self.mark_favs();
+    }
+    fn mark_favs(&mut self) {
+        let (cx, choose) = (self.cx.clone(), self.choose);
+        for r in self.s.all.rows.iter_mut().chain(&mut self.s.all.drows) {
+            let f = favs::has(&self.favs, &r.id);
+            if r.fav != f || choose {
+                r.choose(&cx, choose, f);
+            }
+        }
+    }
+    fn draw_recent(&mut self) {
+        let cx = self.cx.clone();
+        let _ = self.s.home.recent(&cx, &self.recent, self.open);
+        self.showall_look();
+        if self.view == View::Rec {
+            let _ = self.s.rec.fill(&cx, &self.recent);
+        }
+    }
+    fn showall_look(&mut self) {
+        let seen = self.recent.len() > 6 && !self.undo.as_ref().is_some_and(|u| u.which == 1);
+        self.s.home.showall.root.go(&self.cx.k, P::O, seen as u8 as f32, ease(150.0));
+    }
+    /// The list was changed by hand: show it, tell the service.
+    pub fn change_favs(&mut self, v: Vec<Fav>, drop_at: Option<(f32, f32)>) {
+        if self.favs == v {
+            self.draw_favs(drop_at);
+            return;
+        }
+        self.favs = v;
+        self.tell_favs();
+        self.draw_favs(drop_at);
+        self.after_change();
+    }
+    /// The service hears of it; what it sent before is out of date.
+    pub fn tell_favs(&mut self) {
+        Arc::make_mut(&mut self.data).favs = self.favs.clone();
+        self.out.push(Out::Act(Act::Favs(self.favs.clone())));
+    }
+    /// Things moved: the light follows what it stands on, or goes when that is gone.
+    pub fn after_change(&mut self) {
+        let Some(k) = self.cur.clone() else { return };
+        match self.items().into_iter().find(|i| i.key == k) {
+            Some(i) => self.aim(&i, false),
+            None => self.set_cur(None, By::None),
+        }
+    }
+
+    // ---- undo
+
+    pub fn keep(&mut self, which: u8, dropped: Option<Recent>, moved: Option<(String, Cat, bool)>) {
+        self.count += 1;
+        let no = self.count;
+        self.undo = Some(Undo { favs: self.favs.clone(), dropped, moved, which, no });
+        self.undo_buttons();
+        self.later(7.0, move |m| {
+            if m.undo.as_ref().is_some_and(|u| u.no == no) {
+                m.undo = None;
+                m.undo_buttons();
+            }
+        });
+    }
+    fn undo_buttons(&mut self) {
+        let w = self.undo.as_ref().map(|u| u.which);
+        let cx = self.cx.clone();
+        undo_look(&cx, &mut self.s.home.undo[0], w == Some(0));
+        undo_look(&cx, &mut self.s.home.undo[1], w == Some(1));
+        undo_look(&cx, &mut self.s.all.undo, w == Some(2));
+        self.showall_look();
+        if matches!(self.cur, Some(Key::Undo(n)) if Some(n) != w) {
+            self.set_cur(None, By::None);
+        }
+    }
+    fn undo(&mut self) {
+        let Some(u) = self.undo.take() else { return };
+        self.undo_buttons();
+        self.set_cur(None, By::None);
+        if let Some(r) = u.dropped {
+            let d = Arc::make_mut(&mut self.data);
+            let at = d.recent.iter().position(|x| x.when < r.when).unwrap_or(d.recent.len());
+            d.recent.insert(at, r.clone());
+            self.out.push(Out::Act(Act::KeepRecent(r)));
+            self.read_recent();
+            self.draw_recent();
+        }
+        if let Some((id, cat, hand)) = u.moved {
+            self.put_cat(&id, cat, hand);
+            self.out.push(Out::Act(Act::UnmoveCat { id, before: hand.then_some(cat) }));
+        }
+        self.change_favs(u.favs, None);
+    }
+
+    // ---- jobs
+
+    pub fn later(&mut self, secs: f32, f: impl FnOnce(&mut Menu) + 'static) {
+        self.cx.k.later(secs, move || super::win::with(f));
+    }
+
+    // ---- open and close
+
+    pub fn open(&mut self, at: Place, key: bool) {
+        if self.open {
+            return;
+        }
+        self.opened_at = Instant::now();
+        let k = self.cx.k.clone();
+        let old = (self.place, sizes(&self.place));
+        self.place = at;
+        if k.lost.get() || old.1 != sizes(&at) || old.0.scale != at.scale {
+            k.lost.set(false);
+            let _ = self.rebuild();
+        }
+        // it was closing: it turns round where it is; else it starts from below
+        let turning = self.s.panel.cont.to(P::O) == 0.0 && self.s.panel.cont.now(P::O) > 0.0;
+        if !turning {
+            k.motion.set(false);
+            self.reset();
+            self.read_times();
+        }
+        self.open = true;
+        self.stand_keep(at, turning);
+        k.motion.set(self.look.motion);
+        self.last_key = key;
+        self.by = By::None;
+        let cx = self.cx.clone();
+        self.s.panel.up(&cx, self.at.0, self.at.1);
+        self.s.search.rise.up(&cx);
+        self.s.home.rises().into_iter().for_each(|r| r.up(&cx));
+        self.s.search.edit.focus = true;
+        self.sync();
+        self.out.push(Out::Region(vec![R::new(0.0, 0.0, cx.z.w, cx.z.h)]));
+        self.out.push(Out::Show);
+        self.out.push(Out::Tell(Tell::Opened));
+    }
+    fn stand_keep(&mut self, at: Place, turning: bool) {
+        if turning {
+            self.place = at;
+        } else {
+            let open = std::mem::replace(&mut self.open, false);
+            self.stand(at);
+            self.open = open;
+        }
+    }
+    /// The small words "8 min ago" are as old as the last time the menu was open.
+    fn read_times(&mut self) {
+        self.read_recent();
+        let cx = self.cx.clone();
+        let _ = self.s.home.recent(&cx, &self.recent, false);
+        self.s.home.rises().into_iter().for_each(|r| r.low(&cx));
+        self.showall_look();
+    }
+    pub fn close(&mut self) {
+        if !self.open {
+            return;
+        }
+        if self.group.is_some() {
+            self.commit_name();
+        }
+        self.stop_hold();
+        self.open = false;
+        let cx = self.cx.clone();
+        self.hide_pop();
+        self.hide_tip();
+        self.set_cur(None, By::None);
+        self.s.search.edit.focus = false;
+        self.s.home.name.focus = false;
+        self.sync();
+        let (dx, dy) = self.away();
+        self.s.panel.down(&cx, self.at.0 + dx, self.at.1 + dy);
+        self.s.search.rise.down(&cx);
+        self.s.home.rises().into_iter().for_each(|r| r.down(&cx));
+        self.out.push(Out::Hide);
+        self.out.push(Out::Tell(Tell::Closed));
+        self.later(if self.look.motion { 0.15 } else { 0.0 }, |m| {
+            if !m.open {
+                m.cx.k.motion.set(false);
+                m.reset();
+                m.low();
+                if m.fly.is_none() && m.flying == 0 {
+                    m.out.push(Out::Gone);
+                }
+            }
+        });
+    }
+    /// The first page, the empty field, nothing chosen.
+    fn reset(&mut self) {
+        let cx = self.cx.clone();
+        self.s.search.edit.set(&cx, "");
+        self.s.search.busy(&cx, false);
+        self.search += 1;
+        self.files = None;
+        if self.group.take().is_some() {
+            self.s.home.opened(&cx, false, None);
+        }
+        if self.choose {
+            self.choose = false;
+            self.s.all.choosing(&cx, false);
+            self.mark_favs();
+        }
+        (self.add_to, self.cat, self.hover_edge) = (None, None, None);
+        self.set_view(View::Home);
+        self.under = View::Home;
+        self.s.home.fav.to(&cx.k, 0.0, How::Now);
+        self.undo = None;
+        self.undo_buttons();
+        if self.favs != self.data.favs && !self.open && self.fresh_data {
+            self.favs = self.data.favs.clone();
+            self.draw_favs(None);
+        }
+        self.tidy();
+        self.sync();
+    }
+    /// Pages that are gone are not drawn any more.
+    fn tidy(&mut self) {
+        let s = &self.s;
+        for (p, v) in [(&s.home.p, View::Home), (&s.all.p, View::All), (&s.rec.p, View::Rec), (&s.set.p, View::Set), (&s.res.p, View::Res)] {
+            p.n.show(self.view == v);
+        }
+        s.all.rest(self.pane());
+    }
+
+    /// Another look: only the colours change, and they glide.
+    pub fn set_look(&mut self, l: Look) {
+        let old = std::mem::replace(&mut self.look, l);
+        if self.open {
+            self.cx.k.motion.set(l.motion);
+        }
+        if old.blur != l.blur {
+            let open = self.open;
+            let _ = self.rebuild();
+            if open {
+                self.show_all_again();
+            }
+            return;
+        }
+        if old.dark != l.dark || old.accent != l.accent {
+            self.cx.t = Rc::new(Ton::new(&Look { blur: self.behind.is_some(), ..l }));
+            let cx = self.cx.clone();
+            self.s.tint(&cx, 300.0);
+            self.pop.tint(&cx, 300.0);
+            self.tip.tint(&cx, 300.0);
+            self.foot_look();
+            if self.view == View::Res {
+                self.results();
+            }
+            let c = self.light_color();
+            self.s.panel.light.color(&cx.k, c, 300.0);
+        }
+    }
+    /// After everything was made again while the menu was open.
+    fn show_all_again(&mut self) {
+        self.open = true;
+        self.group = None;
+        let cx = self.cx.clone();
+        self.stand(self.place);
+        self.s.panel.up(&cx, self.at.0, self.at.1);
+        self.s.search.rise.up(&cx);
+        self.s.home.rises().into_iter().for_each(|r| r.up(&cx));
+        let v = self.view;
+        self.whole(v);
+        self.view = View::Home;
+        self.set_view(v);
+        self.s.search.edit.focus = true;
+        self.cx.k.motion.set(self.look.motion);
+        self.sync();
+    }
+
+    // ---- pages
+
+    fn pane(&self) -> usize {
+        if !self.cats { 0 } else if self.cat.is_some() { 2 } else { 1 }
+    }
+    pub fn set_view(&mut self, v: View) {
+        self.whole(v);
+        self.view = v;
+        let cx = self.cx.clone();
+        self.s.home.p.show(&cx, v == View::Home);
+        self.s.all.p.show(&cx, v == View::All);
+        self.s.rec.p.show(&cx, v == View::Rec);
+        self.s.set.p.show(&cx, v == View::Set);
+        self.s.res.p.show(&cx, v == View::Res);
+        self.hide_tip();
+        self.foot_look();
+        if cx.k.motion.get() {
+            self.later(0.2, |m| m.tidy());
+        }
+    }
+    fn foot_look(&mut self) {
+        let cx = self.cx.clone();
+        let az = self.view == View::All && !self.cats;
+        self.s.foot.buttons(&cx, self.view == View::All, self.view == View::Set, self.pow);
+        let now = self.now_letter();
+        self.s.foot.stand(&cx, now, az);
+    }
+    /// The letter whose apps stand at the top of the list.
+    fn now_letter(&self) -> Option<usize> {
+        let a = &self.s.all;
+        let y = a.list.y.to + self.cx.z.p(34.0);
+        let i = a.secs.iter().rposition(|s| s.y <= y).unwrap_or(0);
+        (!a.secs.is_empty()).then_some(i)
+    }
+
+    pub fn go(&mut self, v: View, choose: bool, az: Option<bool>) {
+        self.clear_q();
+        if self.group.is_some() {
+            self.close_group();
+        }
+        let cx = self.cx.clone();
+        if !choose {
+            self.add_to = None;
+        }
+        let to = v != self.view;
+        if self.choose != choose {
+            self.choose = choose;
+            self.whole(View::All);
+            self.s.all.choosing(&cx, choose);
+            self.mark_favs();
+        }
+        self.cat = None;
+        self.under = v;
+        if v == View::All {
+            let cats = if choose { false } else { az.map(|a| !a).unwrap_or(self.data.all_cats) };
+            self.set_cats(cats);
+            if to {
+                self.s.all.list.to(&cx.k, 0.0, How::Now);
+            }
+        }
+        self.set_view(v);
+        if to {
+            self.set_cur(None, By::None);
+        }
+        if v == View::Rec {
+            let _ = self.s.rec.fill(&cx, &self.recent);
+            self.s.rec.list.to(&cx.k, 0.0, How::Now);
+        }
+        if self.last_key && to {
+            let first = match v {
+                View::All => self.items().into_iter().find(|i| matches!(i.key, Key::App(_) | Key::CPlace(..))),
+                View::Set => self.items().into_iter().find(|i| matches!(i.key, Key::Set(_))),
+                View::Rec => self.items().into_iter().find(|i| matches!(i.key, Key::RecAll(_))),
+                _ => None,
+            };
+            if let Some(i) = first {
+                self.set_cur(Some(i.key), By::Keys);
+            }
+        }
+        self.sync();
+    }
+    /// A to Z (false) or the categories.
+    fn set_cats(&mut self, cats: bool) {
+        self.cats = cats;
+        if !cats {
+            self.cat = None;
+        }
+        self.set_cur(None, By::None);
+        let (cx, p) = (self.cx.clone(), self.pane());
+        let out_of = self.cat.and_then(|c| self.card_mid(c));
+        self.s.all.pane(&cx, p, out_of);
+        let title = if self.choose {
+            match self.add_to.and_then(|g| favs::group(&self.favs, g)) {
+                Some(g) => format!("Add to {}", g.name),
+                None => "Choose favourites".into(),
+            }
+        } else if let Some(c) = self.cat {
+            CATS.iter().find(|x| x.0 == c).map(|x| x.2).unwrap_or("").to_string()
+        } else {
+            "All apps".into()
+        };
+        self.s.all.back.say(&cx, &title, &BACK);
+        self.foot_look();
+        self.later(0.2, |m| m.tidy());
+    }
+    fn card_mid(&self, c: Cat) -> Option<(f32, f32)> {
+        self.s.all.cards.iter().find(|x| x.cat == c).map(|x| (x.x + x.plate.w / 2.0, x.y + All::card_h(&self.cx) / 2.0))
+    }
+    pub fn open_cat(&mut self, c: Cat) {
+        let (cx, d) = (self.cx.clone(), self.data.clone());
+        self.cat = Some(c);
+        let _ = self.s.all.detail(&cx, &d, c);
+        self.mark_favs();
+        self.s.all.det.to(&cx.k, 0.0, How::Now);
+        self.set_cats(true);
+        if self.last_key {
+            self.first_of(|k| matches!(k, Key::Det(_)));
+        }
+    }
+    pub fn close_cat(&mut self) {
+        let c = self.cat;
+        // it shrinks back into its card
+        let (cx, out) = (self.cx.clone(), c.and_then(|c| self.card_mid(c)));
+        self.cat = None;
+        self.set_cats(true);
+        self.s.all.pane(&cx, 1, out);
+        if let (true, Some(c)) = (self.last_key, c) {
+            self.set_cur(Some(Key::CName(c)), By::Keys);
+        }
+    }
+    fn first_of(&mut self, f: impl Fn(&Key) -> bool) {
+        if let Some(i) = self.items().into_iter().find(|i| f(&i.key)) {
+            self.key_to(&i);
+        }
+    }
+    fn jump(&mut self, i: usize) {
+        let was = self.view == View::All && !self.cats;
+        if self.view != View::All {
+            self.go(View::All, false, Some(true));
+        } else if self.cats {
+            self.set_cats(false);
+        }
+        let cx = self.cx.clone();
+        let Some(y) = self.s.all.secs.get(i).map(|s| s.y) else { return };
+        self.s.all.list.to(&cx.k, y, if was { bez(280.0, 0.2, 0.9, 0.3, 1.0) } else { How::Now });
+        self.s.foot.stand(&cx, Some(i), true);
+        self.s.all.pop(&cx, i);
+        if self.last_key {
+            let first = self.s.all.secs[i].first;
+            if let Some(id) = self.s.all.rows.get(first).map(|r| r.id.clone()) {
+                self.set_cur(Some(Key::App(id)), By::Keys);
+            }
+        } else {
+            self.after_change();
+        }
+    }
+
+    // ---- a group's page
+
+    pub fn open_group(&mut self, g: u32, rename: bool) {
+        let Some(name) = favs::group(&self.favs, g).map(|g| g.name.clone()) else { return };
+        let cx = self.cx.clone();
+        self.group = Some(g);
+        self.s.home.name.set(&cx, &name);
+        let key = format!("g:{g}");
+        let sc = self.s.home.fav.y.to;
+        let mid = self.s.home.tiles.iter().find(|t| t.key == key).map(|t| (t.x + t.w / 2.0, t.y + t.h / 2.0 - sc));
+        self.set_cur(None, By::None);
+        let k = cx.k.clone();
+        let m = k.motion.replace(false);
+        self.s.home.grp.to(&k, 0.0, How::Now);
+        // the tiles are there at once: the whole page opens out of the plate
+        self.draw_favs(None);
+        k.motion.set(m);
+        self.s.home.opened(&cx, true, mid);
+        if rename {
+            self.focus_name(true);
+            self.s.home.name.all(&cx);
+        } else if self.last_key {
+            self.first_of(|k| matches!(k, Key::Inside(_)));
+        }
+    }
+    pub fn close_group(&mut self) {
+        let Some(g) = self.group else { return };
+        self.commit_name();
+        let cx = self.cx.clone();
+        self.group = None;
+        self.s.home.opened(&cx, false, None);
+        self.set_cur(None, By::None);
+        self.focus_name(false);
+        if self.last_key
+            && let Some(f) = favs::group(&self.favs, g)
+        {
+            let k = if f.size > 1 { Key::Name(g) } else { Key::Tile(format!("g:{g}")) };
+            self.set_cur(Some(k), By::Keys);
+        }
+    }
+    pub fn commit_name(&mut self) {
+        let Some(g) = self.group else { return };
+        let v = favs::rename(&self.favs, g, self.s.home.name.text());
+        if v != self.favs {
+            self.change_favs(v, None);
+        }
+        let now = favs::group(&self.favs, g).map(|g| g.name.clone()).unwrap_or_default();
+        if self.s.home.name.text() != now {
+            let cx = self.cx.clone();
+            self.s.home.name.set(&cx, &now);
+        }
+    }
+    /// Letters go to the name of the group (true) or to the search field.
+    pub fn focus_name(&mut self, on: bool) {
+        let cx = self.cx.clone();
+        if self.s.home.name.focus && !on {
+            self.commit_name();
+        }
+        self.s.home.name.focus = on;
+        self.s.search.edit.focus = !on && self.open;
+        self.s.home.name.show(&cx);
+        self.s.home.name_look(&cx, false);
+        self.sync();
+    }
+
+    // ---- where things are
+
+    fn list(&self, l: List) -> (&Scroll, R) {
+        let (h, z) = (&self.s.home, &self.cx.z);
+        let gh = 3.0 * z.ch;
+        let page = |w: f32| R::new(z.bx, z.by + z.hd, w, gh);
+        match l {
+            List::Fav => (&h.fav, page(5.0 * z.cw)),
+            List::Grp => (&h.grp, page(5.0 * z.cw)),
+            List::All => (&self.s.all.list, page(z.bw)),
+            List::Det => (&self.s.all.det, page(z.bw)),
+            List::Rec => (&self.s.rec.list, page(z.bw)),
+            List::Res => (&self.s.res.list, R::new(z.bx, z.by, z.bw, z.bh)),
+        }
+    }
+    pub fn scroll_mut(&mut self, l: List) -> &mut Scroll {
+        match l {
+            List::Fav => &mut self.s.home.fav,
+            List::Grp => &mut self.s.home.grp,
+            List::All => &mut self.s.all.list,
+            List::Det => &mut self.s.all.det,
+            List::Rec => &mut self.s.rec.list,
+            List::Res => &mut self.s.res.list,
+        }
+    }
+    /// The list's window in the panel.
+    pub fn window(&self, l: List) -> R {
+        self.list(l).1
+    }
+    /// The list that is seen now, if it has one.
+    pub fn list_now(&self) -> Option<List> {
+        Some(match self.view {
+            View::Home => if self.group.is_some() { List::Grp } else { List::Fav },
+            View::All => match self.pane() {
+                0 => List::All,
+                2 => List::Det,
+                _ => return None,
+            },
+            View::Rec => List::Rec,
+            View::Res => List::Res,
+            View::Set => return None,
+        })
+    }
+
+    /// Everything the light can stand on now, in the page's order.
+    pub fn items(&self) -> Vec<It> {
+        let (z, s) = (&self.cx.z, &self.s);
+        let mut v: Vec<It> = Vec::with_capacity(64);
+        let mut add = |key: Key, r: R, list: Option<List>, g: u8, b: u8, tab: u8| v.push(It { key, r, list, g, b, tab });
+        let btn = |b: &Btn| R::new(z.bx + b.x, z.by + b.y, b.w, b.h);
+        let undo = self.undo.as_ref().map(|u| u.which);
+        let off = |l: List| {
+            let (sc, r) = self.list(l);
+            (r.x, r.y - sc.y.to)
+        };
+        if !s.search.edit.text().is_empty() {
+            let c = &s.search.clear;
+            add(Key::Clear, R::new(c.x, c.y, c.side, c.side), None, 1, 0, 99);
+        }
+        match self.view {
+            View::Home => {
+                let h = &s.home;
+                if self.group.is_none() {
+                    let (ox, oy) = off(List::Fav);
+                    let l = Some(List::Fav);
+                    for t in &h.tiles {
+                        let r = R::new(ox + t.x, oy + t.y, t.w, t.h);
+                        match &t.plate {
+                            Some(p) if !p.grid.small => {
+                                let g = t.key[2..].parse().unwrap_or(0);
+                                for x in &p.places {
+                                    add(Key::Place(g, x.what.key().into()), R::new(r.x + p.x + x.x, r.y + p.y + x.y, x.w, x.h), l, 2, 1, 0);
+                                }
+                                add(Key::Name(g), R::new(r.x + z.p(4.0), r.b() - z.ch + z.ic + z.p(15.0), r.w - 2.0 * z.p(4.0), z.p(27.0)), l, 2, 1, 0);
+                            }
+                            _ => add(Key::Tile(t.key.clone()), r, l, 2, 1, 0),
+                        }
+                    }
+                    let a = &h.add;
+                    if undo == Some(0) {
+                        add(Key::Undo(0), btn(&h.undo[0]), None, 3, 0, 10);
+                    }
+                    add(Key::Add, R::new(z.bx + a.x, z.by + a.y, a.side, a.side), None, 4, 0, 10);
+                } else {
+                    add(Key::Back, btn(&h.back), None, 5, 0, 10);
+                    let (ox, oy) = off(List::Grp);
+                    for t in &h.inside {
+                        add(Key::Inside(t.key[2..].into()), R::new(ox + t.x, oy + t.y, t.w, t.h), Some(List::Grp), 2, 2, 0);
+                    }
+                    if undo == Some(0) {
+                        add(Key::Undo(0), btn(&h.undo[0]), None, 3, 0, 10);
+                    }
+                }
+                for r in &h.rows {
+                    add(Key::Rec(r.key.clone()), R::new(z.bx + h.fx, z.by + z.hd + r.y, h.fw, z.fr), None, 6, 3, 1);
+                }
+                if undo == Some(1) {
+                    add(Key::Undo(1), btn(&h.undo[1]), None, 3, 0, 10);
+                } else if self.recent.len() > 6 {
+                    add(Key::ShowAll, btn(&h.showall), None, 7, 0, 10);
+                }
+            }
+            View::All => {
+                let a = &s.all;
+                add(Key::Back, btn(&a.back), None, 8, 0, 10);
+                if self.choose {
+                    add(Key::Done, btn(&a.done), None, 8, 0, 10);
+                } else {
+                    let w = z.p(204.0) / 2.0;
+                    for i in 0..2 {
+                        add(Key::Seg(i), R::new(z.bx + a.sx + w * i as f32, z.by + a.sy, w, z.p(32.0)), None, 8, 0, 10);
+                    }
+                }
+                if undo == Some(2) {
+                    add(Key::Undo(2), btn(&a.undo), None, 3, 0, 10);
+                }
+                match self.pane() {
+                    0 => {
+                        let (ox, oy) = off(List::All);
+                        for r in &a.rows {
+                            add(Key::App(r.id.clone()), R::new(ox + r.x, oy + r.y, r.w, z.p(42.0)), Some(List::All), 9, 4, 2);
+                        }
+                    }
+                    1 => {
+                        let (ox, oy) = (z.bx, z.by + z.hd);
+                        let ch = All::card_h(&self.cx);
+                        for c in &a.cards {
+                            for x in &c.plate.places {
+                                add(Key::CPlace(c.cat, x.what.key().into()), R::new(ox + c.x + x.x, oy + c.y + x.y, x.w, x.h), None, 10, 5, 3);
+                            }
+                            add(Key::CName(c.cat), R::new(ox + c.x, oy + c.y + ch - z.p(28.0), c.plate.w, z.p(27.0)), None, 10, 5, 3);
+                        }
+                    }
+                    _ => {
+                        let (ox, oy) = off(List::Det);
+                        for r in &a.drows {
+                            add(Key::Det(r.id.clone()), R::new(ox + r.x, oy + r.y, r.w, z.p(42.0)), Some(List::Det), 11, 6, 4);
+                        }
+                    }
+                }
+            }
+            View::Rec => {
+                add(Key::Back, btn(&s.rec.back), None, 12, 0, 10);
+                let (ox, oy) = off(List::Rec);
+                for r in &s.rec.rows {
+                    add(Key::RecAll(r.key.clone()), R::new(ox + r.x, oy + r.y, r.w, z.fr), Some(List::Rec), 13, 7, 5);
+                }
+            }
+            View::Set => {
+                add(Key::Back, btn(&s.set.back), None, 14, 0, 10);
+                for r in &s.set.rows {
+                    add(Key::Set(r.id), R::new(z.bx + r.x, z.by + r.y, r.w, r.h), None, 15, 8, 6);
+                }
+            }
+            View::Res => {
+                let (ox, oy) = off(List::Res);
+                for r in &s.res.rows {
+                    add(Key::Res(r.key.clone()), R::new(ox, oy + r.y, z.bw, r.h), Some(List::Res), 16, 9, 7);
+                }
+            }
+        }
+        let f = &s.foot;
+        add(Key::AllBtn, R::new(f.allb.x, f.y + f.allb.y, f.allb.w, f.allb.h), None, 17, 0, 8);
+        let w = f.letter_w();
+        for (i, (_, _, x)) in f.letters.iter().enumerate() {
+            add(Key::Letter(i), R::new(f.lx + x, f.y + z.hair(), w, z.ft - z.hair()), None, 18, 10, 8);
+        }
+        for (k, b) in [(Key::Gear, &f.gear), (Key::Power, &f.power)] {
+            add(k, R::new(b.x, f.y + b.y, b.side, b.side), None, 19, 0, 9);
+        }
+        v
+    }
+    pub fn item(&self, k: &Key) -> Option<It> {
+        self.items().into_iter().find(|i| i.key == *k)
+    }
+    /// What is at a point of the panel.
+    pub fn hit(&self, x: f32, y: f32) -> Option<It> {
+        self.items().into_iter().rev().find(|i| i.r.has(x, y) && i.list.is_none_or(|l| self.window(l).has(x, y)))
+    }
+
+    // ---- the light
+
+    fn app_of(&self, k: &Key) -> Option<String> {
+        Some(match k {
+            Key::Tile(t) => t.strip_prefix("a:")?.to_string(),
+            Key::Place(_, id) | Key::CPlace(_, id) if id != MORE && id != ADD => id.clone(),
+            Key::Inside(id) | Key::App(id) | Key::Det(id) => id.clone(),
+            Key::Rec(r) | Key::RecAll(r) => r.strip_prefix("a:")?.to_string(),
+            Key::Res(r) => r.strip_prefix("a:")?.to_string(),
+            _ => return None,
+        })
+    }
+    fn rec_of(&self, k: &Key) -> Option<&RecItem> {
+        match k {
+            Key::Rec(r) | Key::RecAll(r) => self.recent.iter().find(|x| x.key == *r),
+            _ => None,
+        }
+    }
+    fn color_of(&self, k: &Key) -> Option<u32> {
+        if let Some(id) = self.app_of(k) {
+            return self.cx.ic.color(&id);
+        }
+        if let Some(r) = self.rec_of(k) {
+            let folder = matches!(r.r.kind, RecentKind::File { folder: true, .. });
+            return Some(file_color(&r.r.name, folder));
+        }
+        if let Key::Res(_) = k
+            && let Some(Row::File { hit, .. }) = self.res_row(k).map(|r| &r.row)
+        {
+            return Some(file_color(&hit.name, hit.folder));
+        }
+        None
+    }
+    fn light_color(&self) -> [C; 3] {
+        let c = self.cur.as_ref().and_then(|k| self.color_of(k));
+        let mut l = self.cx.t.light(c);
+        if matches!(self.hold, Some(Hold::Press { .. })) {
+            l.iter_mut().for_each(|c| c.3 = (c.3 * 1.2).min(1.0));
+        }
+        l
+    }
+    /// The colour of an icon came later than the light.
+    pub fn icons_came(&mut self) {
+        let (c, k) = (self.light_color(), self.cx.k.clone());
+        if self.cur.is_some() {
+            self.s.panel.light.color(&k, c, 200.0);
+        }
+    }
+    fn aim(&mut self, i: &It, jump: bool) {
+        let (cx, r) = (self.cx.clone(), i.r);
+        let (sc, w) = match i.list {
+            Some(l) => {
+                let (s, w) = self.list(l);
+                (s.y.to, Some((l, w)))
+            }
+            None => (0.0, None),
+        };
+        let r = R::new(r.x, r.y + sc, r.w, r.h);
+        let p = &mut self.s;
+        let list = w.map(|(l, w)| {
+            let s: &Scroll = match l {
+                List::Fav => &p.home.fav,
+                List::Grp => &p.home.grp,
+                List::All => &p.all.list,
+                List::Det => &p.all.det,
+                List::Rec => &p.rec.list,
+                List::Res => &p.res.list,
+            };
+            (s, w.y, w.b())
+        });
+        p.panel.light.to(&cx.k, r, list, jump);
+    }
+    pub fn set_cur(&mut self, k: Option<Key>, by: By) {
+        if k == self.cur {
+            if by != By::None && by != By::Auto || k.is_none() {
+                self.by = by;
+            }
+            self.sync();
+            return;
+        }
+        let new = k.as_ref().and_then(|k| self.item(k));
+        let old = self.cur.take();
+        let old_g = old.as_ref().and_then(|k| self.item(k)).map(|i| i.g);
+        if let Some(o) = &old {
+            self.touch(o, false);
+            self.press_look(o, false);
+        }
+        self.by = if new.is_some() { by } else { By::None };
+        self.hide_tip();
+        let kit = self.cx.k.clone();
+        let was = self.s.panel.light.o.to(P::O) > 0.0;
+        match new {
+            Some(i) => {
+                self.cur = Some(i.key.clone());
+                self.touch(&i.key, true);
+                let c = self.light_color();
+                let jump = !was || old_g != Some(i.g);
+                self.s.panel.light.color(&kit, c, if was { 200.0 } else { 0.0 });
+                self.aim(&i, jump);
+                if jump && was {
+                    // at a new place it fades in, it does not fly there
+                    self.s.panel.light.o.start(&kit, P::O, Some(0.0), 1.0, ease(130.0));
+                } else {
+                    self.s.panel.light.o.go(&kit, P::O, 1.0, ease(130.0));
+                }
+                if by != By::Auto {
+                    self.tip_soon(&i.key);
+                }
+            }
+            None => self.s.panel.light.o.go(&kit, P::O, 0.0, ease(130.0)),
+        }
+        self.sync();
+    }
+    /// The ring of the field and its caret: they are there while letters go into it.
+    pub fn sync(&mut self) {
+        let walking = self.by == By::Keys && self.cur.is_some() && self.view != View::Res;
+        let cx = self.cx.clone();
+        let foc = self.open && !walking && !self.s.home.name.focus;
+        let has = !self.s.search.edit.text().is_empty() || self.s.search.edit.comp.is_some();
+        self.s.search.look(&cx, foc, has);
+        let e = &mut self.s.search.edit;
+        if e.quiet != walking {
+            e.quiet = walking;
+            e.show(&cx);
+        } else if !e.focus {
+            e.show(&cx);
+        }
+    }
+
+    /// The thing under the light lifts its icon, or lets it down.
+    fn touch(&mut self, k: &Key, on: bool) {
+        let cx = self.cx.clone();
+        let w = cx.z.bw;
+        let s = &mut self.s;
+        match k {
+            Key::Tile(t) => {
+                if let Some(t) = s.home.tiles.iter_mut().find(|x| x.key == *t) {
+                    t.hover(&cx, on);
+                }
+            }
+            Key::Inside(t) => {
+                let key = format!("a:{t}");
+                if let Some(t) = s.home.inside.iter_mut().find(|x| x.key == key) {
+                    t.hover(&cx, on);
+                }
+            }
+            Key::Place(g, p) => {
+                let key = format!("g:{g}");
+                if let Some(pl) = s.home.tiles.iter_mut().find(|x| x.key == key).and_then(|t| t.plate.as_mut()) {
+                    let g = pl.grid;
+                    if let Some(p) = pl.place(p) {
+                        p.hover(&cx, g, on);
+                    }
+                }
+            }
+            Key::CPlace(c, p) => {
+                if let Some(c) = s.all.cards.iter_mut().find(|x| x.cat == *c) {
+                    let g = c.plate.grid;
+                    if let Some(p) = c.plate.place(p) {
+                        p.hover(&cx, g, on);
+                    }
+                }
+            }
+            Key::Rec(r) => {
+                if let Some(r) = s.home.rows.iter_mut().find(|x| x.key == *r) {
+                    r.hover(&cx, on);
+                }
+            }
+            Key::RecAll(r) => {
+                if let Some(r) = s.rec.rows.iter_mut().find(|x| x.key == *r) {
+                    r.hover(&cx, on);
+                }
+            }
+            Key::App(id) => {
+                if let Some(r) = s.all.rows.iter_mut().find(|x| x.id == *id) {
+                    r.hover(&cx, on);
+                }
+            }
+            Key::Det(id) => {
+                if let Some(r) = s.all.drows.iter_mut().find(|x| x.id == *id) {
+                    r.hover(&cx, on);
+                }
+            }
+            Key::Set(id) => {
+                if let Some(n) = s.set.rows.iter_mut().find(|x| x.id == *id).and_then(|r| r.knob.as_mut()) {
+                    n.hover(&cx, on);
+                }
+            }
+            Key::Res(r) => {
+                if let Some(r) = s.res.rows.iter_mut().find(|x| x.key == *r) {
+                    r.hover(&cx, on, w);
+                }
+            }
+            Key::Letter(i) => s.foot.touch_letter(&cx, on.then_some(*i)),
+            Key::Gear => {
+                s.foot.gear.icon.turn(if on { 60.0 } else { 0.0 }, bez(350.0, 0.3, 1.5, 0.5, 1.0));
+                s.foot.gear.icon.ink(if on { cx.t.tx } else { cx.t.tx2 }, 150.0);
+            }
+            Key::Power => {
+                let p = &s.foot.power;
+                p.icon.place(p.side / 2.0, p.side / 2.0, p.size * if on { 1.12 } else { 1.0 }, bez(350.0, 0.3, 1.5, 0.5, 1.0));
+                p.icon.ink(if on { cx.t.tx } else { cx.t.tx2 }, 150.0);
+            }
+            Key::Add => {
+                s.home.add.icon.turn(if on { 90.0 } else { 0.0 }, bez(350.0, 0.3, 1.5, 0.5, 1.0));
+                s.home.add.icon.ink(if on { cx.t.tx } else { cx.t.tx2 }, 150.0);
+            }
+            Key::ShowAll => {
+                if let Some(l) = &mut s.home.showall.label {
+                    l.pic.color(&cx.k, if on { cx.t.tx } else { cx.t.tx2 }, 150.0);
+                }
+            }
+            _ => {}
+        }
+    }
+    /// It gives way under the finger.
+    pub fn press_look(&mut self, k: &Key, on: bool) {
+        let cx = self.cx.clone();
+        let group = self.group.is_some();
+        let view = self.view;
+        let s = &mut self.s;
+        match k {
+            Key::Tile(t) => s.home.tiles.iter_mut().filter(|x| x.key == *t).for_each(|t| t.press(&cx, on)),
+            Key::Inside(t) => {
+                let key = format!("a:{t}");
+                s.home.inside.iter_mut().filter(|x| x.key == key).for_each(|t| t.press(&cx, on))
+            }
+            Key::Place(g, p) => {
+                let key = format!("g:{g}");
+                if let Some(p) = s.home.tiles.iter_mut().find(|x| x.key == key).and_then(|t| t.plate.as_mut()).and_then(|x| x.place(p)) {
+                    p.press(&cx, on);
+                }
+            }
+            Key::CPlace(c, p) => {
+                if let Some(p) = s.all.cards.iter_mut().find(|x| x.cat == *c).and_then(|c| c.plate.place(p)) {
+                    p.press(&cx, on);
+                }
+            }
+            Key::Rec(r) => s.home.rows.iter_mut().filter(|x| x.key == *r).for_each(|r| r.press(&cx, on)),
+            Key::RecAll(r) => s.rec.rows.iter_mut().filter(|x| x.key == *r).for_each(|r| r.press(&cx, on)),
+            Key::App(id) => s.all.rows.iter_mut().filter(|x| x.id == *id).for_each(|r| r.press(&cx, on)),
+            Key::Det(id) => s.all.drows.iter_mut().filter(|x| x.id == *id).for_each(|r| r.press(&cx, on)),
+            Key::Set(id) => {
+                if let Some(r) = s.set.rows.iter_mut().find(|x| x.id == *id) {
+                    r.root.go(&cx.k, P::S, if on { 0.955 } else { 1.0 }, if on { PRESS } else { LETGO });
+                    if let Some(n) = &mut r.knob {
+                        n.press(&cx, on);
+                    }
+                }
+            }
+            Key::Res(r) => s.res.rows.iter_mut().filter(|x| x.key == *r).for_each(|r| r.press(&cx, on)),
+            Key::AllBtn => s.foot.allb.press(&cx, on),
+            Key::Gear => s.foot.gear.press(&cx, on),
+            Key::Power => s.foot.power.press(&cx, on),
+            Key::Add => s.home.add.press(&cx, on),
+            Key::ShowAll => s.home.showall.press(&cx, on),
+            Key::Undo(2) => s.all.undo.press(&cx, on),
+            Key::Undo(i) => s.home.undo[*i as usize & 1].press(&cx, on),
+            Key::Back => match view {
+                View::Home if group => s.home.back.press(&cx, on),
+                View::All => s.all.back.press(&cx, on),
+                View::Rec => s.rec.back.press(&cx, on),
+                View::Set => s.set.back.press(&cx, on),
+                _ => {}
+            },
+            Key::Done => s.all.done.press(&cx, on),
+            Key::Clear => s.search.clear.press(&cx, on),
+            _ => {}
+        }
+        let c = self.light_color();
+        self.s.panel.light.color(&cx.k, c, 60.0);
+    }
+
+    // ---- the tooltip: names that do not fit, and what a sign means
+
+    pub fn hide_tip(&mut self) {
+        let cx = self.cx.clone();
+        self.tip.hide(&cx);
+    }
+    pub fn sides(&self) -> (f32, f32) {
+        let w = (self.place.mon.right - self.place.mon.left) as f32;
+        (-self.at.0, w - self.at.0)
+    }
+    fn tip_words(&self, k: &Key) -> Option<String> {
+        let s = &self.s;
+        let full = |id: &str| self.name(id);
+        match k {
+            Key::Gear => Some("Settings".into()),
+            Key::Power => Some("Power".into()),
+            Key::Add => Some("Add favourites".into()),
+            Key::Tile(t) => s.home.tiles.iter().find(|x| x.key == *t).filter(|t| t.name.cut).map(|t| t.name.text.clone()),
+            Key::Name(g) => {
+                let t = format!("g:{g}");
+                s.home.tiles.iter().find(|x| x.key == t).filter(|t| t.name.cut).map(|t| t.name.text.clone())
+            }
+            Key::Inside(id) => {
+                let t = format!("a:{id}");
+                s.home.inside.iter().find(|x| x.key == t).filter(|t| t.name.cut).map(|t| t.name.text.clone())
+            }
+            Key::Place(g, id) => {
+                let t = format!("g:{g}");
+                let p = s.home.tiles.iter().find(|x| x.key == t)?.plate.as_ref()?.places.iter().find(|p| p.what.key() == id)?;
+                let n = full(id);
+                (matches!(p.what, What::App(..)) && (p.label.cut || short(&n) != n)).then_some(n)
+            }
+            Key::CPlace(c, id) => {
+                let p = s.all.cards.iter().find(|x| x.cat == *c)?.plate.places.iter().find(|p| p.what.key() == id)?;
+                let n = full(id);
+                (matches!(p.what, What::App(..)) && (p.label.cut || short(&n) != n)).then_some(n)
+            }
+            Key::Rec(r) => s.home.rows.iter().find(|x| x.key == *r).filter(|r| r.cut()).map(|r| r.name().to_string()),
+            Key::RecAll(r) => s.rec.rows.iter().find(|x| x.key == *r).filter(|r| r.cut()).map(|r| r.name().to_string()),
+            Key::App(id) => s.all.rows.iter().find(|x| x.id == *id).filter(|r| r.name.cut).map(|r| r.full().to_string()),
+            Key::Det(id) => s.all.drows.iter().find(|x| x.id == *id).filter(|r| r.name.cut).map(|r| r.full().to_string()),
+            Key::Res(r) => s.res.rows.iter().find(|x| x.key == *r).filter(|r| r.cut()).map(|r| r.full.clone()),
+            _ => None,
+        }
+    }
+    fn tip_soon(&mut self, k: &Key) {
+        let Some(words) = self.tip_words(k) else { return };
+        let k = k.clone();
+        let wait = if matches!(k, Key::Gear | Key::Power | Key::Add) { 0.26 } else { 0.48 };
+        self.count += 1;
+        self.later(wait, move |m| {
+            if m.cur.as_ref() != Some(&k) || m.hold.is_some() || m.pop.open || !m.open || m.tip.on {
+                return;
+            }
+            let Some(i) = m.item(&k) else { return };
+            let (lo, hi) = m.sides();
+            let cx = m.cx.clone();
+            m.tip.show(&cx, &words, i.r.cx(), i.r.y - m.cx.z.p(5.0), lo, hi);
+        });
+    }
+
+    // ---- what a click does
+
+    pub fn act(&mut self, k: &Key) {
+        match k {
+            Key::Tile(t) if t == "+" => self.go(View::All, true, None),
+            Key::Tile(t) => match t.split_at(2) {
+                ("g:", g) => self.open_group(g.parse().unwrap_or(0), false),
+                (_, id) => self.launch(&id.to_string(), Some(k)),
+            },
+            Key::Place(g, p) if p == MORE => self.open_group(*g, false),
+            Key::Place(g, p) if p == ADD => {
+                self.add_to = Some(*g);
+                self.go(View::All, true, None);
+            }
+            Key::Name(g) => self.open_group(*g, false),
+            Key::CPlace(c, p) if p == MORE => self.open_cat(*c),
+            Key::CName(c) => self.open_cat(*c),
+            Key::Place(_, id) | Key::CPlace(_, id) | Key::Inside(id) => self.launch(id, Some(k)),
+            Key::App(id) | Key::Det(id) => {
+                if self.choose {
+                    self.choose_fav(k, id);
+                } else {
+                    self.launch(id, Some(k));
+                }
+            }
+            Key::Rec(r) | Key::RecAll(r) => {
+                let Some(i) = self.recent.iter().find(|x| x.key == *r).cloned() else { return };
+                match &i.r.kind {
+                    RecentKind::App(id) => self.launch(id, Some(k)),
+                    RecentKind::File { path, .. } => {
+                        if self.is_missing(k) {
+                            self.drop_recent(r);
+                        } else {
+                            self.open_file(path);
+                        }
+                    }
+                }
+            }
+            Key::Set(id) => self.use_set(id),
+            Key::Res(_) => self.use_row(k),
+            Key::Letter(i) => self.jump(*i),
+            Key::AllBtn => {
+                if self.view == View::All && self.cat.is_none() && !self.choose {
+                    self.go(View::Home, false, None)
+                } else {
+                    self.go(View::All, false, None)
+                }
+            }
+            Key::Gear => self.go(if self.view == View::Set { View::Home } else { View::Set }, false, None),
+            Key::Power => self.power_menu(),
+            Key::Add => self.go(View::All, true, None),
+            Key::ShowAll => self.go(View::Rec, false, None),
+            Key::Undo(_) => self.undo(),
+            Key::Back => {
+                if self.view == View::Home {
+                    self.close_group();
+                } else if self.view == View::All && self.cat.is_some() {
+                    self.close_cat();
+                } else {
+                    self.go(View::Home, false, None);
+                }
+            }
+            Key::Seg(i) => {
+                let cats = *i == 1;
+                if self.data.all_cats != cats {
+                    Arc::make_mut(&mut self.data).all_cats = cats;
+                    self.out.push(Out::Act(Act::AllCats(cats)));
+                }
+                self.cat = None;
+                let cx = self.cx.clone();
+                self.set_cats(cats);
+                if !cats {
+                    self.s.all.list.to(&cx.k, 0.0, How::Now);
+                    self.foot_look();
+                }
+            }
+            Key::Done => self.go(View::Home, false, None),
+            Key::Clear => {
+                self.clear_q();
+                self.typed();
+            }
+        }
+    }
+    fn choose_fav(&mut self, k: &Key, id: &str) {
+        let v = if favs::has(&self.favs, id) {
+            self.keep(0, None, None);
+            favs::remove_app(&self.favs, id)
+        } else {
+            favs::add(&self.favs, id, self.add_to)
+        };
+        self.change_favs(v, None);
+        let cx = self.cx.clone();
+        if let Key::App(id) = k
+            && let Some(r) = self.s.all.rows.iter().find(|r| r.id == *id)
+        {
+            r.hit(&cx);
+        }
+    }
+
+    /// The picture of a thing and where it stands in the panel.
+    fn picture_of(&self, k: &Key) -> Option<(Pict, f32, f32, f32)> {
+        let i = self.item(k)?;
+        let s = &self.s;
+        let of = |ic: &Icon, dx: f32, dy: f32| {
+            let (x, y, n) = ic.target();
+            Some((ic.what(), i.r.x + dx + x, i.r.y + dy + y, n))
+        };
+        match k {
+            Key::Tile(t) => of(s.home.tiles.iter().find(|x| x.key == *t)?.icon.as_ref()?, 0.0, 0.0),
+            Key::Inside(t) => {
+                let key = format!("a:{t}");
+                of(s.home.inside.iter().find(|x| x.key == key)?.icon.as_ref()?, 0.0, 0.0)
+            }
+            Key::Place(g, p) => {
+                let key = format!("g:{g}");
+                of(s.home.tiles.iter().find(|x| x.key == key)?.plate.as_ref()?.places.iter().find(|x| x.what.key() == p)?.icon()?, 0.0, 0.0)
+            }
+            Key::CPlace(c, p) => of(s.all.cards.iter().find(|x| x.cat == *c)?.plate.places.iter().find(|x| x.what.key() == p)?.icon()?, 0.0, 0.0),
+            Key::Rec(r) => of(s.home.rows.iter().find(|x| x.key == *r)?.icon(), 0.0, 0.0),
+            Key::RecAll(r) => of(s.rec.rows.iter().find(|x| x.key == *r)?.icon(), 0.0, 0.0),
+            Key::App(id) => of(s.all.rows.iter().find(|x| x.id == *id)?.icon(), 0.0, 0.0),
+            Key::Det(id) => of(s.all.drows.iter().find(|x| x.id == *id)?.icon(), 0.0, 0.0),
+            Key::Res(r) => of(&s.res.rows.iter().find(|x| x.key == *r)?.icon, 0.0, 0.0),
+            _ => None,
+        }
+    }
+    pub fn launch(&mut self, id: &str, from: Option<&Key>) {
+        let pic = from.and_then(|k| self.picture_of(k));
+        self.out.push(Out::Act(Act::Launch(id.to_string())));
+        if let Some((what, x, y, n)) = pic.filter(|_| self.look.motion) {
+            let _ = self.take_off(what, x, y, n);
+        }
+        self.out.push(Out::Tell(Tell::Launched(id.to_string())));
+        self.close();
+    }
+    pub fn open_file(&mut self, path: &str) {
+        // (a worker looks whether it is still there: a sleeping disk must not stop the menu)
+        self.out.push(Out::Look(path.to_string()));
+    }
+    /// The worker's answer.
+    pub fn looked(&mut self, path: &str, there: bool) {
+        if !self.open {
+            return;
+        }
+        if there {
+            self.out.push(Out::Act(Act::OpenFile(path.to_string())));
+            self.close();
+        } else {
+            self.missing(&format!("f:{path}"));
+        }
+    }
+    fn is_missing(&self, k: &Key) -> bool {
+        match k {
+            Key::Rec(r) => self.s.home.rows.iter().any(|x| x.key == *r && x.err),
+            Key::RecAll(r) => self.s.rec.rows.iter().any(|x| x.key == *r && x.err),
+            _ => false,
+        }
+    }
+    fn missing(&mut self, key: &str) {
+        let cx = self.cx.clone();
+        let w = cx.z.bw;
+        for r in self.s.home.rows.iter_mut().chain(&mut self.s.rec.rows).filter(|r| r.key == key) {
+            r.missing(&cx, "Moved or deleted. Click to remove");
+        }
+        for r in self.s.res.rows.iter_mut().filter(|r| r.key == key) {
+            r.missing(&cx, "Moved or deleted", w);
+        }
+    }
+    pub fn drop_recent(&mut self, key: &str) {
+        let Some(r) = self.recent.iter().find(|r| r.key == key).map(|r| r.r.clone()) else { return };
+        self.keep(1, Some(r.clone()), None);
+        Arc::make_mut(&mut self.data).recent.retain(|x| *x != r);
+        self.out.push(Out::Act(Act::DropRecent(r)));
+        self.read_recent();
+        self.draw_recent();
+        self.after_change();
+    }
+
+    // ---- an opened app flies to its place in the bar
+
+    fn take_off(&mut self, what: Pict, x: f32, y: f32, size: f32) -> Result<()> {
+        let k = self.cx.k.clone();
+        let (mut node, c) = Node::group(&k)?;
+        self.fly_kids.InsertAtTop(&node.v)?;
+        let ink = self.cx.t.acc;
+        let icon = Icon::new(&k, &self.cx.ic, what, false, Some(ink))?;
+        icon.place(size / 2.0, size / 2.0, size, How::Now);
+        c.InsertAtTop(&icon.visual())?;
+        node.at(&k, x - size / 2.0, y - size / 2.0);
+        node.pivot(size / 2.0, size / 2.0);
+        self.count += 1;
+        let no = self.count;
+        self.fly = Some(Fly { icon, node, size, x, y, no });
+        // no place in the bar was told: it fades where it is
+        self.later(1.2, move |m| {
+            if m.fly.as_ref().is_some_and(|f| f.no == no) {
+                m.fly_to(None);
+            }
+        });
+        Ok(())
+    }
+    pub fn fly_to(&mut self, at: Option<windows::Win32::Foundation::RECT>) {
+        let Some(mut f) = self.fly.take() else { return };
+        let k = self.cx.k.clone();
+        let mon = self.place.mon;
+        let run = || -> Result<f32> {
+            use windows::UI::Composition::*;
+            use windows::core::{Interface, h};
+            let Some(r) = at else {
+                k.motion.set(self.look.motion);
+                f.node.start(&k, P::O, None, 0.0, ease(200.0));
+                return Ok(0.22);
+            };
+            let o: CompositionObject = f.node.v.cast()?;
+            let s = self.cx.z.s;
+            let (tx, ty) = ((r.left + r.right) as f32 / 2.0 - mon.left as f32 - self.at.0, (r.top + r.bottom) as f32 / 2.0 - mon.top as f32 - self.at.1);
+            let small = ((r.right - r.left).min(r.bottom - r.top) as f32).max(8.0) / f.size;
+            let (x0, y0, x1, y1) = (f.x - f.size / 2.0, f.y - f.size / 2.0, tx - f.size / 2.0, ty - f.size / 2.0);
+            let mid = y0.min(y1) - 34.0 * s;
+            let c = &k.comp;
+            let (e1, e2) = (c.CreateCubicBezierEasingFunction(v2(0.2, 0.8), v2(0.4, 1.0))?, c.CreateCubicBezierEasingFunction(v2(0.5, 0.0), v2(0.8, 0.6))?);
+            for (n, v) in [(h!("Offset.X"), [x0, x0 + (x1 - x0) * 0.35, x1]), (h!("Offset.Y"), [y0, mid, y1]), (h!("Scale.X"), [1.0, 1.08, small]), (h!("Scale.Y"), [1.0, 1.08, small])] {
+                let a = c.CreateScalarKeyFrameAnimation()?;
+                a.InsertKeyFrame(0.0, v[0])?;
+                a.InsertKeyFrameWithEasingFunction(0.32, v[1], &e1)?;
+                a.InsertKeyFrameWithEasingFunction(0.96, v[2], &e2)?;
+                a.InsertKeyFrame(1.0, v[2])?;
+                a.SetDuration(span(0.36))?;
+                o.StartAnimation(n, &a)?;
+            }
+            let a = c.CreateScalarKeyFrameAnimation()?;
+            for (t, v) in [(0.0, 1.0), (0.96, 1.0), (1.0, 0.0)] {
+                a.InsertKeyFrame(t, v)?;
+            }
+            a.SetDuration(span(0.36))?;
+            o.StartAnimation(h!("Opacity"), &a)?;
+            Ok(0.4)
+        };
+        let secs = { let mut run = run; run() }.unwrap_or(0.0);
+        self.flying += 1;
+        self.later(secs, move |m| {
+            f.node.off();
+            let _ = &f.icon;
+            m.flying -= 1;
+            if !m.open && m.fly.is_none() && m.flying == 0 {
+                m.out.push(Out::Gone);
+            }
+        });
+    }
+
+    // ---- settings
+
+    fn set_of(&self, id: &str) -> Option<&rtbcore::startmenu::Set> {
+        self.data.sets.iter().find(|s| s.id == id)
+    }
+    fn put_set(&mut self, id: &'static str, c: Ctl) {
+        if let Some(s) = Arc::make_mut(&mut self.data).sets.iter_mut().find(|s| s.id == id) {
+            s.ctl = c;
+        }
+        let cx = self.cx.clone();
+        if let Some(n) = self.s.set.rows.iter_mut().find(|r| r.id == id).and_then(|r| r.knob.as_mut()) {
+            n.set(&cx, c, 200.0);
+        }
+        let key = format!("s:{id}");
+        if let Some(n) = self.s.res.rows.iter_mut().find(|r| r.key == key).and_then(|r| r.knob.as_mut()) {
+            n.set(&cx, c, 200.0);
+        }
+    }
+    pub fn use_set(&mut self, id: &str) {
+        let Some((id, c)) = self.set_of(id).map(|s| (s.id, s.ctl)) else { return };
+        match c {
+            Ctl::Switch(on) => {
+                self.put_set(id, Ctl::Switch(!on));
+                self.out.push(Out::Act(Act::Switch { id, on: !on }));
+            }
+            Ctl::Page => {
+                self.out.push(Out::Act(Act::Page(id)));
+                self.close();
+            }
+            Ctl::Power => self.power(id),
+            Ctl::Slider(_) => {}
+        }
+    }
+    pub fn slide(&mut self, id: &'static str, v: f32) {
+        let v = clamp(v, 0.0, 1.0);
+        if let Some(Ctl::Slider(old)) = self.set_of(id).map(|s| s.ctl)
+            && old != v
+        {
+            self.put_set(id, Ctl::Slider(v));
+            self.out.push(Out::Act(Act::Slider { id, v }));
+        }
+    }
+    /// One step of a slider by key or wheel.
+    pub fn nudge(&mut self, id: &'static str, d: f32) {
+        if let Some(Ctl::Slider(v)) = self.set_of(id).map(|s| s.ctl) {
+            self.slide(id, ((v + d) * 20.0).round() / 20.0);
+        }
+    }
+    /// The slider a thing holds, and where it stands in the panel.
+    pub fn slider_of(&self, k: &Key) -> Option<(&'static str, R)> {
+        let i = self.item(k)?;
+        let (id, end) = match k {
+            Key::Set(id) => (*id, self.cx.z.p(14.0)),
+            Key::Res(r) => (self.set_of(r.strip_prefix("s:")?)?.id, self.cx.z.p(16.0)),
+            _ => return None,
+        };
+        matches!(self.set_of(id)?.ctl, Ctl::Slider(_)).then(|| {
+            let (w, h) = (self.cx.z.p(150.0), self.cx.z.p(32.0));
+            (id, R::new(i.r.r() - end - w, i.r.cy() - h / 2.0, w, h))
+        })
+    }
+    pub fn slider_look(&mut self, k: &Key, hot: u8) {
+        let cx = self.cx.clone();
+        let n = match k {
+            Key::Set(id) => self.s.set.rows.iter_mut().find(|r| r.id == *id).and_then(|r| r.knob.as_mut()),
+            Key::Res(key) => self.s.res.rows.iter_mut().find(|r| r.key == *key).and_then(|r| r.knob.as_mut()),
+            _ => None,
+        };
+        if let Some(n) = n {
+            n.hot(&cx, hot);
+        }
+    }
+    fn power(&mut self, id: &'static str) {
+        self.hide_pop();
+        self.out.push(Out::Act(Act::Power(id)));
+        self.close();
+    }
+
+    // ---- search
+
+    pub fn clear_q(&mut self) {
+        let cx = self.cx.clone();
+        if !self.s.search.edit.text().is_empty() {
+            self.s.search.edit.set(&cx, "");
+        }
+        self.s.search.busy(&cx, false);
+        self.sync();
+    }
+    /// The text of the field changed.
+    pub fn typed(&mut self) {
+        let cx = self.cx.clone();
+        self.s.search.edit.show(&cx);
+        let t = self.s.search.edit.text().to_string();
+        if self.group.is_some() && !t.is_empty() {
+            self.commit_name();
+            self.group = None;
+            self.s.home.opened(&cx, false, None);
+        }
+        self.search += 1;
+        self.more.clear();
+        self.is_late = false;
+        if !t.trim().is_empty() {
+            let no = self.search;
+            self.out.push(Out::Files(no, t));
+            self.later(0.12, move |m| {
+                // nobody waits for files without knowing it
+                if m.search == no && m.files_for != no && m.open && m.view == View::Res {
+                    m.is_late = true;
+                    let cx = m.cx.clone();
+                    m.s.search.busy(&cx, true);
+                }
+            });
+            self.later(4.0, move |m| {
+                if m.search == no && m.files_for != no {
+                    let cx = m.cx.clone();
+                    m.s.search.busy(&cx, false);
+                }
+            });
+            if self.view != View::Res {
+                self.under = self.view;
+                self.set_view(View::Res);
+            }
+            self.results();
+            self.s.res.list.to(&cx.k, 0.0, How::Now);
+            let f = self.found.first().cloned();
+            self.set_cur(f, By::Auto);
+        } else {
+            self.s.search.busy(&cx, false);
+            self.files = None;
+            if self.view == View::Res {
+                let u = self.under;
+                self.set_view(u);
+                self.set_cur(None, By::None);
+            }
+        }
+        self.sync();
+    }
+    /// The files came: the row Enter opens stays the same one.
+    fn keep_first(&mut self) {
+        if self.by == By::Auto || self.cur.is_none() {
+            let f = self.found.first().cloned();
+            self.set_cur(f, By::Auto);
+        } else {
+            self.after_change();
+        }
+    }
+    fn res_row(&self, k: &Key) -> Option<&ResRow> {
+        let Key::Res(r) = k else { return None };
+        self.s.res.rows.iter().find(|x| x.key == *r)
+    }
+    pub fn results(&mut self) {
+        let (cx, d) = (self.cx.clone(), self.data.clone());
+        let t = self.s.search.edit.text().to_string();
+        let f = find(&d, &t, self.files.as_deref(), &self.more, self.is_late);
+        let (now, off) = (when::now(), when::offset());
+        let faces: Vec<ResFace> = f
+            .rows
+            .iter()
+            .map(|(r, gap)| {
+                let face = |key: String, pict: Pict, words: String, marks: &[usize]| ResFace { key, row: r.clone(), pict, words, marks: marks.to_vec(), sub: None, hint: None, ctl: None, gap: *gap };
+                match r {
+                    Row::Sum { shown, .. } => ResFace { hint: Some(("Copy", "ret")), ..face("calc".into(), Pict::Sign("sum"), shown.clone(), &[]) },
+                    Row::App { id, marks } => ResFace { hint: Some(("Open", "ret")), ..face(format!("a:{id}"), Pict::App(id.clone()), name_of(&d, id), marks) },
+                    Row::Set { id, marks } => {
+                        let s = d.sets.iter().find(|s| s.id == *id);
+                        let ctl = s.map(|s| s.ctl);
+                        let hint = match ctl {
+                            Some(Ctl::Page) => Some(("Open", "ret")),
+                            Some(Ctl::Power) => Some(("Enter", "ret")),
+                            _ => None,
+                        };
+                        let ctl = ctl.filter(|c| matches!(c, Ctl::Switch(_) | Ctl::Slider(_)));
+                        ResFace { hint, ctl, ..face(format!("s:{id}"), Pict::Sign(set_sign(id)), s.map(|s| s.name).unwrap_or("").into(), marks) }
+                    }
+                    Row::File { hit, marks } => {
+                        let w = when::say(hit.when, now, off).0;
+                        let sub = match (hit.place.is_empty(), w.is_empty()) {
+                            (_, true) => hit.place.clone(),
+                            (true, _) => w,
+                            _ => format!("{}, {w}", hit.place),
+                        };
+                        ResFace { sub: Some(sub), hint: Some(("Open", "ret")), ..face(format!("f:{}", hit.path), Pict::SheetSq(sheet_of(&hit.name, hit.folder)), hit.name.clone(), marks) }
+                    }
+                    Row::More { kind, n } => {
+                        let w = match kind {
+                            Kind::App => "apps",
+                            Kind::Set => "settings",
+                            Kind::File => "files",
+                        };
+                        ResFace { hint: Some(("Show", "ret")), ..face(format!("more:{kind:?}"), Pict::Sign("plus"), format!("{n} more {w}"), &[]) }
+                    }
+                    Row::Web(q) => ResFace { hint: Some(("Search", "ret")), ..face("web".into(), Pict::Sign("globe"), format!("Search the web for \u{201c}\u{2068}{q}\u{2069}\u{201d}"), &[]) },
+                }
+            })
+            .collect();
+        let _ = self.s.res.fill(&cx, &faces, f.none);
+        self.found = faces.into_iter().map(|f| Key::Res(f.key)).collect();
+        self.after_change();
+    }
+    fn use_row(&mut self, k: &Key) {
+        let Some(row) = self.res_row(k).map(|r| r.row.clone()) else { return };
+        match row {
+            Row::App { id, .. } => self.launch(&id, Some(k)),
+            Row::File { hit, .. } => self.open_file(&hit.path),
+            Row::Set { id, .. } => self.use_set(id),
+            Row::More { kind, .. } => {
+                self.more.push(kind);
+                self.results();
+                let first = self.found.first().cloned();
+                if self.cur.is_none() {
+                    self.set_cur(first, By::Auto);
+                }
+            }
+            Row::Web(q) => {
+                self.out.push(Out::Act(Act::Web(q)));
+                self.close();
+            }
+            Row::Sum { copy, .. } => {
+                self.out.push(Out::Clip(copy));
+                let cx = self.cx.clone();
+                let w = cx.z.bw;
+                if let Some(r) = self.s.res.rows.iter_mut().find(|r| r.key == "calc") {
+                    r.told(&cx, "Copied", "apps", w);
+                }
+                self.later(1.4, move |m| {
+                    let cx = m.cx.clone();
+                    if let Some(r) = m.s.res.rows.iter_mut().find(|r| r.key == "calc") {
+                        r.told(&cx, "Copy", "ret", w);
+                    }
+                });
+            }
+        }
+    }
+
+    // ---- small menus
+
+    pub fn hide_pop(&mut self) {
+        let was = self.pop.open;
+        let cx = self.cx.clone();
+        self.pop.hide(&cx);
+        if self.pow {
+            self.pow = false;
+            self.foot_look();
+        }
+        self.pop_text = false;
+        if was && self.open {
+            self.region();
+        }
+    }
+    fn region(&mut self) {
+        let z = self.cx.z;
+        let mut v = vec![R::new(0.0, 0.0, z.w, z.h)];
+        if self.pop.open {
+            v.push(self.pop.r);
+        }
+        self.out.push(Out::Region(v));
+    }
+    fn power_menu(&mut self) {
+        if self.pop.open {
+            return self.hide_pop();
+        }
+        let by = self.by;
+        self.set_cur(Some(Key::Power), by);
+        self.hide_tip();
+        let items = [line("Lock", "lock", Do::Power("p-lock")), line("Sleep", "moon", Do::Power("p-sleep")), line("Restart", "restart", Do::Power("p-restart")), line("Shut down", "power", Do::Power("p-off"))];
+        let cx = self.cx.clone();
+        let (w, h) = Popup::size(&cx, &items, true);
+        let f = &self.s.foot;
+        let r = R::new((f.power.x + f.power.side - w).round(), (f.y + f.power.y - h - cx.z.p(8.0)).round(), w, h);
+        if self.pop.show(&cx, &items, r, (0.9, 1.0)).is_ok() {
+            self.pow = true;
+            self.pop_for = Some(Key::Power);
+            self.foot_look();
+            if self.last_key {
+                self.pop.pick(&cx, 0);
+            }
+            self.region();
+        }
+    }
+    /// A small menu at a point; it turns to the other side where the screen ends.
+    fn pop_at(&mut self, items: Vec<Option<Line>>, x: f32, y: f32) {
+        // no line at the start or the end, never two
+        let mut v: Vec<Option<Line>> = vec![];
+        for i in items {
+            if i.is_some() || v.last().is_some_and(|l| l.is_some()) {
+                v.push(i);
+            }
+        }
+        while v.last().is_some_and(|l| l.is_none()) {
+            v.pop();
+        }
+        if v.is_empty() {
+            return;
+        }
+        let cx = self.cx.clone();
+        let (w, h) = Popup::size(&cx, &v, false);
+        let (lo, hi) = self.sides();
+        let edge = cx.z.p(8.0);
+        let (up, down) = (-self.at.1 + edge, (self.place.mon.bottom - self.place.mon.top) as f32 - self.at.1 - edge);
+        let (fx, fy) = (x + w > hi - edge, y + h > down);
+        let r = R::new((if fx { x - w } else { x }).max(lo + edge).round(), (if fy { y - h } else { y }).max(up).round(), w, h);
+        self.pop.at = (x, y);
+        self.hide_tip();
+        if self.pop.show(&cx, &v, r, (fx as u8 as f32, fy as u8 as f32)).is_ok() {
+            if self.last_key {
+                self.pop.pick(&cx, 0);
+            }
+            self.region();
+        }
+    }
+    fn app_menu(&self, id: &str, group: Option<u32>, rec: Option<&str>, cat: bool) -> Vec<Option<Line>> {
+        let s = |x: &str| x.to_string();
+        let mut v = vec![line("Open", "open", Do::Launch(s(id))), line("Run as administrator", "shield", Do::Admin(s(id))), line("Open file location", "folder", Do::Folder(s(id))), None];
+        if group.is_some() {
+            v.push(line("Take out of the group", "ungroup", Do::TakeOut(s(id))));
+        }
+        v.push(if favs::has(&self.favs, id) { line("Remove from favourites", "starx", Do::RemoveApp(s(id))) } else { line("Add to favourites", "star", Do::AddFav(s(id))) });
+        if let Some(g) = group.filter(|_| self.view == View::Home && self.group.is_none()) {
+            v.push(line("Group size", "z4", Do::Sizes(g)));
+        }
+        if cat {
+            v.push(line("Move to category", "grid", Do::Cats(s(id))));
+        }
+        if let Some(r) = rec {
+            v.push(line("Remove from this list", "x", Do::DropRecent(s(r))));
+        }
+        v.push(None);
+        v.push(line("Uninstall", "trash", Do::Uninstall(s(id))));
+        v
+    }
+    fn size_menu(&self, g: u32) -> Vec<Option<Line>> {
+        let Some(f) = favs::group(&self.favs, g) else { return vec![] };
+        [(1, "Small", "z1"), (4, "4 places", "z4"), (6, "6 places", "z6"), (9, "9 places", "z9")]
+            .into_iter()
+            .filter(|(z, ..)| favs::can_size(f.ids.len(), *z))
+            .map(|(z, n, i)| Some(Line { words: n.into(), sign: i, act: Do::Size(g, z), tick: f.size == z, off: false }))
+            .collect()
+    }
+    fn group_menu(&self, g: u32) -> Vec<Option<Line>> {
+        let mut v = vec![line("Open", "open", Do::OpenGroup(g)), line("Rename", "pen", Do::Rename(g)), None];
+        v.extend(self.size_menu(g));
+        v.extend([None, line("Ungroup", "ungroup", Do::Ungroup(g)), line("Remove from favourites", "starx", Do::RemoveGroup(g))]);
+        v
+    }
+    /// The right-click menu of a thing; None: it has none.
+    fn menu_of(&self, k: &Key) -> Option<Vec<Option<Line>>> {
+        let file = |p: &str, rec: Option<&str>| {
+            let mut v = vec![line("Open", "open", Do::OpenFile(p.into(), rec.unwrap_or("").into())), line("Show in folder", "folder", Do::ShowFile(p.into())), line("Copy path", "copy", Do::CopyPath(p.into()))];
+            if let Some(r) = rec {
+                v.push(None);
+                v.push(line("Remove from this list", "x", Do::DropRecent(r.into())));
+            }
+            v
+        };
+        Some(match k {
+            Key::Tile(t) if t == "+" => return None,
+            Key::Tile(t) => match t.split_at(2) {
+                ("g:", g) => self.group_menu(g.parse().ok()?),
+                (_, id) => self.app_menu(id, None, None, false),
+            },
+            Key::Name(g) => self.group_menu(*g),
+            Key::Place(g, p) if p == MORE || p == ADD => self.group_menu(*g),
+            Key::Place(g, id) => self.app_menu(id, Some(*g), None, false),
+            Key::Inside(id) => self.app_menu(id, self.group, None, false),
+            Key::CPlace(_, p) if p == MORE => return None,
+            Key::CPlace(_, id) | Key::Det(id) => self.app_menu(id, None, None, true),
+            Key::App(id) => self.app_menu(id, None, None, false),
+            Key::Rec(r) | Key::RecAll(r) => match &self.recent.iter().find(|x| x.key == *r)?.r.kind {
+                RecentKind::App(id) => self.app_menu(id, None, Some(r), false),
+                RecentKind::File { path, .. } => file(path, Some(r)),
+            },
+            Key::Res(_) => match &self.res_row(k)?.row {
+                Row::App { id, .. } => self.app_menu(id, None, None, false),
+                Row::File { hit, .. } => file(&hit.path, None),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+    /// `at`: the pointer; None: the middle of the thing (by key).
+    pub fn context(&mut self, k: &Key, at: Option<(f32, f32)>) -> bool {
+        let Some(m) = self.menu_of(k) else {
+            self.hide_pop();
+            return false;
+        };
+        let by = if at.is_some() { By::Mouse } else { By::Keys };
+        self.set_cur(Some(k.clone()), by);
+        self.pop_for = Some(k.clone());
+        let (x, y) = at.or_else(|| self.item(k).map(|i| (i.r.cx(), i.r.cy()))).unwrap_or((0.0, 0.0));
+        self.pop_at(m, x, y);
+        true
+    }
+    /// The menu of a text field.
+    pub fn text_menu(&mut self, x: f32, y: f32, can_paste: bool) {
+        let e = if self.s.home.name.focus { &self.s.home.name } else { &self.s.search.edit };
+        let (sel, any, un) = (e.f.has_sel(), !e.text().is_empty(), e.can_undo());
+        let one = |w: &str, s: &'static str, a: Do, on: bool| Some(Line { words: w.into(), sign: s, act: a, tick: false, off: !on });
+        let v = vec![one("Undo", "undo", Do::Undo, un), None, one("Cut", "cut", Do::Cut, sel), one("Copy", "copy", Do::Copy, sel), one("Paste", "paste", Do::Paste, can_paste), None, one("Select all", "all", Do::All, any)];
+        self.pop_at(v, x, y);
+        self.pop_text = true;
+    }
+    /// A line of the small menu was chosen.
+    pub fn run_line(&mut self, i: usize) {
+        let Some(l) = self.pop.lines.get(i).cloned() else { return };
+        if l.off {
+            return;
+        }
+        let at = self.pop.at;
+        let from = self.pop_for.clone();
+        self.hide_pop();
+        match l.act {
+            Do::Launch(id) => self.launch(&id, from.as_ref()),
+            Do::Admin(id) => self.leave(Act::LaunchAdmin(id)),
+            Do::Folder(id) => self.leave(Act::AppFolder(id)),
+            Do::Uninstall(id) => self.leave(Act::Uninstall(id)),
+            Do::ShowFile(p) => self.leave(Act::ShowFile(p)),
+            Do::CopyPath(p) => self.out.push(Out::Clip(p)),
+            Do::OpenFile(p, _) => self.open_file(&p),
+            Do::DropRecent(r) => self.drop_recent(&r),
+            Do::TakeOut(id) => {
+                self.keep(0, None, None);
+                let v = favs::take_out(&self.favs, &id);
+                self.change_favs(v, None);
+            }
+            Do::RemoveApp(id) => {
+                self.keep(0, None, None);
+                let v = favs::remove_app(&self.favs, &id);
+                self.change_favs(v, None);
+            }
+            Do::AddFav(id) => {
+                let v = favs::add(&self.favs, &id, None);
+                self.change_favs(v, None);
+            }
+            Do::Sizes(g) => {
+                let m = self.size_menu(g);
+                self.pop_at(m, at.0, at.1);
+            }
+            Do::Cats(id) => {
+                let now = self.data.apps.iter().find(|a| a.app.id == id).map(|a| a.cat);
+                let v = CATS.iter().map(|(c, _, n)| Some(Line { words: (*n).into(), sign: "folder", act: Do::SetCat(id.clone(), *c), tick: now == Some(*c), off: false })).collect();
+                self.pop_at(v, at.0, at.1);
+            }
+            Do::SetCat(id, c) => self.move_cat(&id, c),
+            Do::OpenGroup(g) => self.open_group(g, false),
+            Do::Rename(g) => self.open_group(g, true),
+            Do::Size(g, z) => self.resize(g, z, false),
+            Do::Ungroup(g) => {
+                self.keep(0, None, None);
+                let v = favs::ungroup(&self.favs, g);
+                self.change_favs(v, None);
+            }
+            Do::RemoveGroup(g) => {
+                self.keep(0, None, None);
+                let v = favs::remove_group(&self.favs, g);
+                self.change_favs(v, None);
+            }
+            Do::Power(id) => self.power(id),
+            Do::Undo => self.edit(|e| e.undo(true)),
+            Do::Cut => {
+                let s = self.field().f.selected();
+                self.out.push(Out::Clip(s));
+                self.edit(|e| e.insert("", false));
+            }
+            Do::Copy => {
+                let s = self.field().f.selected();
+                self.out.push(Out::Clip(s));
+            }
+            Do::Paste => self.out.push(Out::Paste),
+            Do::All => {
+                let cx = self.cx.clone();
+                self.field().all(&cx);
+            }
+        }
+    }
+    fn leave(&mut self, a: Act) {
+        self.out.push(Out::Act(a));
+        self.close();
+    }
+    pub fn resize(&mut self, g: u32, z: u8, left: bool) {
+        let v = favs::set_size(&self.favs, g, z, left);
+        if v != self.favs {
+            self.keep(0, None, None);
+            self.change_favs(v, None);
+        }
+    }
+    /// The field letters go to.
+    pub fn field(&mut self) -> &mut super::edit::Edit {
+        if self.s.home.name.focus { &mut self.s.home.name } else { &mut self.s.search.edit }
+    }
+    /// A change of the text; the page follows it.
+    pub fn edit(&mut self, f: impl FnOnce(&mut super::edit::Edit) -> bool) {
+        let name = self.s.home.name.focus;
+        let new = f(self.field());
+        let cx = self.cx.clone();
+        self.field().show(&cx);
+        if new && !name {
+            if self.by == By::Keys {
+                self.set_cur(None, By::None);
+            }
+            self.typed();
+        }
+    }
+
+    // ---- categories
+
+    fn put_cat(&mut self, id: &str, c: Cat, hand: bool) {
+        if let Some(a) = Arc::make_mut(&mut self.data).apps.iter_mut().find(|a| a.app.id == id) {
+            (a.cat, a.hand) = (c, hand);
+        }
+        self.late.retain(|x| x != id);
+        if hand {
+            self.late.push(id.to_string());
+        }
+        let (cx, d) = (self.cx.clone(), self.data.clone());
+        let _ = self.s.all.categories(&cx, &d, &self.late);
+        if let Some(c) = self.cat {
+            let _ = self.s.all.detail(&cx, &d, c);
+            self.mark_favs();
+        }
+        self.after_change();
+    }
+    pub fn move_cat(&mut self, id: &str, c: Cat) {
+        let Some((old, hand)) = self.data.apps.iter().find(|a| a.app.id == id).map(|a| (a.cat, a.hand)) else { return };
+        if old == c {
+            return;
+        }
+        self.keep(2, None, Some((id.to_string(), old, hand)));
+        self.put_cat(id, c, true);
+        self.out.push(Out::Act(Act::MoveCat { id: id.to_string(), cat: c }));
+        // the card shows that it took it
+        let cx = self.cx.clone();
+        if let Some(x) = self.s.all.cards.iter_mut().find(|x| x.cat == c) {
+            x.root.go(&cx.k, P::S, 1.03, bez(300.0, 0.3, 1.5, 0.5, 1.0));
+        }
+        self.later(0.42, move |m| {
+            let cx = m.cx.clone();
+            if let Some(x) = m.s.all.cards.iter_mut().find(|x| x.cat == c) {
+                x.root.go(&cx.k, P::S, 1.0, bez(300.0, 0.3, 1.5, 0.5, 1.0));
+            }
+        });
+    }
+
+    // ---- scrolling
+
+    pub fn scroll_by(&mut self, l: List, d: f32) {
+        let cx = self.cx.clone();
+        let y = self.list(l).0.y.to + d;
+        self.scroll_mut(l).to(&cx.k, y, How::Spring(30.0, 1.0));
+        self.hide_tip();
+        self.moving();
+    }
+    /// While a list moves, what is under the mouse and the letter follow it.
+    fn moving(&mut self) {
+        if self.scrolling {
+            return;
+        }
+        self.scrolling = true;
+        self.later(0.04, |m| {
+            m.scrolling = false;
+            m.under_mouse();
+            m.foot_look();
+            if m.list_now().is_some_and(|l| m.list(l).0.y.moving()) {
+                m.moving();
+            }
+        });
+    }
+    fn under_mouse(&mut self) {
+        if self.last_key || self.by == By::Keys || self.hold.is_some() || self.pop.open || !self.open {
+            return;
+        }
+        let Some(l) = self.list_now() else { return };
+        let (x, y) = self.mouse;
+        if !self.window(l).has(x, y) {
+            return;
+        }
+        // where the list is at this moment, not where it goes
+        let d = self.list(l).0.y.to - self.list(l).0.y.now();
+        let Some(i) = self.items().into_iter().rev().find(|i| i.list == Some(l) && i.r.has(x, y - d)) else { return };
+        if self.cur.as_ref() != Some(&i.key) {
+            self.set_cur(Some(i.key), By::Mouse);
+        }
+    }
+    pub fn reveal(&mut self, i: &It) {
+        let Some(l) = i.list else { return };
+        let (w, pad) = (self.window(l), self.cx.z.p(22.0));
+        let y = self.list(l).0.y.to;
+        let to = if i.r.y < w.y + pad { y + i.r.y - w.y - pad } else if i.r.b() > w.b() - pad { y + i.r.b() - w.b() + pad } else { return };
+        let cx = self.cx.clone();
+        self.scroll_mut(l).to(&cx.k, to, bez(170.0, 0.2, 0.9, 0.3, 1.0));
+        self.foot_look();
+    }
+    pub fn key_to(&mut self, i: &It) {
+        self.set_cur(Some(i.key.clone()), By::Keys);
+        self.reveal(i);
+    }
+
+    /// The first result, what Enter opens.
+    pub fn first_found(&self) -> Option<Key> {
+        self.found.first().cloned()
+    }
+    pub fn found(&self) -> &[Key] {
+        &self.found
+    }
+    pub fn take_swallow(&mut self) -> bool {
+        std::mem::take(&mut self.swallow)
+    }
+    pub fn swallow(&mut self) {
+        self.swallow = true;
+    }
+}
+
+/// The sizes for this place.
+pub fn sizes(p: &Place) -> Sz {
+    Sz::new((p.work.right - p.work.left) as f32, (p.work.bottom - p.work.top) as f32, p.scale)
+}
+
+impl It {
+    pub fn group(&self) -> u8 {
+        self.g
+    }
+    pub fn block(&self) -> u8 {
+        self.b
+    }
+    pub fn stop(&self) -> u8 {
+        self.tab
+    }
+}

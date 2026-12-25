@@ -814,7 +814,7 @@ impl App {
         // a live window draws its glass only: the shade window draws the islands' shadows
         let tg = Theme { glass_shadow: 0.0, ..t };
         self.m.hover_glide = None;
-        self.m.page_on = page_on(self.panel.as_ref(), self.m.start_view, i);
+        self.m.page_on = page_on(self.panel.as_ref(), self.menu_on, i);
         let App { bars, m, meas, dev, .. } = self;
         let b = &mut bars[i];
         let mut st = match b.stage.take() {

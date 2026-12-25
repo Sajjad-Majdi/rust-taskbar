@@ -1,4 +1,4 @@
-//! Layout and drawing of the bar islands, the launcher and the quick panel. Coordinates are physical pixels
+//! Layout and drawing of the bar islands, the menus and the quick panel. Coordinates are physical pixels
 //! local to one monitor; `s` is the monitor scale (1.0 at 96 DPI).
 use crate::gfx::*;
 use crate::model::*;
@@ -98,22 +98,16 @@ pub mod g {
     pub const RESTART: u32 = 0xE777;
     pub const SIGNOUT: u32 = 0xE748;
     pub const SLEEP: u32 = 0xE708;
-    pub const CALC: u32 = 0xE8EF;
     pub const DOC: u32 = 0xE8A5;
     pub const FOLDER: u32 = 0xE8B7;
     pub const OPEN_EXT: u32 = 0xE8A7;
     pub const APPS: u32 = 0xE71D;
-    pub const WINDOW: u32 = 0xE737;
     pub const CHECK: u32 = 0xE73E;
     pub const ERROR: u32 = 0xE783;
-    pub const ALL_APPS: u32 = 0xE8FD;
-    pub const UNDO: u32 = 0xE7A7;
-    pub const QUIT: u32 = 0xE8BB;
     pub const ADD: u32 = 0xE710;
     pub const PIN: u32 = 0xE718;
     pub const UNPIN: u32 = 0xE77A;
     pub const ADMIN: u32 = 0xE7EF;
-    pub const NEW_WINDOW: u32 = 0xE78B;
     pub const CLOSE: u32 = 0xE8BB;
     pub const DELETE: u32 = 0xE74D;
     /// Segoe Fluent Icons "Sparkle" (three stars; checked in a rendering of the font, 2026-11-28)
@@ -145,77 +139,7 @@ pub enum Hit {
     /// thin Show Desktop strip at the end of the status island
     ShowDesktop,
     Activity(usize),
-    // launcher
-    Result(usize),
-    Recent(usize),
-    AllApp(usize),
-    LayoutUndo,
-    // Start page
-    StartField,
-    /// the text part of a search box (a press there places the caret)
-    QueryText,
-    /// a letter heading of All apps (opens the letter grid) / a letter in the grid
-    Letter(usize),
-    LetterPick(usize),
-    User,
-    /// footer buttons: the taskbar's Settings, Power
-    Foot(usize),
     /// a row of the in-page menu
-    Ctx(usize),
-    // search page
-    Scope(usize),
-    RecentSearch(usize),
-    /// quick action k of result i / of recent file i
-    RowAct(usize, usize),
-    /// labelled action k under the best match (an app): Run as administrator, Open file location, pins, ...
-    BestAct(usize),
-    RecentAct(usize, usize),
-    WebSearch,
-    ClearQuery,
-    /// the name being typed (a group's title or the open folder's title as a text box)
-    FolderName,
-    /// Start: tile i of shown section k (Frequent, Recently added)
-    Tile(usize, usize),
-    /// section k's heading (right-click: its menu), and in edit mode its handle and its hide button;
-    /// startlay::ALL_SEC = the All apps column
-    SecHead(usize),
-    SecGrip(usize),
-    SecHide(usize),
-    /// edit mode: hidden section k (in the hidden list) shown again
-    SecShow(usize),
-    /// Start (0.4.17) pinned area: item i of group g (an app, or a folder: a click opens it), app k shown inside a
-    /// medium or large folder (one click starts it), a folder's "more" cell (it opens the folder), group g's title
-    /// (a click renames it)
-    GItem(usize, usize),
-    GSub(usize, usize, usize),
-    GMore(usize, usize),
-    GTitle(usize),
-    /// the open folder: its app k, its title (a click renames it), the page around it (a click closes it)
-    FApp(usize),
-    FTitle,
-    FOut,
-    /// the open folder's own glass (a click there does nothing)
-    FCard,
-    /// the pencil (edit mode on and off) and Reset
-    EditBtn,
-    EditReset,
-    /// Start (0.4.20): the right edge of a folder's card (pulled: wider or narrower), the page's own edges (sides
-    /// -1 / 0 / 1), All apps over the whole page and back, the message's Undo, undo and redo in edit mode
-    GEdge(usize, usize),
-    PageEdge(i8, i8),
-    ListWide,
-    StartTab(u8),
-    ToastUndo,
-    EUndo,
-    ERedo,
-    /// chip k in row i of an in-page menu (a folder's width, a colour, an order)
-    CtxChip(usize, usize),
-    /// the card with an app's own name and icon: its glass, the picture, back to the app's own
-    /// beside the letters of the letter grid (a click closes it)
-    ListOut,
-    LookCard,
-    LookPic,
-    LookReset,
     // quick panel
     QTile(usize),
     /// a Quick Settings tile page's dot
@@ -232,14 +156,12 @@ pub enum Hit {
     QMediaSeek,
     /// switch active media player (-1 prev, +1 next)
     QMediaSwitch(i8),
-    QPower,
     QSettings,
     /// background: picture (0) or slideshow (1); a recent picture; pick a file or folder; next picture; fit
     QBgMode(u8),
     QBgThumb(usize),
     QBgPick,
     QBgNext,
-    QBgFit,
     /// the background row of the quick panel: opens the Background page
     QBgOpen,
     /// a fit chip on the Background page (Windows' position code)
@@ -289,7 +211,6 @@ pub enum Hit {
     /// the Settings window: a section in its list / a button on a page (0 reset island positions, 1 sign in with
     /// DeepSeek, 2 sign in with Mistral, 3 sign out)
     SetNav(u8),
-    SetBtn(u8),
     /// preview thumbnail k: open / close
     Thumb(usize),
     ThumbClose(usize),
@@ -505,12 +426,6 @@ pub fn mag_reach(tile: f32) -> f32 {
 /// The growth of one tile whose centre is `d` away from the pointer (in units of MAG_SPAN tiles), at strength k.
 fn mag_scale(d: f32, k: f32) -> f32 {
     if d < 1.0 { 1.0 + (MAG_MAX - 1.0) * k * ((std::f32::consts::PI * d).cos() + 1.0) / 2.0 } else { 1.0 }
-}
-
-pub struct StatusParts {
-    pub tray: bool,
-    pub meter_w: f32,
-    pub clock_w: f32,
 }
 
 /// The clock's two lines as the settings say. At first: 24-hour, Persian digits, the Persian date as year/month/day
@@ -1368,48 +1283,6 @@ impl IconCache {
 }
 
 impl IconCache {
-    /// The soft shadow of an icon as a picture of its own (made once): (picture, how far it reaches past the icon).
-    /// Drawing it costs one bitmap; the live shadow effect for a hundred icons would not.
-    pub fn shadow(&mut self, cv: &Canvas, m: &mut Model, key: &str, size: u32, s: f32) -> Option<(ID2D1Bitmap, f32)> {
-        let pad = (5.0 * s).round().max(3.0) as usize;
-        let k = format!("sh{size}|{key}");
-        if let Some(b) = self.0.get(&k) {
-            return b.clone().map(|b| (b, pad as f32));
-        }
-        let img = m.icon(key, size)?;
-        let (sw, sh, n) = (img.w as usize, img.h as usize, size as usize);
-        if sw == 0 || sh == 0 {
-            return None;
-        }
-        let w = n + 2 * pad;
-        let mut a = vec![0f32; w * w];
-        for y in 0..n {
-            for x in 0..n {
-                a[(y + pad) * w + x + pad] = img.px[((y * sh / n) * sw + x * sw / n) * 4 + 3] as f32;
-            }
-        }
-        // three box blurs make a soft round one
-        let rad = ((1.3 * s).round() as usize).max(1);
-        for _ in 0..3 {
-            for dir in 0..2 {
-                let b = a.clone();
-                for i in 0..w {
-                    for j in 0..w {
-                        let (mut sum, mut c) = (0.0, 0.0);
-                        for d in j.saturating_sub(rad)..=(j + rad).min(w - 1) {
-                            sum += if dir == 0 { b[i * w + d] } else { b[d * w + i] };
-                            c += 1.0;
-                        }
-                        a[if dir == 0 { i * w + j } else { j * w + i }] = sum / c;
-                    }
-                }
-            }
-        }
-        let px: Vec<u8> = a.iter().flat_map(|v| [24u8, 10, 4, *v as u8]).collect();
-        let b = cv.make_bitmap(w as u32, w as u32, &px);
-        self.0.insert(k, b.clone());
-        b.map(|b| (b, pad as f32))
-    }
 }
 
 fn start_logo(cv: &Canvas, t: &Theme, c: R, s: f32) {
@@ -1678,7 +1551,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             }
         }
     }
-    // a Start page app over the bar: a mark where it lands
+    // a file or an app carried over the bar: a mark where it lands
     if let Some(x) = m.dock_drop.filter(|_| apps_out && on(Part::Drop)) {
         let base = if av { ai.y } else { ai.x };
         let mx = if part.is_some() { x } else { base + m.fxb.get(&format!("dockdrop:{}", m.bar_i), x - base, 0.12) };
@@ -2050,46 +1923,7 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// launcher
-
-pub struct LauncherLayout {
-    pub panel: R,
-    pub field: R,
-    pub hits: Vec<(R, Hit)>,
-    /// where the selection plate is (it glides there)
-    pub sel: Option<R>,
-}
-
 pub const POWER: [(&str, u32, &str); 5] = [("Lock", g::LOCK, "lock"), ("Sleep", g::SLEEP, "sleep"), ("Restart", g::RESTART, "restart"), ("Shut down", g::POWER, "shutdown"), ("Sign out", g::SIGNOUT, "signout")];
-
-fn kind_glyph(kind: &str) -> u32 {
-    match kind {
-        "app" => g::APPS,
-        "window" => g::WINDOW,
-        "setting" => g::SETTINGS,
-        "action" => g::POWER,
-        "file" => g::DOC,
-        // AI search (a robot)
-        "ai" => 0xE99A,
-        "answer" => 0xE787,
-        _ => g::SEARCH,
-    }
-}
-
-/// The rows the launcher shows for the current query: (group heading, hits).
-pub fn result_groups(m: &Model) -> Vec<(&'static str, Vec<rtbcore::search::Hit>)> {
-    let r = &m.results;
-    let top = r.top().cloned();
-    let mut out = vec![];
-    let skip = |v: &Vec<rtbcore::search::Hit>| -> Vec<rtbcore::search::Hit> { v.iter().filter(|h| top.as_ref().is_none_or(|t| !(t.kind == h.kind && t.target == h.target))).cloned().collect() };
-    for (name, v) in [("Apps", skip(&r.apps)), ("Windows", skip(&r.windows)), ("Settings", skip(&r.settings)), ("Files", skip(&r.files))] {
-        if !v.is_empty() {
-            out.push((name, v));
-        }
-    }
-    out
-}
 
 /// The inside of a one-line text box (a real EDIT-like box, field.rs) in `view`: the text scrolled so the caret stays in
 /// sight, the selection behind it, and the caret while the box has the keys (`caret` = the blink is on). A press, drag
@@ -2149,96 +1983,6 @@ pub fn edit_text(cv: &Canvas, t: &Theme, m: &mut Model, which: EditField, view: 
             }
         }
     }
-}
-
-pub fn action_button(cv: &Canvas, t: &Theme, r: R, label: &str, primary: bool, s: f32) {
-    if primary {
-        cv.fill_round(r, 10.0 * s, t.accent);
-        cv.text(label, r, 12.0 * s, 600, Align::Center, t.on_accent);
-    } else {
-        cv.fill_round(r, 10.0 * s, t.hover);
-        cv.stroke_round(r, 10.0 * s, t.tile_border, 1.0);
-        cv.text(label, r, 12.0 * s, 500, Align::Center, t.text);
-    }
-}
-
-/// On/off state of a toggle setting (None for other kinds).
-pub fn setting_state(m: &Model, id: &str) -> Option<bool> {
-    let st = &m.status;
-    match id {
-        "dark" => Some(st.dark),
-        "mute" => Some(st.muted),
-        "wifi" => st.wifi_radio,
-        "bluetooth" => st.bt_radio,
-        "proxy" => Some(st.proxy_on),
-        // the switches changed right in a search result (read from the registry when drawn)
-        id => rtbcore::setcat::toggle_state(id),
-    }
-}
-
-pub fn hit_detail(m: &Model, h: &rtbcore::search::Hit) -> String {
-    match h.kind {
-        "app" => "App".into(),
-        "window" => format!("Window · {}", h.detail),
-        "file" => h.detail.clone(),
-        "setting" => {
-            let st = &m.status;
-            match h.target.as_str() {
-                "dark" => format!("Setting · {}", if st.dark { "On" } else { "Off" }),
-                "volume" => format!("Setting · {}%", st.volume),
-                "mute" => format!("Setting · {}", if st.muted { "On" } else { "Off" }),
-                "wifi" => format!("Setting · {}", if st.wifi_radio == Some(true) { if st.wifi_ssid.is_empty() { "On".to_string() } else { st.wifi_ssid.clone() } } else { "Off".into() }),
-                "bluetooth" => format!("Setting · {}", if st.bt_radio == Some(true) { "On" } else { "Off" }),
-                "brightness" => st.brightness.map(|b| format!("Setting · {b}%")).unwrap_or_else(|| "Setting".into()),
-                "proxy" => format!("Setting · {}", if st.proxy_on { st.proxy_server.as_str() } else { "Off" }),
-                id => rtbcore::setcat::detail(id).unwrap_or_else(|| "Setting".into()),
-            }
-        }
-        "action" => "Power".into(),
-        _ => h.detail.clone(),
-    }
-}
-
-pub fn draw_hit_icon(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, h: &rtbcore::search::Hit, r: R, px: u32, gsize: f32) {
-    let key = match h.kind {
-        "app" => Some(m.app_key(&h.target)),
-        "file" => Some(format!("file:{}", h.target)),
-        "window" => Some(format!("hwnd:{}", h.target)),
-        _ => None,
-    };
-    if let Some(k) = key {
-        if let Some(b) = icons.get(cv, m, &k, px) {
-            cv.bitmap(&b, r, 1.0);
-            return;
-        }
-    }
-    // a window whose own icon cannot be read: its exe's icon
-    if h.kind == "window" {
-        let exe = m.windows.iter().find(|w| w.hwnd.to_string() == h.target).map(|w| w.exe.clone()).unwrap_or_default();
-        if !exe.is_empty() {
-            if let Some(b) = icons.get(cv, m, &format!("exe:{exe}"), px) {
-                cv.bitmap(&b, r, 1.0);
-                return;
-            }
-        }
-    }
-    cv.fill_round(r, r.w * 0.28, t.accent_soft);
-    let gl = match h.target.as_str() {
-        "dark" => g::COLOR,
-        "volume" | "mute" | "output" => g::VOL[3],
-        "brightness" => g::SUN,
-        "wifi" => g::WIFI[3],
-        "bluetooth" => g::BLUETOOTH,
-        "proxy" => g::SHIELD,
-        "vpn" => g::VPN,
-        "nightlight" => g::MOON,
-        "lock" => g::LOCK,
-        "restart" => g::RESTART,
-        "signout" => g::SIGNOUT,
-        id if h.kind == "setting" => rtbcore::setcat::glyph(id).unwrap_or(g::SETTINGS),
-        _ => kind_glyph(h.kind),
-    };
-    cv.glyph(gl, r, gsize * 0.8, t.accent);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3113,8 +2857,10 @@ pub enum MenuAct {
     Uri(&'static str),
     /// start a program (true: as administrator)
     Run(&'static str, bool),
-    /// the Start page with its power menu open
+    /// the power menu beside the Start button
     PowerMenu,
+    /// lock | sleep | restart | shutdown | signout
+    Power(&'static str),
     /// jump list item i of the dock menu's app
     OpenRecent(usize),
     /// full jump list item (section, item) of the dock menu's app
@@ -3158,6 +2904,8 @@ pub enum BarMenu {
     Clock,
     /// right-click on Start: the Win+X list
     Start,
+    /// its "Shut down or sign out"
+    Power,
     /// right-click on network / volume / battery
     Status,
     /// the USB drives to take out
@@ -3166,6 +2914,7 @@ pub enum BarMenu {
 
 pub fn bar_menu(kind: BarMenu, m: &Model) -> Vec<(String, u32, MenuAct)> {
     match kind {
+        BarMenu::Power => POWER.iter().map(|(n, gl, w)| (n.to_string(), *gl, MenuAct::Power(w))).collect(),
         BarMenu::Lang => {
             let mut v: Vec<(String, u32, MenuAct)> = m
                 .layouts
@@ -3592,7 +3341,7 @@ mod tests {
             }
         }
         // the status island upright: the clock and the network have their own rows; no gear there any more (the
-        // bar's settings open from the Start page's gear and the bar's menu)
+        // bar's settings open from the bar's menu)
         let mut cfg = Config::default();
         cfg.isl_pos[STATUS] = Some((Edge::Right, 0.5));
         let Some((l, _)) = laid(cfg, 3, None) else { return };

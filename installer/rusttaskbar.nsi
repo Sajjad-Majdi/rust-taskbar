@@ -163,7 +163,7 @@ Section "${APPNAME}"
 SectionEnd
 
 !ifdef EVERYTHING
-; Everything (voidtools, MIT) gives the search page its files and the Start page its recent files.
+; Everything (voidtools, MIT) gives the Start menu its files.
 ; Installed only when no Everything is found. Its own setup asks for administrator rights (it installs a service).
 Section "Everything search (voidtools)"
   ReadRegStr $R1 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Everything" "UninstallString"

@@ -203,6 +203,8 @@ pub struct DestEntry {
     pub access_count: f32,
     pub pin_status: i32,
     pub path: String,
+    /// last opened, Unix seconds
+    pub last: u64,
 }
 
 /// Strictly bounds-checked parser for Windows `DestList` binary stream (versions 1, 3, and 4).
@@ -247,10 +249,46 @@ pub fn parse_dest_list(data: &[u8]) -> Vec<DestEntry> {
             Some(n) if n <= data.len() => n,
             _ => break,
         };
+        let last = (((u32_at(off + 104).unwrap_or(0) as u64) << 32 | u32_at(off + 100).unwrap_or(0) as u64) / 10_000_000).saturating_sub(11_644_473_600);
         off = next;
-        out.push(DestEntry { entry_id, access_count, pin_status, path });
+        out.push(DestEntry { entry_id, access_count, pin_status, path, last });
     }
     out
+}
+
+/// The bytes of the `DestList` stream.
+unsafe fn dest_list(stg: &IStorage) -> Option<Vec<u8>> {
+    unsafe {
+        let dl_name = wide("DestList");
+        let stream = stg.OpenStream(PCWSTR(dl_name.as_ptr()), None, STGM_READ | STGM_SHARE_EXCLUSIVE, 0).ok()?;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let mut read = 0u32;
+            let hr = stream.Read(chunk.as_mut_ptr() as *mut _, chunk.len() as u32, Some(&mut read));
+            if hr.is_err() || read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read as usize]);
+            if buf.len() >= MAX_JUMP_BYTES {
+                break;
+            }
+        }
+        Some(buf)
+    }
+}
+
+/// What one `.automaticDestinations-ms` file knows of opened files: (path, last opened, Unix seconds). COM needed.
+pub fn opened_files(file: &Path) -> Vec<(String, u64)> {
+    unsafe {
+        let w = wide(&file.to_string_lossy());
+        let mut stg: Option<IStorage> = None;
+        if StgOpenStorageEx(PCWSTR(w.as_ptr()), STGM_READ | STGM_SHARE_DENY_NONE, STGFMT_STORAGE, 0, None, None, &IStorage::IID, &mut stg as *mut _ as *mut *mut core::ffi::c_void).is_err() {
+            return vec![];
+        }
+        let list = stg.as_ref().and_then(|s| dest_list(s)).unwrap_or_default();
+        parse_dest_list(&list).into_iter().filter(|e| e.last > 0 && !e.path.is_empty()).map(|e| (e.path, e.last)).collect()
+    }
 }
 
 /// Read Pinned and Frequent items from `<hash>.automaticDestinations-ms` (if present).
@@ -268,23 +306,7 @@ fn load_automatic_destinations(file: &Path) -> (Vec<JumpItem>, Vec<JumpItem>) {
             return (vec![], vec![]);
         }
         let Some(stg) = stg else { return (vec![], vec![]) };
-        let dl_name = wide("DestList");
-        let Ok(stream) = stg.OpenStream(PCWSTR(dl_name.as_ptr()), None, STGM_READ | STGM_SHARE_EXCLUSIVE, 0) else {
-            return (vec![], vec![]);
-        };
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let mut read = 0u32;
-            let hr = stream.Read(chunk.as_mut_ptr() as *mut _, chunk.len() as u32, Some(&mut read));
-            if hr.is_err() || read == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..read as usize]);
-            if buf.len() >= MAX_JUMP_BYTES {
-                break;
-            }
-        }
+        let Some(buf) = dest_list(&stg) else { return (vec![], vec![]) };
         for e in parse_dest_list(&buf) {
             let sname = wide(&format!("{:x}", e.entry_id));
             let item = stg.OpenStream(PCWSTR(sname.as_ptr()), None, STGM_READ | STGM_SHARE_EXCLUSIVE, 0).ok().and_then(|st| {
@@ -632,8 +654,8 @@ mod tests {
         push_entry(&mut buf, 2, 42, -1, r"C:\Work\Frequent.txt");
         let parsed = parse_dest_list(&buf);
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0], DestEntry { entry_id: 1, access_count: 15.0, pin_status: 0, path: r"C:\Work\Pinned.txt".into() });
-        assert_eq!(parsed[1], DestEntry { entry_id: 2, access_count: 42.0, pin_status: -1, path: r"C:\Work\Frequent.txt".into() });
+        assert_eq!(parsed[0], DestEntry { entry_id: 1, access_count: 15.0, pin_status: 0, path: r"C:\Work\Pinned.txt".into(), last: 0 });
+        assert_eq!(parsed[1], DestEntry { entry_id: 2, access_count: 42.0, pin_status: -1, path: r"C:\Work\Frequent.txt".into(), last: 0 });
         // Malformed / truncated input must never panic
         assert!(parse_dest_list(&[]).is_empty());
         assert!(parse_dest_list(&buf[..50]).is_empty());

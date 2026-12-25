@@ -9,7 +9,6 @@ pub struct Theme {
     pub glass: C,
     pub glass_strong: C,
     pub edge_top: C,
-    pub edge_bottom: C,
     pub sheen: C,
     pub text: C,
     pub text2: C,
@@ -28,7 +27,6 @@ pub struct Theme {
     pub ok: C,
     pub warn: C,
     pub danger: C,
-    pub net_up: C,
     pub mem: C,
     pub shadow: f32,
     /// the shadow `glass` draws around its own plate: the same, or 0 in a live window (a window as big as its
@@ -36,14 +34,8 @@ pub struct Theme {
     pub glass_shadow: f32,
     /// opaque fallback when the backdrop blur is off
     pub solid: C,
-    /// dark mode's raised surfaces (cards, plates, hover): a light colour of the page's own hue, laid over the page
-    /// at a low alpha. A white veil turned the tinted dark page a milky grey (Sajjad 2026-12-01: «چرا رنگ‌ها توی دارک
-    /// مود انقدر زشته»); this keeps the page's colour and only lifts it. Light mode: white.
-    pub lift: C,
     /// the same hue, very dark: veils, bands and pressed surfaces that sink (never pure black)
     pub sink: C,
-    /// group and section titles: a soft tinted light (dark), the second text colour (light)
-    pub title: C,
 }
 
 /// A colour of the accent's hue at lightness `l`; its chroma follows the Colour strength (`lo` at 0 %, `hi` at 100 %)
@@ -151,7 +143,6 @@ impl Theme {
                 glass: tint(C::hex(0x161C24).a(ga), acc, 0.07),
                 glass_strong: tint(C::hex(0x1A2029).a(gs), acc, 0.07),
                 edge_top: C::hex(0xFFFFFF).a(0.32),
-                edge_bottom: C::hex(0xFFFFFF).a(0.05),
                 sheen: C::hex(0xFFFFFF).a(0.12),
                 text: C::hex(0xE8ECF2),
                 text2: C::hex(0xA6B0BC),
@@ -170,14 +161,11 @@ impl Theme {
                 ok: C::hex(0x4FD58A),
                 warn: C::hex(0xF2B84B),
                 danger: C::hex(0xFF6B6B),
-                net_up: C::hex(0xF2B84B),
                 mem: C::hex(0xA98BFF),
                 shadow: 1.0,
                 glass_shadow: 1.0,
                 solid: tint(C::hex(0x1A2029), acc, 0.07),
-                lift,
                 sink,
-                title: hue_tone(acc, 0.80, 0.008, 0.034, 0.40, strength),
             }
         } else {
             Theme {
@@ -185,7 +173,6 @@ impl Theme {
                 glass: tint(C::hex(0xEDF2F7).a(ga), acc, 0.06),
                 glass_strong: tint(C::hex(0xF1F5F9).a(gs), acc, 0.06),
                 edge_top: C::hex(0xFFFFFF).a(0.85),
-                edge_bottom: C::hex(0x12283F).a(0.10),
                 sheen: C::hex(0xFFFFFF).a(0.45),
                 text: C::hex(0x151B21),
                 text2: C::hex(0x4D5966),
@@ -204,14 +191,11 @@ impl Theme {
                 ok: C::hex(0x1F8A4C),
                 warn: C::hex(0xA86A00),
                 danger: C::hex(0xC93636),
-                net_up: C::hex(0xB97C0C),
                 mem: C::hex(0x7656DA),
                 shadow: 0.58,
                 glass_shadow: 0.52,
                 solid: tint(C::hex(0xEEF2F6), acc, 0.06),
-                lift: C::hex(0xFFFFFF),
                 sink: C::hex(0x0E2238),
-                title: C::hex(0x4D5966),
             }
         };
         // High transparency is liquid glass: a thinner sheen, so the screen behind really shows

@@ -132,7 +132,7 @@ pub fn dock_uncombined(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isiz
                     ..Default::default()
                 });
             }
-        } else if !p.starts_with(FOLDER) {
+        } else if !p.starts_with("folder:") {
             let fallback = lost_pin_name(p);
             let mut matched = 0usize;
             for (i, w) in wins.iter().enumerate() {

@@ -445,6 +445,11 @@ pub fn toggle_night_light_blob(data: &[u8], on: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Night light now (None: this PC has none, or a form of the data that is not known).
+pub fn night_light() -> Option<bool> {
+    night_light_state()
+}
+
 fn night_light_state() -> Option<bool> {
     night_light_from(&reg_binary(NIGHT_LIGHT_KEY, "Data")?)
 }

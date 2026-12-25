@@ -1,8 +1,28 @@
 //! The Start menu (0.6.0): its window, drawn and moved by Windows' compositor. The data comes from
 //! `rtbcore::startmenu`. Everything here runs on the UI thread; the bar only opens and closes it.
+//!
+//! `scene` are the moving pieces, `parts` and `pages` what they are put together to, `menu` what the menu knows and
+//! does, `input` and `drag` the keyboard and the mouse, `win` the windows.
+mod drag;
+mod edit;
+mod effect;
+mod icons;
+mod input;
+mod look;
+mod menu;
+mod pages;
+mod parts;
+mod popup;
+mod scene;
+mod signs;
+mod text;
+mod when;
+mod win;
+
 use crate::gfx::*;
 use rtbcore::startmenu::{Act, News};
-use windows::Win32::Foundation::{HWND, RECT};
+use std::rc::Rc;
+use windows::Win32::Foundation::RECT;
 
 /// Where the menu grows out of the bar (screen pixels).
 #[derive(Clone, Copy, Debug)]
@@ -36,21 +56,38 @@ pub enum Tell {
     Launched(String),
 }
 
+/// An app's icon through Windows' shell. The id may be a file.
+fn shell(id: &str, px: u32) -> Option<rtbcore::icons::Image> {
+    let of = |s: &str| rtbcore::icons::shell_icon(s, px);
+    of(&format!("shell:AppsFolder\\{id}")).or_else(|| of(id))
+}
+
 /// Made once, hidden, right after the bar is up; `act` does what the user asked for, `files` starts a file search.
-pub fn create(_dev: &'static Dev, _look: Look, _act: impl Fn(Act) + 'static, _files: impl Fn(u64, &str) + 'static, _tell: impl Fn(Tell) + 'static) -> windows::core::Result<()> {
-    Ok(())
+pub fn create(dev: &'static Dev, look: Look, act: impl Fn(Act) + 'static, files: impl Fn(u64, &str) + 'static, tell: impl Fn(Tell) + 'static) -> windows::core::Result<()> {
+    // tests: RTB_GLASS_TEST=RRGGBB stands for the screen behind (a hidden desktop has none)
+    let glass = std::env::var("RTB_GLASS_TEST").ok().and_then(|s| u32::from_str_radix(&s, 16).ok()).map(C::hex);
+    win::create(dev, look, win::Setup { load: std::sync::Arc::new(shell), glass }, None, Rc::new(act), Rc::new(files), Rc::new(tell))
 }
-pub fn destroy() {}
+pub fn destroy() {
+    win::destroy()
+}
 /// `key`: by the Windows key (the keyboard leads until the mouse moves).
-pub fn open(_at: Place, _key: bool) {}
-pub fn close() {}
+pub fn open(at: Place, key: bool) {
+    win::with(|m| m.open(at, key))
+}
+pub fn close() {
+    win::with(|m| m.close())
+}
 pub fn is_open() -> bool {
-    false
+    win::read(|m| m.open).unwrap_or(false)
 }
-pub fn hwnd() -> Option<HWND> {
-    None
+pub fn set_look(look: Look) {
+    win::with(|m| m.set_look(look))
 }
-pub fn set_look(_look: Look) {}
-pub fn news(_n: News) {}
+pub fn news(n: News) {
+    win::with(|m| m.news(n))
+}
 /// Where the app just opened stands in the bar (screen pixels); None: it has no place, the picture fades.
-pub fn fly_to(_at: Option<RECT>) {}
+pub fn fly_to(at: Option<RECT>) {
+    win::with(|m| m.fly_to(at))
+}

@@ -1,11 +1,11 @@
-//! RustTaskbar.exe: the bar (one per monitor), the launcher and the quick panel.
+//! RustTaskbar.exe: the bar (one per monitor), the Start menu and the quick panel.
 //!
 //! Run:      RustTaskbar.exe [--real-taskbar | --fake-taskbar CLASS] [--win-key] [--data DIR]
 //!           Without --real-taskbar the Windows taskbar is left alone (the bar then sits over it).
 //!           [--settings]: open the Settings page (of the running bar, or alone when the bar is off; its on/off
 //!           switch starts the bar with the other arguments). [--run-name NAME]: the autostart value (RustTaskbar).
 //! Shots:    RustTaskbar.exe --shot out.png [--dark|--light] [--scale 1.5] [--size 1920x1080]
-//!           [--panel launcher|quick] [--query TEXT] [--activity NAME=0.3]
+//!           [--panel quick|calendar|tray|settings] [--activity NAME=0.3]
 //!           Draws offscreen: no window is made at all.
 #![windows_subsystem = "windows"]
 mod baropts;
@@ -18,20 +18,17 @@ mod kbnav;
 mod live;
 mod model;
 mod overflow;
-mod pages;
-mod startcfg;
 mod preview;
 mod qextra;
 mod qpages;
-mod startlay;
 mod setpage;
 mod shot;
 mod showdesk;
 mod signs;
+mod startmenu;
 mod theme;
 mod trayui;
 mod ui;
-mod usage;
 mod workspaces;
 
 fn main() {
@@ -57,11 +54,8 @@ fn main() {
             w,
             h,
             panel: val("--panel").unwrap_or_default(),
-            query: val("--query").unwrap_or_default(),
             workspaces: val("--workspaces").map(|s| s.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default(),
             ws_cur: val("--ws-cur").and_then(|s| s.parse().ok()).unwrap_or(0),
-            scope: val("--scope").and_then(|s| s.parse().ok()).unwrap_or(0),
-            sel: val("--sel").and_then(|s| s.parse().ok()).unwrap_or(0),
             sets: val("--set").map(|s| s.split(',').filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))).collect()).unwrap_or_default(),
             activity: val("--activity").and_then(|s| s.split_once('=').map(|(n, v)| (n.to_string(), v.parse().unwrap_or(0.3)))),
         };
@@ -80,7 +74,7 @@ fn main() {
         val("--fake-taskbar").and_then(|c| rtbcore::taskbar::Target::fake(&c).ok())
     };
     let quit_after = val("--quit-after").and_then(|s| s.parse::<u64>().ok());
-    // Win alone opens the launcher: a low-level keyboard hook, only when asked for
+    // Win alone opens the Start menu: a low-level keyboard hook, only when asked for
     let win_key = flag("--win-key");
     // --settings (the Start menu shortcut): the running bar opens its Settings page; with no bar running, only the
     // Settings page opens, and its on/off switch starts the bar with the other arguments given here

@@ -1,0 +1,194 @@
+//! Between the bar and its Start menu: where the menu opens, what it is told, what it asks for.
+//!
+//! The menu (`crate::startmenu`) and its data (`rtbcore::startmenu`) know nothing of the bar. What they say comes from
+//! a worker or from inside a call into the menu, so it waits in a queue and is handled on WM_MENU.
+//!
+//! Child module of `live`: it works on the bar's own state, on the UI thread.
+use super::*;
+use crate::startmenu::{self as menu, Look, Place, Tell};
+use rtbcore::startmenu::service::Service;
+use rtbcore::startmenu::{News, Snapshot};
+use std::rc::Rc;
+
+pub(super) const WM_MENU: u32 = WM_APP + 35;
+
+enum Msg {
+    News(News),
+    Tell(Tell),
+}
+
+static QUEUE: Mutex<Vec<Msg>> = Mutex::new(vec![]);
+
+thread_local! {
+    static SERVICE: RefCell<Option<Rc<Service>>> = const { RefCell::new(None) };
+    /// the last finished data (a lost graphics device makes the menu again)
+    static LAST: RefCell<Option<Arc<Snapshot>>> = const { RefCell::new(None) };
+    static LOOK: std::cell::Cell<Option<Look>> = const { std::cell::Cell::new(None) };
+}
+
+fn put(m: Msg) {
+    if let Ok(mut q) = QUEUE.lock() {
+        q.push(m);
+    }
+    let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+    unsafe {
+        let _ = PostMessageW(Some(h), WM_MENU, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn service() -> Option<Rc<Service>> {
+    SERVICE.with(|s| s.borrow().clone())
+}
+
+fn look(m: &Model) -> Look {
+    Look { dark: m.dark(), accent: m.accent(), blur: blur_now(m.cfg.transp), motion: settings::animations_on() }
+}
+
+/// Make the menu, hidden. `dry`: a test bar; nothing it is asked for is really done.
+pub(super) fn start(dev: &'static Dev, m: &Model, dry: bool) {
+    if service().is_none() {
+        let s = Rc::new(Service::new(dry, |n| put(Msg::News(n))));
+        SERVICE.with(|x| *x.borrow_mut() = Some(s));
+    }
+    make(dev, look(m));
+}
+
+fn make(dev: &'static Dev, l: Look) {
+    LOOK.set(Some(l));
+    let act = |a| {
+        if let Some(s) = service() {
+            s.act(a);
+        }
+    };
+    let files = |n, text: &str| {
+        if let Some(s) = service() {
+            s.search_files(n, text);
+        }
+    };
+    if let Err(e) = menu::create(dev, l, act, files, |t| put(Msg::Tell(t))) {
+        taskbar::log(&format!("start menu: could not be made: {}", e.message()));
+    }
+}
+
+/// The graphics device was lost: the menu is made again on the new one.
+pub(super) fn remake(dev: &'static Dev, m: &Model) {
+    if service().is_none() {
+        return;
+    }
+    menu::destroy();
+    make(dev, look(m));
+    if let Some(d) = LAST.with(|x| x.borrow().clone()) {
+        menu::news(News::Data(d));
+    }
+}
+
+/// Explorer came or started again: what it could not give before is read again.
+pub(super) fn refresh() {
+    if let Some(s) = service() {
+        s.refresh();
+    }
+}
+
+/// An app was started from the bar itself.
+pub(super) fn started(id: &str) {
+    if let Some(s) = service() {
+        s.started(id);
+    }
+}
+
+pub(super) fn stop() {
+    menu::destroy();
+    SERVICE.with(|s| *s.borrow_mut() = None);
+}
+
+/// Light or dark, the accent colour, transparency or Windows' animations changed.
+pub(super) fn follow_look(m: &Model) {
+    let l = look(m);
+    if LOOK.get().is_some_and(|x| x != l) {
+        LOOK.set(Some(l));
+        menu::set_look(l);
+    }
+}
+
+/// WM_MENU: everything that was said since the last time, in order. Not inside `with_app`: the menu may answer at once.
+pub(super) fn said() {
+    let all = QUEUE.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
+    for m in all {
+        match m {
+            Msg::News(n) => {
+                if let News::Data(d) = &n {
+                    LAST.with(|x| *x.borrow_mut() = Some(d.clone()));
+                }
+                if let News::Failed { act, why } = &n {
+                    taskbar::log(&format!("start menu: {act:?}: {why}"));
+                }
+                menu::news(n);
+            }
+            Msg::Tell(Tell::Opened) => {
+                if let Some(s) = service() {
+                    s.opened();
+                }
+            }
+            Msg::Tell(Tell::Closed) => {
+                with_app(|a| {
+                    if a.menu_on.take().is_some() {
+                        a.mark_page_buttons();
+                        a.fold_check();
+                    }
+                });
+            }
+            Msg::Tell(Tell::Launched(id)) => {
+                let at = with_app(|a| a.tile_on_screen(&id)).flatten();
+                menu::fly_to(at);
+            }
+        }
+    }
+}
+
+impl App {
+    /// The Start button, the Windows key, Search: the menu opens on this bar, or closes.
+    pub(super) fn toggle_menu(&mut self, i: usize, key: bool) {
+        let here = self.menu_on == Some(i);
+        if menu::is_open() {
+            menu::close();
+            if here {
+                return;
+            }
+        }
+        let Some(place) = self.menu_place(i) else { return };
+        self.unfocus_bar();
+        self.menu_on = Some(i);
+        // the island comes out first: the menu grows out of its button
+        self.reveal(i, APPS);
+        menu::open(place, key);
+        self.close_panel();
+        self.fold_check();
+    }
+
+    fn menu_place(&self, i: usize) -> Option<Place> {
+        let b = self.bars.get(i)?;
+        let (ox, oy) = b.origin;
+        let on = |r: R| RECT { left: ox + r.x.round() as i32, top: oy + r.y.round() as i32, right: ox + r.r().round() as i32, bottom: oy + r.b().round() as i32 };
+        let isl = on(b.lay.rest[APPS]);
+        let start = b.lay.rest_hit(Hit::Start).map(on).unwrap_or(isl);
+        let mon = b.mon.rect;
+        let mut work = mon;
+        match b.lay.edge[APPS] {
+            Edge::Bottom => work.bottom = isl.top,
+            Edge::Top => work.top = isl.bottom,
+            Edge::Left => work.left = isl.right,
+            Edge::Right => work.right = isl.left,
+        }
+        Some(Place { mon, work, scale: b.mon.scale(), start })
+    }
+
+    /// The tile of an app on the bar the menu is (or was) open on.
+    fn tile_on_screen(&self, id: &str) -> Option<RECT> {
+        let b = self.bars.get(self.menu_on.unwrap_or(0))?;
+        let app = self.m.apps.iter().find(|a| a.id == id).map(|a| a.group_key());
+        let d = b.dock.iter().position(|d| d.app_id.as_deref() == Some(id) || app.as_deref() == Some(d.key.as_str()))?;
+        let r = b.lay.rest_hit(Hit::Dock(d))?;
+        let (ox, oy) = b.origin;
+        Some(RECT { left: ox + r.x.round() as i32, top: oy + r.y.round() as i32, right: ox + r.r().round() as i32, bottom: oy + r.b().round() as i32 })
+    }
+}

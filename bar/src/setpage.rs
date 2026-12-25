@@ -1,5 +1,5 @@
 //! Rust Taskbar's own Settings window (round 13, Sajjad 2026-11-29: «کل صفحه تنظیمات رو ... از نو طراحی بکنین ...
-//! 4-5 تا گزینه ... هر بخش کلیک بکنین برید تنظیمات همون چیز»). One glass window of a fixed size: the five sections
+//! 4-5 تا گزینه ... هر بخش کلیک بکنین برید تنظیمات همون چیز»). One glass window of a fixed size: the sections
 //! listed on the left (the open one on a plate that glides to it), the open section's page on the right (a new page
 //! slides in), the on/off card at the bottom of the list. Bar settings show live on the real bar under the window,
 //! so the page draws no pictures of the bar. Layout is never mirrored; only Persian text runs right to left.
@@ -11,9 +11,9 @@ use windows::Win32::Graphics::Direct2D::ID2D1Image;
 
 /// The sections, top to bottom: icon, name.
 /// (0.4.17: the Auto-hide section is gone; its one remaining choice, what a maximized app does, is in Layout)
-pub const SECTIONS: [(u32, &str); 5] = [(0xE771, "Appearance"), (0xE8A1, "Layout"), (0xE80A, "Start"), (0xE9D9, "Status"), (g::SPARKLE, "AI")];
+pub const SECTIONS: [(u32, &str); 4] = [(0xE771, "Appearance"), (0xE8A1, "Layout"), (0xE9D9, "Status"), (g::SPARKLE, "AI")];
 /// The AI section (an AI wallpaper error opens Settings there).
-pub const SEC_AI: u8 = 4;
+pub const SEC_AI: u8 = 3;
 
 /// The window at 100 %: width and height (the same for every section), the list's width, the padding.
 const WIN_W: f32 = 800.0;
@@ -45,12 +45,8 @@ enum Row {
     /// slider index, icon, label, value 0..100, the text for 0
     Slider(usize, u32, &'static str, u8, &'static str),
     Accent,
-    /// Start's own accent: like the bar, or one of the colours
-    StartAccent,
     /// text box (0 the Gemini key), icon, label, the text shown while it is empty
     Field(u8, u32, &'static str, &'static str),
-    /// icon, label, a dim detail after it, buttons (text, what a click does, accent coloured)
-    Buttons(u32, String, String, Vec<(&'static str, Hit, bool)>),
 }
 
 /// Rows in one card, with a small name above it when the page has more than one card.
@@ -63,43 +59,6 @@ impl Group {
     fn h(&self, s: f32) -> f32 {
         ((if self.name.is_some() { GROUP_H } else { 0.0 }) + self.rows.len() as f32 * ROW + 4.0) * s
     }
-}
-
-/// The AI search account's provider as people know it.
-pub fn provider_name(id: &str) -> &'static str {
-    match id {
-        "mistral" => "Mistral",
-        _ => "DeepSeek",
-    }
-}
-
-/// The AI search sign-ins kept on this PC, as `rtb ai-status` shows them: (provider id, what its row says). The sites
-/// give no account name to the app, so the row says it is signed in.
-pub fn ai_accounts() -> Vec<(String, String)> {
-    let st = rtbcore::aiweb::status();
-    ["deepseek", "mistral"]
-        .into_iter()
-        .filter(|p| st[*p]["signed_in"].as_bool() == Some(true))
-        .map(|p| (p.to_string(), "Signed in".to_string()))
-        .collect()
-}
-
-/// The Account rows of Settings > AI: each signed-in site with its Sign out, then one row with the sign-in buttons of
-/// the sites not signed in (SetBtn 1 / 2 sign in to DeepSeek / Mistral, 3 / 4 sign out of them).
-fn account_rows(m: &Model) -> Vec<Row> {
-    let sites = [("deepseek", "Sign in with DeepSeek"), ("mistral", "Sign in with Mistral")];
-    let mut rows = vec![];
-    let mut out = vec![];
-    for (i, (id, sign_in)) in sites.into_iter().enumerate() {
-        match m.ai_accounts.iter().find(|a| a.0 == id) {
-            Some((_, detail)) => rows.push(Row::Buttons(0xE77B, provider_name(id).into(), detail.clone(), vec![("Sign out", Hit::SetBtn(3 + i as u8), false)])),
-            None => out.push((sign_in, Hit::SetBtn(1 + i as u8), true)),
-        }
-    }
-    if !out.is_empty() {
-        rows.push(Row::Buttons(0xE77B, "Account".into(), String::new(), out));
-    }
-    rows
 }
 
 /// The page of section `sec`.
@@ -148,7 +107,6 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
             bar.push(Row::Seg(0xE8FD, "Combine buttons".into(), two((0xE8FD, "Always"), (0xE737, "Never"), 43), c.never_combine as usize, "combine".into()));
             // what the left island holds, or no left island (it comes back with what it held)
             bar.push(Row::Seg(0xE7C4, "Left island".into(), vec![(0xE8FD, "Workspaces", Hit::SetOpt(12, 0)), (0xE7C4, "Desktops", Hit::SetOpt(12, 1)), (0xE711, "Off", Hit::SetOpt(30, 2))], c.left.min(2) as usize, "left".into()));
-            bar.push(Row::Seg(g::SEARCH, "Search opens".into(), two((0xE740, "Centre"), (0xE74B, "Bottom"), 4), if c.launcher_center { 0 } else { 1 }, "search".into()));
             bar.push(Row::Switch(0xE8A3, "Magnify icons", c.magnify, Hit::SetOpt(14, 0), "mag"));
             bar.push(Row::Switch(0xE7F4, "Show desktop strip", c.show_desktop, Hit::SetOpt(40, 0), "showdesk"));
             // an island dragged somewhere stays there; Default puts every island back in its usual place. Shown
@@ -168,8 +126,7 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
         }
         // the live meter; VPN tiles are not set here: each VPN app found shows its own tile in Quick Settings and
         // is moved between its pages by dragging there (Sajjad 2026-11-29)
-        2 => start_page(m),
-        3 => vec![Group {
+        2 => vec![Group {
             name: Some("Clock"),
             rows: vec![
                 Row::Seg(0xE823, "Hours".into(), two((0, "24"), (0, "12"), 45), c.more.clock_12h as usize, "ck45".into()),
@@ -201,79 +158,11 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
                 wall.push(Row::Seg(0xE945, "Picture maker".into(), two((0xE734, "Free"), (0xE8D7, "Own key"), 9), m.ai_gemini as usize, "maker".into()));
             }
             vec![
-                Group { name: Some("Search"), rows: account_rows(m) },
                 Group { name: Some("Wallpapers"), rows: wall },
                 Group { name: Some("Own key"), rows: vec![Row::Field(0, 0xE8D7, "Gemini key", "Paste your key")] },
             ]
         }
     }
-}
-
-/// Everything about the Start page (the quick choices are on the page itself: its pencil, its edges, a right click).
-fn start_page(m: &Model) -> Vec<Group> {
-    let c = &m.cfg;
-    let st = &c.st;
-    let seg = |gl: u32, name: &str, o: u8, items: &[&'static str], cur: usize| Row::Seg(gl, name.into(), items.iter().enumerate().map(|(k, t)| (0, *t, Hit::SetOpt(o, k as u8))).collect(), cur, format!("st{o}"));
-    let hid = |k: &str| c.start_hidden.iter().any(|x| x == k);
-    let mut look = vec![Row::StartAccent, Row::Switch(0xE790, "Own colour and transparency", st.transp.is_some() || st.tint.is_some(), Hit::SetOpt(59, 0), "st59")];
-    if st.transp.is_some() || st.tint.is_some() {
-        look.push(Row::Slider(2, 0xE7E6, "Colour strength", st.tint.unwrap_or(c.strength), "Grey"));
-        look.push(Row::Slider(3, 0xE81E, "Transparency", st.transp.unwrap_or(c.transp), "Solid"));
-    }
-    look.push(seg(0xE71A, "Corners", 61, &["Small", "Medium", "Round", "Full"], [8, 16, 24, 32].iter().position(|r| *r == st.radius).unwrap_or(9)));
-    let mut back = vec![];
-    if !st.hide.is_empty() {
-        let n = st.hide.len();
-        back.push(Row::Buttons(0xED1A, "Hidden apps".into(), n.to_string(), vec![("Show again", Hit::SetOpt(64, 0), false)]));
-    }
-    let mut btns = vec![("Default look", Hit::SetOpt(65, 0), false)];
-    if m.steps.can().0 {
-        btns.insert(0, ("Undo", Hit::EUndo, true));
-    }
-    back.push(Row::Buttons(g::RESTART, "Reset".into(), String::new(), btns));
-    vec![
-        Group {
-            name: Some("Page"),
-            rows: vec![
-                Row::Buttons(0xE70F, "Customise on the page".into(), String::new(), vec![("Open", Hit::SetOpt(67, 0), true)]),
-                seg(0xE740, "Size", 62, &["Small", "Normal", "Large"], page_step(st).unwrap_or(9) as usize),
-                seg(g::SEARCH, "Search field", 55, &["Top", "Bottom"], st.field_low as usize),
-                seg(g::APPS, "Opens with", 57, &["Sections", "All apps"], st.opens_all as usize),
-            ],
-        },
-        Group {
-            name: Some("Icons"),
-            rows: vec![
-                seg(0xE8B9, "Icon size", 50, &["Small", "Normal", "Large"], st.icon as usize),
-                seg(0xE8C4, "Density", 51, &["Compact", "Normal", "Roomy"], st.dense as usize),
-                Row::Switch(0xE8D2, "Names", st.names, Hit::SetOpt(52, 0), "st52"),
-                Row::Seg(0xF0E2, "Columns".into(), vec![(0, "Auto", Hit::SetOpt(53, 0)), (0, "6", Hit::SetOpt(53, 6)), (0, "8", Hit::SetOpt(53, 8)), (0, "10", Hit::SetOpt(53, 10))], [0, 6, 8, 10].iter().position(|x| *x == st.cols).unwrap_or(9), "st53".into()),
-                seg(0xE8CB, "Order in folders", 54, &["Use", "Name", "Own"], st.sort as usize),
-            ],
-        },
-        Group {
-            name: Some("Sections"),
-            rows: vec![
-                seg(0xE8FD, "All apps column", 63, &["Left", "Right", "Off"], if hid(SEC_ALL) { 2 } else { c.start_all_right as usize }),
-                Row::Switch(g::PIN, "Pinned", !hid(SEC_FAVS), Hit::SetOpt(66, 0), "st660"),
-                Row::Switch(0xE735, "Frequent", !hid(SEC_FREQ), Hit::SetOpt(66, 1), "st661"),
-                Row::Switch(0xE896, "Recently added", !hid(SEC_RECENT), Hit::SetOpt(66, 2), "st662"),
-                Row::Switch(g::DOC, "Recent files", !hid(SEC_FILES), Hit::SetOpt(66, 4), "st664"),
-                Row::Switch(0xF168, "Groups", !hid(SEC_PINNED), Hit::SetOpt(66, 3), "st663"),
-            ],
-        },
-        Group {
-            name: Some("Search looks through"),
-            rows: vec![
-                Row::Switch(g::DOC, "Files", st.look_in[0], Hit::SetOpt(56, 0), "st560"),
-                Row::Switch(g::SETTINGS, "Windows settings", st.look_in[1], Hit::SetOpt(56, 1), "st561"),
-                Row::Switch(g::WINDOW, "Open windows", st.look_in[2], Hit::SetOpt(56, 2), "st562"),
-                Row::Switch(g::SPARKLE, "AI", st.look_in[3], Hit::SetOpt(56, 3), "st563"),
-            ],
-        },
-        Group { name: Some("Look"), rows: look },
-        Group { name: Some("Back"), rows: back },
-    ]
 }
 
 /// The window; also the slider tracks (colour strength, transparency) for dragging. `backdrop`: the screen
@@ -488,33 +377,6 @@ fn seg(cv: &Canvas, t: &Theme, m: &mut Model, right: f32, cy: f32, items: &[(u32
     r0
 }
 
-/// A button ending at `right`: accent coloured (sign in) or plain; hover and press.
-#[allow(clippy::too_many_arguments)]
-fn button(cv: &Canvas, t: &Theme, m: &mut Model, right: f32, cy: f32, text: &str, hit: Hit, accent: bool, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>) -> R {
-    let fs = 12.5 * s;
-    let bw = (cv.measure(text, fs, 600) + 28.0 * s).round();
-    let r = R::new((right - bw).round(), (cy - 16.0 * s).round(), bw, (32.0 * s).round());
-    let hk = m.fx.get(&format!("setb:{hit:?}"), if hover == Some(hit) { 1.0 } else { 0.0 }, 0.1);
-    let pk = if m.pressed == Some(hit) { 1.0 } else { 0.0 };
-    if accent {
-        let a = if t.dark { 0.18 } else { 0.12 } + 0.08 * hk + 0.08 * pk;
-        cv.fill_round(r, 10.0 * s, t.accent.a(a));
-        cv.text(text, r, fs, 600, Align::Center, t.accent);
-    } else {
-        cv.fill_round(r, 10.0 * s, t.field);
-        if hk > 0.001 {
-            cv.fill_round(r, 10.0 * s, t.hover.a(t.hover.3 * hk));
-        }
-        if pk > 0.0 {
-            cv.fill_round(r, 10.0 * s, t.press);
-        }
-        cv.stroke_round(r, 10.0 * s, t.tile_border, 1.0);
-        cv.text(text, r, fs, 600, Align::Center, t.text);
-    }
-    hits.push((r, hit));
-    r
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_row(cv: &Canvas, t: &Theme, m: &mut Model, row: &Row, rr: R, card: R, s: f32, hover: Option<Hit>, hits: &mut Vec<(R, Hit)>, sliders: &mut [R]) {
     let hov = |hh: Hit| hover == Some(hh);
@@ -555,17 +417,15 @@ fn draw_row(cv: &Canvas, t: &Theme, m: &mut Model, row: &Row, rr: R, card: R, s:
             hits.push((R::new(track.x - 10.0 * s, rr.y + 8.0 * s, track.w + 20.0 * s, rr.h - 16.0 * s), Hit::QSlider(*i)));
             sliders[*i] = track;
         }
-        Row::Accent | Row::StartAccent => {
-            // Start's own: the first one is the bar's accent
-            let own = matches!(row, Row::StartAccent);
+        Row::Accent => {
             let d = 22.0 * s;
             let step = d + 10.0 * s;
             let n = ACCENTS.len() + 1;
             let x0 = rr.r() - n as f32 * step + 10.0 * s;
             label(cv, t, rr, 0xE790, "Accent colour", "", x0 - 10.0 * s, s);
-            let win = if own { m.accent() } else { m.status.accent.unwrap_or(0x4CC2FF) };
-            let chosen = if own { m.cfg.st.accent } else { m.cfg.accent };
-            let (opt, ks) = if own { (58, "sta") } else { (1, "seta") };
+            let win = m.status.accent.unwrap_or(0x4CC2FF);
+            let chosen = m.cfg.accent;
+            let (opt, ks) = (1, "seta");
             for (k, col) in std::iter::once(win).chain(ACCENTS.iter().copied()).enumerate() {
                 let r = R::new(x0 + k as f32 * step, (rr.cy() - d / 2.0).round(), d, d);
                 let cur = if k == 0 { chosen.is_none() } else { chosen == Some(col) };
@@ -573,7 +433,7 @@ fn draw_row(cv: &Canvas, t: &Theme, m: &mut Model, row: &Row, rr: R, card: R, s:
                 cv.circle(r.cx(), r.cy(), d / 2.0, C::hex(col), true, 0.0);
                 if k == 0 {
                     // Windows' own accent: a small Windows mark on it
-                    cv.glyph(if own { 0xE90F } else { 0xE770 }, r, 10.0 * s, C::hex(0xFFFFFF).a(0.9));
+                    cv.glyph(0xE770, r, 10.0 * s, C::hex(0xFFFFFF).a(0.9));
                 }
                 let ck = m.fx.get(&format!("{ks}:{k}"), if cur { 1.0 } else { 0.0 }, GLIDE_S);
                 let hk = m.fx.get(&format!("{ks}h:{k}"), if hov(hh) && !cur { 1.0 } else { 0.0 }, 0.1);
@@ -609,14 +469,6 @@ fn draw_row(cv: &Canvas, t: &Theme, m: &mut Model, row: &Row, rr: R, card: R, s:
                 hits.insert(0, (c, Hit::SetClear(*k)));
             }
         }
-        Row::Buttons(glyph, text, detail, btns) => {
-            let mut right = rr.r();
-            for (bt, hh, acc) in btns.iter().rev() {
-                let b = button(cv, t, m, right, rr.cy(), bt, *hh, *acc, s, hover, hits);
-                right = b.x - 8.0 * s;
-            }
-            label(cv, t, rr, *glyph, text, detail, right - 2.0 * s, s);
-        }
     }
 }
 
@@ -638,7 +490,7 @@ mod tests {
         // Layout: the bar's rows, then Behaviour (auto-hide, maximized apps, calls)
         let p = page(&m, 1);
         assert_eq!(p.len(), 2);
-        assert_eq!(p[0].rows.len(), 8);
+        assert_eq!(p[0].rows.len(), 7);
         assert!(matches!(&p[1].rows[0], Row::Switch(_, l, false, Hit::SetOpt(41, 0), _) if *l == "Auto-hide the bar"));
         assert!(matches!(&p[1].rows[1], Row::Seg(_, l, items, 0, _) if l == "Maximized apps" && items.len() == 2 && items[1].2 == Hit::SetOpt(39, 1)));
         m.cfg.max_mode = MAX_RESERVE;
@@ -654,22 +506,8 @@ mod tests {
         m.cfg.full = false;
         m.cfg.isl_pos = [None; 3];
         // no VPN rows: the Status page has Clock, Signs and Meter
-        assert_eq!(page(&m, 3).len(), 3);
-        // signed out: one Account row with both sign-in buttons
-        let rows = &page(&m, SEC_AI)[0].rows;
-        assert!(rows.len() == 1 && matches!(&rows[0], Row::Buttons(_, l, _, b) if b.len() == 2 && l == "Account" && b[0].1 == Hit::SetBtn(1) && b[1].1 == Hit::SetBtn(2)));
-        // Mistral signed in: its row with its own Sign out, DeepSeek's sign-in still offered
-        m.ai_accounts = vec![("mistral".into(), "x".into())];
-        let rows = &page(&m, SEC_AI)[0].rows;
-        assert!(matches!(&rows[0], Row::Buttons(_, l, d, b) if l == "Mistral" && d == "x" && b.len() == 1 && b[0].1 == Hit::SetBtn(4)));
-        assert!(matches!(&rows[1], Row::Buttons(_, _, _, b) if b.len() == 1 && b[0].1 == Hit::SetBtn(1)));
-        // both signed in: two rows, each with its own Sign out, no sign-in buttons
-        m.ai_accounts.insert(0, ("deepseek".into(), "y".into()));
-        let rows = &page(&m, SEC_AI)[0].rows;
-        assert_eq!(rows.len(), 2);
-        assert!(matches!(&rows[0], Row::Buttons(_, l, _, b) if l == "DeepSeek" && b[0].1 == Hit::SetBtn(3)));
-        assert!(matches!(&rows[1], Row::Buttons(_, l, _, b) if l == "Mistral" && b[0].1 == Hit::SetBtn(4)));
-        // one Gemini key only (wallpapers and the search fallback share it)
+        assert_eq!(page(&m, 2).len(), 3);
+        // one Gemini key only
         let keys = page(&m, SEC_AI).iter().flat_map(|gr| gr.rows.iter()).filter(|r| matches!(r, Row::Field(0, ..))).count();
         assert_eq!(keys, 1);
     }

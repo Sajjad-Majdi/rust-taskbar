@@ -72,15 +72,15 @@ pub fn step_bar(lay: &BarLayout, current: Option<Hit>, delta: i32, island_only: 
 pub fn ordered_panel_hits(hits: &[(R, Hit)]) -> Vec<(R, Hit)> {
     let mut out: Vec<(R, Hit)> = Vec::with_capacity(hits.len());
     for &(r, h) in hits {
-        if r.w <= 1.0 || r.h <= 1.0 || matches!(h, Hit::FOut | Hit::FCard) {
+        if r.w <= 1.0 || r.h <= 1.0 {
             continue;
         }
         if !out.iter().any(|(_, prev)| *prev == h) {
             out.push((r, h));
         }
     }
-    // Preserve exact row order for menus and context menus.
-    let is_menu = out.iter().all(|(_, h)| matches!(h, Hit::Menu(_) | Hit::Ctx(_)));
+    // Preserve exact row order for menus.
+    let is_menu = out.iter().all(|(_, h)| matches!(h, Hit::Menu(_)));
     if !is_menu {
         out.sort_by(|(a, _), (b, _)| {
             let ra = (a.cy() / 16.0).round() as i32;
@@ -115,7 +115,7 @@ pub fn step_spatial(hits: &[(R, Hit)], current: Option<Hit>, dir: Dir) -> Option
         return Some(items[0].1);
     };
     // Pure vertical menus always step linearly on Up/Down.
-    if items.iter().all(|(_, h)| matches!(h, Hit::Menu(_) | Hit::Ctx(_))) {
+    if items.iter().all(|(_, h)| matches!(h, Hit::Menu(_))) {
         return match dir {
             Dir::Up => step_linear(hits, current, -1),
             Dir::Down => step_linear(hits, current, 1),
