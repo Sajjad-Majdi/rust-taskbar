@@ -150,6 +150,10 @@ pub enum Act {
     Uninstall(String),
     OpenFile(String),
     ShowFile(String),
+    /// a program or script among the files, as administrator
+    OpenFileAdmin(String),
+    /// Windows asks which program shall open it
+    OpenWith(String),
     DropRecent(Recent),
     /// undo of `DropRecent`
     KeepRecent(Recent),
@@ -157,6 +161,9 @@ pub enum Act {
     Slider { id: &'static str, v: f32 },
     /// open its page of Windows Settings
     Page(&'static str),
+    /// a page, dialog or switch of `setcat`; `page`: a switch's page instead of the switch
+    Tool { id: &'static str, page: bool },
+    CloseWindow(isize),
     Power(&'static str),
     Web(String),
 }
@@ -165,8 +172,8 @@ pub enum Act {
 #[derive(Clone, Debug)]
 pub enum News {
     Data(Arc<Snapshot>),
-    /// files for the search `gen` (Everything, else Windows' index); an answer for older text is dropped by its number
-    Files { search: u64, files: Vec<find::FileHit> },
+    /// a part of the files for a search (Everything, else Windows' index); an answer for older text is dropped by its number
+    Files(files::Part),
     /// an act failed: a short sentence for the user
     Failed { act: Act, why: String },
 }

@@ -12,6 +12,13 @@ use windows::core::Result;
 /// What a line of a small menu does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Do {
+    AdminFile(String),
+    OpenWith(String),
+    Window(isize),
+    CloseWindow(isize),
+    /// a page of Windows Settings, or the page of a switch
+    Tool(&'static str),
+    Page(&'static str),
     Launch(String),
     Admin(String),
     Folder(String),

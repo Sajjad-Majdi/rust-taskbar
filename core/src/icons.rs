@@ -207,6 +207,19 @@ pub fn shell_icon(parsing_name: &str, size: u32) -> Option<Image> {
     }
 }
 
+/// The small picture of a file (an image, a film) as the shell keeps it, else its icon.
+pub fn shell_thumb(path: &str, size: u32) -> Option<Image> {
+    unsafe {
+        let wn = wide(path);
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wn.as_ptr()), None).ok()?;
+        let f: IShellItemImageFactory = item.cast().ok()?;
+        let bmp = f.GetImage(SIZE { cx: size as i32, cy: size as i32 }, SIIGBF_BIGGERSIZEOK).ok()?;
+        let img = hbitmap_to_image(bmp);
+        let _ = DeleteObject(bmp.into());
+        img
+    }
+}
+
 /// Icon of an exe or any file by path, through the shell.
 pub fn file_icon(path: &str, size: u32) -> Option<Image> {
     shell_icon(path, size)

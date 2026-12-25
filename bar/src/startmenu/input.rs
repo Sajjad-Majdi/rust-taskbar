@@ -402,7 +402,7 @@ impl Menu {
         if self.view == View::All && self.cat.is_some() {
             return self.close_cat();
         }
-        if self.view != View::Home {
+        if self.view != View::Home && !self.seek {
             return self.go(View::Home, false, None);
         }
         self.close();
@@ -488,7 +488,9 @@ impl Menu {
                 return true;
             }
             0x20 if empty && !ctrl => {
-                self.close();
+                if !self.seek {
+                    self.close();
+                }
                 return true;
             }
             VK_RETURN => {
@@ -498,12 +500,16 @@ impl Menu {
                     self.press_look(&k, true);
                     let k2 = k.clone();
                     self.later(0.09, move |m| m.press_look(&k2, false));
-                    self.act(&k);
+                    if matches!(k, Key::Res(_)) { self.use_row_as(&k, ctrl, shift) } else { self.act(&k) }
                 }
                 return true;
             }
             VK_TAB => {
                 self.last_key = true;
+                if self.view == View::Res {
+                    self.next_kind(shift);
+                    return true;
+                }
                 self.tab(shift);
                 return true;
             }
@@ -557,9 +563,20 @@ impl Menu {
         }
         if vk == VK_BACK && empty {
             self.last_key = true;
-            if self.group.is_some() || self.view != View::Home {
+            if self.group.is_some() || self.view != View::Home && !self.seek {
                 self.back();
             }
+            return true;
+        }
+        if self.view == View::Res && matches!(vk, VK_HOME | VK_END | VK_PRIOR | VK_NEXT) && !shift && self.res_len() > 0 {
+            self.last_key = true;
+            let (now, page) = (self.res_now().unwrap_or(0), self.res_page());
+            self.choose_at(match vk {
+                VK_HOME => 0,
+                VK_END => usize::MAX,
+                VK_PRIOR => now.saturating_sub(page),
+                _ => now + page,
+            });
             return true;
         }
         if matches!(vk, VK_HOME | VK_END) && on_key && self.view != View::Res {
@@ -598,13 +615,15 @@ impl Menu {
                     self.walk(0, dy);
                     return true;
                 }
-                let at = self.cur.as_ref().and_then(|c| self.found().iter().position(|f| f == c)).map(|i| i as i32).unwrap_or(-1) + dy;
-                if at >= self.found().len() as i32 {
-                    if let Some(i) = self.item(&Key::AllBtn) {
-                        self.key_to(&i);
+                match self.res_now() {
+                    None => self.choose_at(0),
+                    Some(at) if dy < 0 => self.choose_at(at.saturating_sub(1)),
+                    Some(at) if at + 1 >= self.res_len() => {
+                        if let Some(i) = self.item(&Key::AllBtn) {
+                            self.key_to(&i);
+                        }
                     }
-                } else if let Some(i) = self.found().get(at.max(0) as usize).cloned().and_then(|k| self.item(&k)) {
-                    self.key_to(&i);
+                    Some(at) => self.choose_at(at + 1),
                 }
                 return true;
             }

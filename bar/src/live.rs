@@ -2647,7 +2647,8 @@ impl App {
     fn activate_bar_hit(&mut self, i: usize, hit: Hit) {
         self.unfocus_bar();
         match hit {
-            Hit::Start | Hit::Search => self.toggle_menu(i, true),
+            Hit::Start => self.toggle_menu(i, true),
+            Hit::Search => self.search_menu(i, true),
             Hit::Dock(d) => self.activate_item(i, d, false),
             Hit::DockOverflow => self.open_panel(PanelKind::DockOverflow, i),
             Hit::Quick => self.open_panel(PanelKind::Quick, i),
@@ -5347,7 +5348,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 crate::startmenu::close();
             }
             match hit {
-                Hit::Start | Hit::Search => a.toggle_menu(i, false),
+                Hit::Start => a.toggle_menu(i, false),
+                Hit::Search => a.search_menu(i, false),
                 Hit::Dock(d) => {
                     let page_open = a.panel.as_ref().is_some_and(|p| !matches!(p.kind, PanelKind::Preview(_)));
                     a.close_panel();

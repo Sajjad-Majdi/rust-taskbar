@@ -32,7 +32,7 @@ const T_STEP: usize = 2;
 const T_WATCH: usize = 3;
 
 type Acts = Rc<dyn Fn(Act)>;
-type Files = Rc<dyn Fn(u64, &str)>;
+type Files = Rc<dyn Fn(rtbcore::startmenu::files::Ask)>;
 type Tells = Rc<dyn Fn(Tell)>;
 
 #[derive(Clone)]
@@ -67,6 +67,10 @@ pub struct Setup {
 
 fn host() -> Option<Host> {
     HOST.with(|h| h.borrow().clone())
+}
+
+pub fn view() -> Option<HWND> {
+    host().map(|h| h.view)
 }
 
 /// Works on the menu; what it asks for outside of itself is done after it has let go.
@@ -119,7 +123,7 @@ fn outside(o: Out) {
                 }
                 (h.act)(a)
             }
-            Out::Files(n, t) => (h.files)(n, &t),
+            Out::Files(a) => (h.files)(a),
             Out::Tell(t) => (h.tell)(t),
             Out::Show => {
                 let Some(p) = read(|m| m.place) else { return };

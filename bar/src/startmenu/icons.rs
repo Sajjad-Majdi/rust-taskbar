@@ -309,7 +309,11 @@ impl Icons {
         let (out, got) = channel();
         let _ = std::thread::Builder::new().name("start-icons".into()).spawn(move || {
             let _c = rtbcore::util::Com::init();
-            while let Ok((id, px)) = todo.recv() {
+            let mut wait: Vec<(String, u32)> = vec![];
+            loop {
+                // what was asked for last is on the screen now
+                wait.extend(todo.try_iter());
+                let Some((id, px)) = wait.pop().or_else(|| todo.recv().ok()) else { break };
                 let img = load(&id, px).map(|i| exact(i, px));
                 if out.send((id, px, img)).is_err() {
                     break;
@@ -392,6 +396,15 @@ impl Icons {
         for a in again {
             self.waiting.set(self.waiting.get() + 1);
             let _ = self.ask.send(a);
+        }
+    }
+    /// The small pictures of files are many: only some hundred are kept.
+    pub fn forget_files(&self) {
+        let mut m = self.map.borrow_mut();
+        let own = |w: &Pict| matches!(w, Pict::App(id) if id.starts_with("file:"));
+        if m.keys().filter(|k| own(&k.0)).count() > 400 {
+            m.retain(|k, _| !own(&k.0));
+            self.colors.borrow_mut().retain(|id, _| !id.starts_with("file:"));
         }
     }
     /// Forget pictures nobody shows any more (a new scale).

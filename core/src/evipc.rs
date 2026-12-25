@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 const QUERY2W: usize = 18;
-const REPLY_ID: u32 = 0x5254_4231; // "RTB1"
+const REPLY_ID: u32 = 0x5254_0000; // "RT", then the number of the question
 
 pub const REQ_NAME: u32 = 0x1;
 pub const REQ_PATH: u32 = 0x2;
@@ -53,13 +53,15 @@ pub struct Reply {
 thread_local! {
     static GOT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     static WND: RefCell<isize> = const { RefCell::new(0) };
+    /// the number of the question that is open: an answer to an older one is thrown away
+    static ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(REPLY_ID) };
 }
 
 unsafe extern "system" fn reply_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_COPYDATA {
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
-            if cds.dwData == REPLY_ID as usize && !cds.lpData.is_null() {
+            if cds.dwData == ASKED.get() as usize && !cds.lpData.is_null() {
                 let b = std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize).to_vec();
                 GOT.with(|g| *g.borrow_mut() = Some(b));
                 return LRESULT(1);
@@ -84,6 +86,20 @@ fn reply_window() -> Option<HWND> {
     }
 }
 
+/// Has Everything read its index (it is asked on this desktop only; elsewhere it counts as ready)?
+pub fn loaded() -> bool {
+    unsafe {
+        match FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), PCWSTR::null()) {
+            // EVERYTHING_WM_IPC, EVERYTHING_IPC_IS_DB_LOADED
+            Ok(h) => {
+                let mut r = 0usize;
+                SendMessageTimeoutW(h, WM_USER, WPARAM(401), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut r)).0 != 0 && r != 0
+            }
+            Err(_) => on_default_desktop(),
+        }
+    }
+}
+
 /// Is Everything running (its IPC window exists on this desktop, or on the Default desktop)?
 pub fn available() -> bool {
     let here = unsafe { FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), PCWSTR::null()).is_ok() };
@@ -92,7 +108,7 @@ pub fn available() -> bool {
 
 /// Window messages cannot cross desktops. On another desktop (a hidden test desktop, a kiosk desktop) Everything's
 /// window lives on WinSta0\Default: there a windowless `rtb ev-raw` (next to this exe) asks for us.
-fn on_default_desktop() -> bool {
+pub(crate) fn on_default_desktop() -> bool {
     use windows::Win32::System::StationsAndDesktops::*;
     unsafe {
         let Ok(me) = GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId()) else { return false };
@@ -112,7 +128,7 @@ fn relay_exe() -> Option<std::path::PathBuf> {
 }
 
 /// Run `rtb ev-raw` on the Default desktop (CREATE_NO_WINDOW, nothing is shown) and read its reply bytes.
-fn relay(search: &str, max: u32, request: u32, sort: u32, match_path: bool, timeout: Duration) -> Res<Reply> {
+fn relay(search: &str, from: u32, max: u32, request: u32, sort: u32, match_path: bool, timeout: Duration) -> Res<Reply> {
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::Win32::Storage::FileSystem::ReadFile;
     use windows::Win32::System::Pipes::CreatePipe;
@@ -125,7 +141,7 @@ fn relay(search: &str, max: u32, request: u32, sort: u32, match_path: bool, time
         CreatePipe(&mut rd, &mut wr, Some(&sa), 1 << 20).map_err(|e| e.message())?;
         let _ = SetHandleInformation(rd, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0));
         let q: String = search.encode_utf16().map(|u| format!("{u:04x}")).collect();
-        let cmd = format!("\"{}\" ev-raw {q} {max} {request} {sort} {}", exe.display(), match_path as u8);
+        let cmd = format!("\"{}\" ev-raw {q} {max} {request} {sort} {} {from}", exe.display(), match_path as u8);
         let mut cw: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
         let mut desk = wide(r"WinSta0\Default");
         let si = STARTUPINFOW {
@@ -169,22 +185,27 @@ fn relay(search: &str, max: u32, request: u32, sort: u32, match_path: bool, time
 }
 
 /// For `rtb ev-raw`: the raw QUERY2 reply bytes (the relay above parses them).
-pub fn query_raw(search: &str, max: u32, request: u32, sort: u32, match_path: bool, timeout: Duration) -> Res<Vec<u8>> {
-    raw(search, max, request, sort, match_path, timeout)
+pub fn query_raw(search: &str, from: u32, max: u32, request: u32, sort: u32, match_path: bool, timeout: Duration) -> Res<Vec<u8>> {
+    raw(search, from, max, request, sort, match_path, timeout)
 }
 
 /// Run one query. `search` uses Everything syntax. `request` = REQ_* flags (name, path, size, modified and
 /// attributes are parsed). Errors when Everything is not running or does not answer within `timeout`.
 pub fn query(search: &str, max: u32, request: u32, sort: u32, match_path: bool, timeout: Duration) -> Res<Reply> {
+    query_from(search, 0, max, request, sort, match_path, timeout)
+}
+
+/// The same from result number `from` on (a long list in parts).
+pub fn query_from(search: &str, from: u32, max: u32, request: u32, sort: u32, match_path: bool, timeout: Duration) -> Res<Reply> {
     let here = unsafe { FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), PCWSTR::null()).is_ok() };
     if !here {
         if on_default_desktop() {
-            return relay(search, max, request, sort, match_path, timeout);
+            return relay(search, from, max, request, sort, match_path, timeout);
         }
         return Err("Everything is not running".into());
     }
     let t0 = Instant::now();
-    let data = raw(search, max, request, sort, match_path, timeout)?;
+    let data = raw(search, from, max, request, sort, match_path, timeout)?;
     let mut r = parse(&data).ok_or("bad reply from Everything")?;
     r.ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(r)
@@ -202,7 +223,7 @@ pub fn size_sum(search: &str, max: u32, timeout: Duration) -> Res<Option<(u32, u
         }
         return Ok(Some((r.total, r.items.iter().map(|i| i.size.unwrap_or(0)).sum())));
     }
-    let b = raw(search, max, REQ_SIZE, 0, false, timeout)?;
+    let b = raw(search, 0, max, REQ_SIZE, 0, false, timeout)?;
     let (Some(total), Some(num), Some(req)) = (u32_at(&b, 0), u32_at(&b, 4), u32_at(&b, 12)) else { return Err("bad reply from Everything".into()) };
     if req & REQ_SIZE == 0 || total > num {
         return Ok(None);
@@ -218,15 +239,17 @@ pub fn size_sum(search: &str, max: u32, timeout: Duration) -> Res<Option<(u32, u
     Ok(Some((total, sum)))
 }
 
-fn raw(search: &str, max: u32, request: u32, sort: u32, match_path: bool, timeout: Duration) -> Res<Vec<u8>> {
+fn raw(search: &str, from: u32, max: u32, request: u32, sort: u32, match_path: bool, timeout: Duration) -> Res<Vec<u8>> {
     let t0 = Instant::now();
     unsafe {
         let ev = FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), PCWSTR::null()).map_err(|_| "Everything is not running".to_string())?;
         let me = reply_window().ok_or("cannot create the reply window")?;
         GOT.with(|g| *g.borrow_mut() = None);
+        let no = REPLY_ID | (ASKED.get().wrapping_add(1) & 0xffff);
+        ASKED.set(no);
         let ws = wide(search);
         let mut buf: Vec<u8> = Vec::with_capacity(28 + ws.len() * 2);
-        for v in [me.0 as usize as u32, REPLY_ID, if match_path { 4 } else { 0 }, 0, max, request, sort] {
+        for v in [me.0 as usize as u32, no, if match_path { 4 } else { 0 }, from, max, request, sort] {
             buf.extend_from_slice(&v.to_le_bytes());
         }
         for c in &ws {

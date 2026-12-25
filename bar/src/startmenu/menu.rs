@@ -1,17 +1,20 @@
 //! What the menu knows and does: which page is open, what the mouse and the keyboard stand on, what a click, a key, a
 //! line of a small menu does. The page's own code (index.html) is the measure for every rule here.
-use super::icons::{Icon, Icons, Load, Pict, sheet_of};
+use super::icons::{Icon, Icons, Load, Pict};
 use super::look::{Sz, Ton};
 use super::pages::*;
 use super::parts::*;
 use super::popup::*;
+use super::respage::{self, ResFace, ResView, file_pict};
 use super::scene::*;
 use rtbcore::startmenu::favs;
 use rtbcore::startmenu::find::find;
 use super::when;
 use super::{Look, Place, Tell};
 use crate::gfx::{C, Dev, R};
-use rtbcore::startmenu::find::{FileHit, Kind, Row};
+use rtbcore::startmenu::files::{Ask, PART, Part};
+use rtbcore::startmenu::find::{self, FileHit, KINDS, Kind, Row, typed_kind};
+use rtbcore::winlist::WinInfo;
 use rtbcore::startmenu::{Act, CATS, Cat, Ctl, Fav, News, Recent, RecentKind, Snapshot};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -57,6 +60,10 @@ pub enum Key {
     Det(String),
     Set(&'static str),
     Res(String),
+    /// a filter of the search
+    Chip(usize),
+    /// the web search beside the filters
+    Web,
     Letter(usize),
     AllBtn,
     Gear,
@@ -106,7 +113,7 @@ pub enum By {
 #[derive(Debug)]
 pub enum Out {
     Act(Act),
-    Files(u64, String),
+    Files(Ask),
     Tell(Tell),
     Show,
     /// clicks and keys go to other windows again
@@ -147,6 +154,18 @@ pub struct Undo {
     moved: Option<(String, Cat, bool)>,
     which: u8,
     no: u64,
+}
+
+/// The files of a search, as far as they are here.
+#[derive(Default)]
+struct Files {
+    no: u64,
+    rows: std::collections::HashMap<usize, FileHit>,
+    asked: std::collections::HashSet<usize>,
+    total: usize,
+    done: bool,
+    fit: u8,
+    note: &'static str,
 }
 
 struct Fly {
@@ -204,11 +223,24 @@ pub struct Menu {
     pub hover_edge: Option<(u32, Option<bool>)>,
     // search
     search: u64,
-    files: Option<Vec<FileHit>>,
-    files_for: u64,
+    /// the magnifier opened it: the search page is its first page
+    pub seek: bool,
+    /// the chosen filter
+    pub kind: Kind,
+    files: Files,
     is_late: bool,
-    more: Vec<Kind>,
-    found: Vec<Key>,
+    /// the open windows, as they were when the menu opened
+    wins: Vec<WinInfo>,
+    /// what stands above and under the files
+    head: Vec<ResFace>,
+    tail: Vec<ResFace>,
+    /// the first file stands as the best hit among the others
+    lead: bool,
+    /// the letters of the text files are marked by
+    said: String,
+    turned_key: Instant,
+    /// this row is to be chosen as soon as it is there
+    want: Option<usize>,
     pow: bool,
     /// the small menu belongs to the text field
     pop_text: bool,
@@ -302,11 +334,17 @@ impl Menu {
             mouse: (-1.0, -1.0),
             hover_edge: None,
             search: 0,
-            files: None,
-            files_for: 0,
+            seek: false,
+            kind: Kind::All,
+            files: Files::default(),
             is_late: false,
-            more: vec![],
-            found: vec![],
+            wins: vec![],
+            head: vec![],
+            tail: vec![],
+            lead: false,
+            said: String::new(),
+            turned_key: Instant::now(),
+            want: None,
             pow: false,
             pop_text: false,
             pop_for: None,
@@ -455,19 +493,7 @@ impl Menu {
                     self.after_change();
                 }
             }
-            News::Files { search, files } => {
-                if search != self.search {
-                    return;
-                }
-                self.files = Some(files);
-                self.files_for = search;
-                let cx = self.cx.clone();
-                self.s.search.busy(&cx, false);
-                if self.open && self.view == View::Res {
-                    self.results();
-                    self.keep_first();
-                }
-            }
+            News::Files(p) => self.files_came(p),
             News::Failed { act, why } => {
                 if let Act::OpenFile(p) = &act {
                     let key = format!("f:{p}");
@@ -714,6 +740,28 @@ impl Menu {
     // ---- open and close
 
     pub fn open(&mut self, at: Place, key: bool) {
+        self.come(at, key, false);
+    }
+    pub fn open_search(&mut self, at: Place, key: bool) {
+        self.come(at, key, true);
+    }
+    /// It is open: the search page takes the place of what is there.
+    pub fn go_seek(&mut self) {
+        if !self.open || self.seek {
+            return;
+        }
+        self.seek = true;
+        self.go_res();
+    }
+    fn go_res(&mut self) {
+        if self.group.is_some() {
+            self.close_group();
+        }
+        self.under = View::Home;
+        self.set_view(View::Res);
+        self.typed();
+    }
+    fn come(&mut self, at: Place, key: bool, seek: bool) {
         if self.open {
             return;
         }
@@ -734,6 +782,15 @@ impl Menu {
             self.read_times();
         }
         self.open = true;
+        self.wins = rtbcore::winlist::windows();
+        self.seek = seek;
+        if seek {
+            // the page is there from the first frame
+            let m = k.motion.replace(false);
+            self.go_res();
+            self.tidy();
+            k.motion.set(m);
+        }
         self.stand_keep(at, turning);
         k.motion.set(self.look.motion);
         self.last_key = key;
@@ -806,7 +863,9 @@ impl Menu {
         self.s.search.edit.set(&cx, "");
         self.s.search.busy(&cx, false);
         self.search += 1;
-        self.files = None;
+        (self.seek, self.kind, self.want) = (false, Kind::All, None);
+        self.files = Files::default();
+        self.cx.ic.forget_files();
         if self.group.take().is_some() {
             self.s.home.opened(&cx, false, None);
         }
@@ -923,6 +982,7 @@ impl Menu {
     }
 
     pub fn go(&mut self, v: View, choose: bool, az: Option<bool>) {
+        self.seek = false;
         self.clear_q();
         if self.group.is_some() {
             self.close_group();
@@ -1124,7 +1184,10 @@ impl Menu {
             List::All => (&self.s.all.list, page(z.bw)),
             List::Det => (&self.s.all.det, page(z.bw)),
             List::Rec => (&self.s.rec.list, page(z.bw)),
-            List::Res => (&self.s.res.list, R::new(z.bx, z.by, z.bw, z.bh)),
+            List::Res => {
+                let d = z.p(respage::HEAD);
+                (&self.s.res.list, R::new(z.bx, z.by + d, z.bw, z.bh - d))
+            }
         }
     }
     pub fn scroll_mut(&mut self, l: List) -> &mut Scroll {
@@ -1272,6 +1335,16 @@ impl Menu {
                 for r in &s.res.rows {
                     add(Key::Res(r.key.clone()), R::new(ox, oy + r.y, z.bw, r.h), Some(List::Res), 16, 9, 7);
                 }
+                for r in &s.res.files {
+                    add(Key::Res(r.key.clone()), R::new(ox, oy + r.y, z.bw, s.res.fh), Some(List::Res), 16, 9, 7);
+                }
+                for (i, r) in s.res.chips.rects().into_iter().enumerate() {
+                    add(Key::Chip(i), R::new(z.bx + r.x, z.by + r.y, r.w, r.h), None, 20, 11, 99);
+                }
+                if !s.search.edit.text().trim().is_empty() {
+                    let c = &s.res.chips.web;
+                    add(Key::Web, R::new(z.bx + c.x, z.by + c.y, c.side, c.side), None, 21, 11, 99);
+                }
             }
         }
         let f = &s.foot;
@@ -1319,10 +1392,10 @@ impl Menu {
             let folder = matches!(r.r.kind, RecentKind::File { folder: true, .. });
             return Some(file_color(&r.r.name, folder));
         }
-        if let Key::Res(_) = k
-            && let Some(Row::File { hit, .. }) = self.res_row(k).map(|r| &r.row)
-        {
-            return Some(file_color(&hit.name, hit.folder));
+        match self.res_row(k) {
+            Some(Row::File { hit, .. }) => return Some(file_color(&hit.name, hit.folder)),
+            Some(Row::Window { hwnd, .. }) => return self.cx.ic.color(&self.window_pict(hwnd)),
+            _ => {}
         }
         None
     }
@@ -1486,6 +1559,8 @@ impl Menu {
                     r.hover(&cx, on, w);
                 }
             }
+            Key::Chip(i) => s.res.chips.hover(&cx, *i, on),
+            Key::Web => s.res.chips.web.icon.ink(if on { cx.t.tx } else { cx.t.tx2 }, 150.0),
             Key::Letter(i) => s.foot.touch_letter(&cx, on.then_some(*i)),
             Key::Gear => {
                 s.foot.gear.icon.turn(if on { 60.0 } else { 0.0 }, bez(350.0, 0.3, 1.5, 0.5, 1.0));
@@ -1543,7 +1618,11 @@ impl Menu {
                     }
                 }
             }
-            Key::Res(r) => s.res.rows.iter_mut().filter(|x| x.key == *r).for_each(|r| r.press(&cx, on)),
+            Key::Res(r) => {
+                s.res.rows.iter_mut().filter(|x| x.key == *r).for_each(|r| r.press(&cx, on));
+                s.res.files.iter_mut().filter(|x| x.key == *r).for_each(|r| r.press(&cx, on));
+            }
+            Key::Web => s.res.chips.web.press(&cx, on),
             Key::AllBtn => s.foot.allb.press(&cx, on),
             Key::Gear => s.foot.gear.press(&cx, on),
             Key::Power => s.foot.power.press(&cx, on),
@@ -1607,14 +1686,18 @@ impl Menu {
             Key::RecAll(r) => s.rec.rows.iter().find(|x| x.key == *r).filter(|r| r.cut()).map(|r| r.name().to_string()),
             Key::App(id) => s.all.rows.iter().find(|x| x.id == *id).filter(|r| r.name.cut).map(|r| r.full().to_string()),
             Key::Det(id) => s.all.drows.iter().find(|x| x.id == *id).filter(|r| r.name.cut).map(|r| r.full().to_string()),
-            Key::Res(r) => s.res.rows.iter().find(|x| x.key == *r).filter(|r| r.cut()).map(|r| r.full.clone()),
+            Key::Web => Some("Search the web".into()),
+            Key::Res(r) => match s.res.files.iter().find(|x| x.key == *r) {
+                Some(f) => f.cut().then(|| f.hit.path.clone()),
+                None => s.res.rows.iter().find(|x| x.key == *r).filter(|r| r.cut()).map(|r| r.full.clone()),
+            },
             _ => None,
         }
     }
     fn tip_soon(&mut self, k: &Key) {
         let Some(words) = self.tip_words(k) else { return };
         let k = k.clone();
-        let wait = if matches!(k, Key::Gear | Key::Power | Key::Add) { 0.26 } else { 0.48 };
+        let wait = if matches!(k, Key::Gear | Key::Power | Key::Add | Key::Web) { 0.26 } else { 0.48 };
         self.count += 1;
         self.later(wait, move |m| {
             if m.cur.as_ref() != Some(&k) || m.hold.is_some() || m.pop.open || !m.open || m.tip.on {
@@ -1667,6 +1750,12 @@ impl Menu {
             }
             Key::Set(id) => self.use_set(id),
             Key::Res(_) => self.use_row(k),
+            Key::Chip(i) => self.pick_kind(KINDS[*i].0),
+            Key::Web => {
+                let q = typed_kind(self.s.search.edit.text()).1;
+                self.out.push(Out::Act(Act::Web(q)));
+                self.close();
+            }
             Key::Letter(i) => self.jump(*i),
             Key::AllBtn => {
                 if self.view == View::All && self.cat.is_none() && !self.choose {
@@ -1749,7 +1838,10 @@ impl Menu {
             Key::RecAll(r) => of(s.rec.rows.iter().find(|x| x.key == *r)?.icon(), 0.0, 0.0),
             Key::App(id) => of(s.all.rows.iter().find(|x| x.id == *id)?.icon(), 0.0, 0.0),
             Key::Det(id) => of(s.all.drows.iter().find(|x| x.id == *id)?.icon(), 0.0, 0.0),
-            Key::Res(r) => of(&s.res.rows.iter().find(|x| x.key == *r)?.icon, 0.0, 0.0),
+            Key::Res(r) => match s.res.files.iter().find(|x| x.key == *r) {
+                Some(f) => of(&f.icon, 0.0, 0.0),
+                None => of(&s.res.rows.iter().find(|x| x.key == *r)?.icon, 0.0, 0.0),
+            },
             _ => None,
         }
     }
@@ -1793,6 +1885,9 @@ impl Menu {
         }
         for r in self.s.res.rows.iter_mut().filter(|r| r.key == key) {
             r.missing(&cx, "Moved or deleted", w);
+        }
+        for r in self.s.res.files.iter_mut().filter(|r| r.key == key) {
+            r.missing(&cx, "Moved or deleted");
         }
     }
     pub fn drop_recent(&mut self, key: &str) {
@@ -1975,37 +2070,22 @@ impl Menu {
             self.group = None;
             self.s.home.opened(&cx, false, None);
         }
-        self.search += 1;
-        self.more.clear();
-        self.is_late = false;
-        if !t.trim().is_empty() {
-            let no = self.search;
-            self.out.push(Out::Files(no, t));
-            self.later(0.12, move |m| {
-                // nobody waits for files without knowing it
-                if m.search == no && m.files_for != no && m.open && m.view == View::Res {
-                    m.is_late = true;
-                    let cx = m.cx.clone();
-                    m.s.search.busy(&cx, true);
-                }
-            });
-            self.later(4.0, move |m| {
-                if m.search == no && m.files_for != no {
-                    let cx = m.cx.clone();
-                    m.s.search.busy(&cx, false);
-                }
-            });
+        let has = !t.trim().is_empty();
+        if has || self.seek {
             if self.view != View::Res {
                 self.under = self.view;
                 self.set_view(View::Res);
             }
-            self.results();
+            self.look_for();
             self.s.res.list.to(&cx.k, 0.0, How::Now);
-            let f = self.found.first().cloned();
+            self.show_files(false);
+            let f = self.first_found().filter(|_| has);
             self.set_cur(f, By::Auto);
         } else {
+            self.search += 1;
             self.s.search.busy(&cx, false);
-            self.files = None;
+            self.files = Files::default();
+            self.kind = Kind::All;
             if self.view == View::Res {
                 let u = self.under;
                 self.set_view(u);
@@ -2014,86 +2094,356 @@ impl Menu {
         }
         self.sync();
     }
-    /// The files came: the row Enter opens stays the same one.
+    /// The filter in use: a typed one (":file") goes before the chosen one; and the text without it.
+    fn looks_for(&self) -> (Kind, String) {
+        let (k, t) = typed_kind(self.s.search.edit.text());
+        (k.unwrap_or(self.kind), t)
+    }
+    /// Another filter.
+    pub fn pick_kind(&mut self, k: Kind) {
+        let cx = self.cx.clone();
+        // (a typed filter would hold it back: it goes)
+        let (typed, rest) = typed_kind(self.s.search.edit.text());
+        if typed.is_some() {
+            self.s.search.edit.set(&cx, &rest);
+        }
+        self.kind = k;
+        self.turned = Instant::now();
+        let chip = matches!(self.cur, Some(Key::Chip(_)));
+        self.look_for();
+        self.s.res.list.to(&cx.k, 0.0, How::Now);
+        self.show_files(false);
+        if !chip {
+            let f = self.first_found();
+            self.set_cur(f, By::Auto);
+        }
+        self.sync();
+    }
+    pub fn next_kind(&mut self, back: bool) {
+        let now = self.looks_for().0;
+        let i = KINDS.iter().position(|k| k.0 == now).unwrap_or(0) + if back { KINDS.len() - 1 } else { 1 };
+        self.set_cur(None, By::None);
+        self.pick_kind(KINDS[i % KINDS.len()].0);
+    }
+    /// A new search: what is in memory at once, the files as they come.
+    fn look_for(&mut self) {
+        let (kind, text) = self.looks_for();
+        self.search += 1;
+        self.turned_key = Instant::now();
+        self.is_late = false;
+        self.want = None;
+        let no = self.search;
+        if !kind.files() {
+            self.files = Files { no, done: true, ..Files::default() };
+            let cx = self.cx.clone();
+            self.s.search.busy(&cx, false);
+            return self.results();
+        }
+        let used = self.data.recent.iter().filter_map(|r| match &r.kind {
+            RecentKind::File { path, folder } if path.as_bytes().get(1) == Some(&b':') => Some(FileHit { path: path.clone(), name: r.name.clone(), folder: *folder, size: None, when: r.when }),
+            _ => None,
+        });
+        self.out.push(Out::Files(Ask { no, text, kind, from: 0, used: used.take(60).collect() }));
+        self.later(0.12, move |m| {
+            // nobody waits for files without knowing it
+            if m.search == no && m.files.no != no && m.open && m.view == View::Res {
+                m.is_late = true;
+                // what is seen of the text before is not of this one
+                m.files = Files::default();
+                m.results();
+                let cx = m.cx.clone();
+                m.s.search.busy(&cx, true);
+            }
+        });
+        self.later(4.0, move |m| {
+            if m.search == no && !m.files.done {
+                let cx = m.cx.clone();
+                m.s.search.busy(&cx, false);
+            }
+        });
+        self.results();
+    }
+    /// A part of the files.
+    fn files_came(&mut self, p: Part) {
+        if p.no != self.search {
+            return;
+        }
+        let cx = self.cx.clone();
+        let first = p.from == 0;
+        if self.files.no != p.no || first {
+            self.files = Files { no: p.no, fit: p.fit, ..Files::default() };
+            if std::env::var_os("RTB_TRACE_OPEN").is_some() {
+                rtbcore::taskbar::log(&format!("start menu: first files {:.1} ms after the key", self.turned_key.elapsed().as_secs_f32() * 1000.0));
+            }
+        }
+        let new = self.files.total != p.total || self.files.done != p.done || self.files.note != p.note || first;
+        for i in (0..p.hits.len().max(1)).step_by(PART) {
+            self.files.asked.remove(&((p.from + i) / PART));
+        }
+        for (i, h) in p.hits.into_iter().enumerate() {
+            self.files.rows.insert(p.from + i, h);
+        }
+        (self.files.total, self.files.done, self.files.note) = (p.total, p.done, p.note);
+        self.s.search.busy(&cx, false);
+        if !self.open || self.view != View::Res {
+            return;
+        }
+        if new {
+            self.results();
+            self.keep_first();
+        } else {
+            self.show_files(true);
+        }
+        if let Some(i) = self.want.take() {
+            self.choose_at(i);
+        }
+    }
+    /// The files came: the row Enter opens stays the same one, unless nothing better stood there.
     fn keep_first(&mut self) {
-        if self.by == By::Auto || self.cur.is_none() {
-            let f = self.found.first().cloned();
+        if self.want.is_some() || self.s.search.edit.text().trim().is_empty() {
+            self.after_change();
+        } else if self.by == By::Auto || self.cur.is_none() {
+            let f = self.first_found();
             self.set_cur(f, By::Auto);
         } else {
             self.after_change();
         }
     }
-    fn res_row(&self, k: &Key) -> Option<&ResRow> {
+    /// What a row of the results is.
+    fn res_row(&self, k: &Key) -> Option<Row> {
         let Key::Res(r) = k else { return None };
-        self.s.res.rows.iter().find(|x| x.key == *r)
+        if let Some(x) = self.s.res.files.iter().find(|x| x.key == *r) {
+            return Some(Row::File { hit: x.hit.clone(), marks: vec![] });
+        }
+        self.s.res.rows.iter().find(|x| x.key == *r).map(|x| x.row.clone())
+    }
+    /// The picture of an open window's app.
+    fn window_pict(&self, h: isize) -> String {
+        let Some(w) = self.wins.iter().find(|w| w.hwnd == h) else { return String::new() };
+        let app = self.data.apps.iter().find(|a| a.app.id.eq_ignore_ascii_case(&w.aumid) && !w.aumid.is_empty() || a.app.path.eq_ignore_ascii_case(&w.exe) && !w.exe.is_empty());
+        app.map(|a| a.app.id.clone()).unwrap_or_else(|| format!("{}{}", rtbcore::apps::PATH, w.exe))
+    }
+    fn face(&self, r: &Row, gap: bool, now: u64, off: i64) -> ResFace {
+        let d = &self.data;
+        let face = |key: String, pict: Pict, words: String, marks: &[usize]| ResFace { key, row: r.clone(), pict, words, marks: marks.to_vec(), sub: None, hint: None, ctl: None, gap };
+        match r {
+            Row::Sum { shown, .. } => ResFace { hint: Some(("Copy", "ret")), ..face("calc".into(), Pict::Sign("sum"), shown.clone(), &[]) },
+            Row::Day { title, sub } => ResFace { sub: Some(sub.clone()), hint: Some(("Calendar", "ret")), ..face("day".into(), Pict::Sign("clock"), title.clone(), &[]) },
+            Row::App { id, marks } => ResFace { hint: Some(("Open", "ret")), ..face(format!("a:{id}"), Pict::App(id.clone()), name_of(d, id), marks) },
+            Row::Set { id, marks } => {
+                let s = d.sets.iter().find(|s| s.id == *id);
+                let ctl = s.map(|s| s.ctl);
+                let hint = match ctl {
+                    Some(Ctl::Page) => Some(("Open", "ret")),
+                    Some(Ctl::Power) => Some(("Enter", "ret")),
+                    _ => None,
+                };
+                let ctl = ctl.filter(|c| matches!(c, Ctl::Switch(_) | Ctl::Slider(_)));
+                let sub = if ctl.is_some() || s.is_some_and(|s| s.ctl == Ctl::Power) { None } else { Some("Settings".to_string()) };
+                ResFace { hint, ctl, sub, ..face(format!("s:{id}"), Pict::Sign(set_sign(id)), s.map(|s| s.name).unwrap_or("").into(), marks) }
+            }
+            Row::Page { id, title, marks } => {
+                let ctl = rtbcore::setcat::toggle_state(id).map(Ctl::Switch);
+                let sub = if id.starts_with("run:") { "Windows tool".to_string() } else { format!("Settings, {}", rtbcore::setcat::section(id)) };
+                ResFace { hint: ctl.is_none().then_some(("Open", "ret")), sub: ctl.is_none().then_some(sub), ctl, ..face(format!("t:{id}"), Pict::Sign(page_sign(id)), title.clone(), marks) }
+            }
+            Row::Window { hwnd, title, marks, .. } => ResFace { sub: Some("Open window".into()), hint: Some(("Switch to", "ret")), ..face(format!("w:{hwnd}"), Pict::App(self.window_pict(*hwnd)), title.clone(), marks) },
+            Row::File { hit, marks } => {
+                let w = when::say(hit.when, now, off).0;
+                let dir = hit.dir().to_string();
+                let sub = match (dir.is_empty(), w.is_empty()) {
+                    (_, true) => dir,
+                    (true, _) => w,
+                    _ => format!("{dir}  \u{b7}  {w}"),
+                };
+                ResFace { sub: Some(sub), hint: Some(("Open", "ret")), ..face(format!("f:{}", hit.path), file_pict(hit), hit.name.clone(), marks) }
+            }
+            Row::Web(q) => ResFace { hint: Some(("Search", "ret")), ..face("web".into(), Pict::Sign("globe"), format!("Search the web for \u{201c}\u{2068}{q}\u{2069}\u{201d}"), &[]) },
+        }
     }
     pub fn results(&mut self) {
         let (cx, d) = (self.cx.clone(), self.data.clone());
-        let t = self.s.search.edit.text().to_string();
-        let f = find(&d, &t, self.files.as_deref(), &self.more, self.is_late);
+        let (kind, t) = self.looks_for();
+        let t = t.trim().to_string();
+        let f = find(&d, &self.wins, &t, kind);
         let (now, off) = (when::now(), when::offset());
-        let faces: Vec<ResFace> = f
-            .rows
-            .iter()
-            .map(|(r, gap)| {
-                let face = |key: String, pict: Pict, words: String, marks: &[usize]| ResFace { key, row: r.clone(), pict, words, marks: marks.to_vec(), sub: None, hint: None, ctl: None, gap: *gap };
-                match r {
-                    Row::Sum { shown, .. } => ResFace { hint: Some(("Copy", "ret")), ..face("calc".into(), Pict::Sign("sum"), shown.clone(), &[]) },
-                    Row::App { id, marks } => ResFace { hint: Some(("Open", "ret")), ..face(format!("a:{id}"), Pict::App(id.clone()), name_of(&d, id), marks) },
-                    Row::Set { id, marks } => {
-                        let s = d.sets.iter().find(|s| s.id == *id);
-                        let ctl = s.map(|s| s.ctl);
-                        let hint = match ctl {
-                            Some(Ctl::Page) => Some(("Open", "ret")),
-                            Some(Ctl::Power) => Some(("Enter", "ret")),
-                            _ => None,
-                        };
-                        let ctl = ctl.filter(|c| matches!(c, Ctl::Switch(_) | Ctl::Slider(_)));
-                        ResFace { hint, ctl, ..face(format!("s:{id}"), Pict::Sign(set_sign(id)), s.map(|s| s.name).unwrap_or("").into(), marks) }
-                    }
-                    Row::File { hit, marks } => {
-                        let w = when::say(hit.when, now, off).0;
-                        let sub = match (hit.place.is_empty(), w.is_empty()) {
-                            (_, true) => hit.place.clone(),
-                            (true, _) => w,
-                            _ => format!("{}, {w}", hit.place),
-                        };
-                        ResFace { sub: Some(sub), hint: Some(("Open", "ret")), ..face(format!("f:{}", hit.path), Pict::SheetSq(sheet_of(&hit.name, hit.folder)), hit.name.clone(), marks) }
-                    }
-                    Row::More { kind, n } => {
-                        let w = match kind {
-                            Kind::App => "apps",
-                            Kind::Set => "settings",
-                            Kind::File => "files",
-                        };
-                        ResFace { hint: Some(("Show", "ret")), ..face(format!("more:{kind:?}"), Pict::Sign("plus"), format!("{n} more {w}"), &[]) }
-                    }
-                    Row::Web(q) => ResFace { hint: Some(("Search", "ret")), ..face("web".into(), Pict::Sign("globe"), format!("Search the web for \u{201c}\u{2068}{q}\u{2069}\u{201d}"), &[]) },
-                }
-            })
-            .collect();
-        let _ = self.s.res.fill(&cx, &faces, f.none);
-        self.found = faces.into_iter().map(|f| Key::Res(f.key)).collect();
+        // (until the first files of a new text come, those of the text before stay: nothing blinks)
+        let mine = self.files.no == self.search;
+        let total = if kind.files() { self.files.total.min(respage::MOST) } else { 0 };
+        let mut rows = f.rows;
+        let top = kind == Kind::All && !t.is_empty();
+        // a file whose name begins so goes before an app that only sounds like it
+        self.lead = top && f.weak && total > 0 && !self.is_late && self.files.rows.contains_key(&0) && (rows.is_empty() || mine && self.files.fit <= 1);
+        if self.lead
+            && let Some(h) = self.files.rows.get(&0)
+        {
+            let marks = find::marks(&h.name, &t);
+            if let Some(r) = rows.first_mut() {
+                r.1 = true;
+            }
+            rows.insert(0, (Row::File { hit: h.clone(), marks }, false));
+        }
+        let mut head: Vec<ResFace> = rows.iter().map(|(r, gap)| self.face(r, *gap, now, off)).collect();
+        // (the same key twice would take each other's place)
+        let mut have = std::collections::HashSet::new();
+        head.retain(|f| have.insert(f.key.clone()));
+        self.head = head;
+        self.tail = if t.is_empty() { vec![] } else { vec![self.face(&Row::Web(t.clone()), true, now, off)] };
+        let nothing = self.head.is_empty() && total == 0 && (mine && self.files.done);
+        let files = total - (self.lead as usize).min(total);
+        let words = if !self.files.note.is_empty() && kind.files() {
+            self.files.note
+        } else if files == 0 {
+            ""
+        } else if t.is_empty() {
+            match kind {
+                Kind::All | Kind::File => "Last used",
+                _ => "Changed last",
+            }
+        } else if kind == Kind::All {
+            "Files and folders"
+        } else {
+            ""
+        };
+        let none = nothing.then_some(if t.is_empty() { "Nothing here" } else { "Nothing on this PC matches" });
+        self.said = t;
+        self.s.res.chips.pick(&cx, kind, bez(260.0, 0.2, 1.0, 0.35, 1.0));
+        if mine && self.files.done {
+            let n = f.count + self.files.total;
+            self.s.res.chips.count(&cx, (!self.said.is_empty() || !kind.files() || !matches!(kind, Kind::All | Kind::File)).then_some(n));
+        }
+        self.s.res.chips.web.root.go(&cx.k, P::O, !self.said.is_empty() as u8 as f32, ease(150.0));
+        let v = ResView { head: &self.head, top, files, words, tail: &self.tail, none };
+        let _ = self.s.res.fill(&cx, &v);
+        self.show_files(false);
         self.after_change();
     }
+    /// The rows of the files that are seen now; what is missing of them is asked for. `calm`: the list was scrolled.
+    fn show_files(&mut self, calm: bool) {
+        let cx = self.cx.clone();
+        let (now, off) = (when::now(), when::offset());
+        let skip = self.lead as usize;
+        let keep = match &self.cur {
+            Some(Key::Res(k)) => Some(k.clone()),
+            _ => None,
+        };
+        let (rows, said) = (&self.files.rows, &self.said);
+        let get = |i: usize| rows.get(&(i + skip)).map(|h| (h.clone(), find::marks(&h.name, said), when::say(h.when, now, off).0));
+        let _ = self.s.res.show(&cx, &get, keep.as_deref(), calm);
+        if self.files.no != self.search || self.files.total == 0 {
+            return;
+        }
+        let (a, b) = self.s.res.span();
+        for part in (a + skip) / PART..=(b + skip).max(1).min(self.files.total).saturating_sub(1) / PART {
+            let from = part * PART;
+            let whole = (from..(from + PART).min(self.files.total)).all(|i| self.files.rows.contains_key(&i));
+            if !whole && self.files.done && self.files.asked.insert(part) {
+                self.out.push(Out::Files(Ask { no: self.search, from: from.max(1), ..Ask::default() }));
+            }
+        }
+    }
+
+    // ---- the results by number: above the files, the files, under them
+
+    pub fn res_len(&self) -> usize {
+        self.head.len() + self.s.res.total + self.tail.len()
+    }
+    fn key_at(&self, i: usize) -> Option<Key> {
+        let (h, n) = (self.head.len(), self.s.res.total);
+        Some(Key::Res(if i < h {
+            self.head[i].key.clone()
+        } else if i < h + n {
+            format!("f:{}", self.files.rows.get(&(i - h + self.lead as usize))?.path)
+        } else {
+            self.tail.get(i - h - n)?.key.clone()
+        }))
+    }
+    pub fn number_of(&self, k: &Key) -> Option<usize> {
+        let Key::Res(r) = k else { return None };
+        let (h, n) = (self.head.len(), self.s.res.total);
+        if let Some(i) = self.head.iter().position(|f| f.key == *r) {
+            return Some(i);
+        }
+        if let Some(f) = self.s.res.files.iter().find(|f| f.key == *r) {
+            return Some(h + f.i);
+        }
+        self.tail.iter().position(|f| f.key == *r).map(|i| h + n + i)
+    }
+    /// The light goes to this row, wherever it is; one that is not here yet is waited for.
+    pub fn choose_at(&mut self, i: usize) {
+        let i = i.min(self.res_len().saturating_sub(1));
+        let (h, n) = (self.head.len(), self.s.res.total);
+        let r = &self.s.res;
+        let (y, high) = if i >= h && i < h + n {
+            (r.fy + (i - h) as f32 * r.fh, r.fh)
+        } else {
+            let at = if i < h { i } else { i - n };
+            r.rows.get(at).map(|x| (x.y, x.h)).unwrap_or((0.0, 0.0))
+        };
+        let pad = self.cx.z.p(22.0);
+        let (at, view) = (r.list.y.to, r.list.h);
+        let to = if i == 0 { 0.0 } else if y < at + pad { y - pad } else if y + high > at + view - pad { y + high - view + pad } else { at };
+        if to != at {
+            let cx = self.cx.clone();
+            // a long way: only its last part is seen
+            let how = if (to - at).abs() > 1.5 * view { How::Now } else { bez(170.0, 0.2, 0.9, 0.3, 1.0) };
+            self.s.res.list.to(&cx.k, to, how);
+            self.show_files(true);
+            self.moving();
+        }
+        match self.key_at(i) {
+            Some(k) => {
+                self.want = None;
+                self.set_cur(Some(k), By::Keys);
+            }
+            None => self.want = Some(i),
+        }
+    }
+    /// So many rows are one page.
+    pub fn res_page(&self) -> usize {
+        ((self.s.res.list.h / self.s.res.fh) as usize).max(2) - 1
+    }
+    pub fn res_now(&self) -> Option<usize> {
+        self.want.or_else(|| self.cur.as_ref().and_then(|k| self.number_of(k)))
+    }
+
+    /// (pictures and tests) what the search page holds, in numbers
+    pub fn said_now(&self) -> String {
+        format!("view {:?} kind {:?} head {} files {} rows {} light {:?} scroll {}", self.view, self.looks_for().0, self.head.len(), self.files.total, self.s.res.files.len(), self.res_now(), self.s.res.list.y.to)
+    }
+
     fn use_row(&mut self, k: &Key) {
-        let Some(row) = self.res_row(k).map(|r| r.row.clone()) else { return };
+        self.use_row_as(k, false, false);
+    }
+    /// Enter; with Ctrl the place of the thing, with Shift as administrator.
+    pub fn use_row_as(&mut self, k: &Key, ctrl: bool, shift: bool) {
+        let Some(row) = self.res_row(k) else { return };
         match row {
+            Row::App { id, .. } if ctrl => self.leave(Act::AppFolder(id)),
+            Row::App { id, .. } if shift => self.leave(Act::LaunchAdmin(id)),
             Row::App { id, .. } => self.launch(&id, Some(k)),
+            Row::File { hit, .. } if ctrl => self.leave(Act::ShowFile(hit.path)),
+            Row::File { hit, .. } if shift && runs(&hit.path) => self.leave(Act::OpenFileAdmin(hit.path)),
             Row::File { hit, .. } => self.open_file(&hit.path),
+            Row::Set { id, .. } if ctrl && rtbcore::startmenu::sets::page(id).is_some() => self.leave(Act::Page(id)),
             Row::Set { id, .. } => self.use_set(id),
-            Row::More { kind, .. } => {
-                self.more.push(kind);
-                self.results();
-                let first = self.found.first().cloned();
-                if self.cur.is_none() {
-                    self.set_cur(first, By::Auto);
+            Row::Page { id, .. } => match rtbcore::setcat::toggle_state(id).filter(|_| !ctrl) {
+                Some(on) => {
+                    let key = format!("t:{id}");
+                    let cx = self.cx.clone();
+                    if let Some(n) = self.s.res.rows.iter_mut().find(|r| r.key == key).and_then(|r| r.knob.as_mut()) {
+                        n.set(&cx, Ctl::Switch(!on), 200.0);
+                    }
+                    self.out.push(Out::Act(Act::Tool { id, page: false }));
                 }
-            }
-            Row::Web(q) => {
-                self.out.push(Out::Act(Act::Web(q)));
+                None => self.leave(Act::Tool { id, page: true }),
+            },
+            Row::Window { hwnd, .. } => self.to_window(hwnd),
+            Row::Day { .. } => {
                 self.close();
+                self.out.push(Out::Tell(Tell::Calendar));
             }
+            Row::Web(q) => self.leave(Act::Web(q)),
             Row::Sum { copy, .. } => {
                 self.out.push(Out::Clip(copy));
                 let cx = self.cx.clone();
@@ -2109,6 +2459,10 @@ impl Menu {
                 });
             }
         }
+    }
+    fn to_window(&mut self, h: isize) {
+        self.close();
+        self.out.push(Out::Tell(Tell::Window(h)));
     }
 
     // ---- small menus
@@ -2225,6 +2579,9 @@ impl Menu {
     fn menu_of(&self, k: &Key) -> Option<Vec<Option<Line>>> {
         let file = |p: &str, rec: Option<&str>| {
             let mut v = vec![line("Open", "open", Do::OpenFile(p.into(), rec.unwrap_or("").into())), line("Show in folder", "folder", Do::ShowFile(p.into())), line("Copy path", "copy", Do::CopyPath(p.into()))];
+            if rec.is_none() {
+                v.insert(1, if runs(p) { line("Run as administrator", "shield", Do::AdminFile(p.into())) } else { line("Open with", "apps", Do::OpenWith(p.into())) });
+            }
             if let Some(r) = rec {
                 v.push(None);
                 v.push(line("Remove from this list", "x", Do::DropRecent(r.into())));
@@ -2248,9 +2605,13 @@ impl Menu {
                 RecentKind::App(id) => self.app_menu(id, None, Some(r), false),
                 RecentKind::File { path, .. } => file(path, Some(r)),
             },
-            Key::Res(_) => match &self.res_row(k)?.row {
+            Key::Res(_) => match &self.res_row(k)? {
                 Row::App { id, .. } => self.app_menu(id, None, None, false),
+                Row::File { hit, .. } if hit.folder => vec![line("Open", "open", Do::OpenFile(hit.path.clone(), String::new())), line("Show in folder", "folder", Do::ShowFile(hit.path.clone())), line("Copy path", "copy", Do::CopyPath(hit.path.clone()))],
                 Row::File { hit, .. } => file(&hit.path, None),
+                Row::Window { hwnd, .. } => vec![line("Switch to", "open", Do::Window(*hwnd)), line("Close window", "x", Do::CloseWindow(*hwnd))],
+                Row::Page { id, .. } => vec![line(if rtbcore::setcat::is_toggle(id) { "Open its page" } else { "Open" }, "open", Do::Tool(id))],
+                Row::Set { id, .. } if rtbcore::startmenu::sets::page(id).is_some() => vec![line("Open its page", "open", Do::Page(id))],
                 _ => return None,
             },
             _ => return None,
@@ -2294,6 +2655,16 @@ impl Menu {
             Do::Uninstall(id) => self.leave(Act::Uninstall(id)),
             Do::ShowFile(p) => self.leave(Act::ShowFile(p)),
             Do::CopyPath(p) => self.out.push(Out::Clip(p)),
+            Do::AdminFile(p) => self.leave(Act::OpenFileAdmin(p)),
+            Do::OpenWith(p) => self.leave(Act::OpenWith(p)),
+            Do::Tool(id) => self.leave(Act::Tool { id, page: true }),
+            Do::Page(id) => self.leave(Act::Page(id)),
+            Do::Window(h) => self.to_window(h),
+            Do::CloseWindow(h) => {
+                self.out.push(Out::Act(Act::CloseWindow(h)));
+                self.wins.retain(|w| w.hwnd != h);
+                self.results();
+            }
             Do::OpenFile(p, _) => self.open_file(&p),
             Do::DropRecent(r) => self.drop_recent(&r),
             Do::TakeOut(id) => {
@@ -2425,6 +2796,9 @@ impl Menu {
         let cx = self.cx.clone();
         let y = self.list(l).0.y.to + d;
         self.scroll_mut(l).to(&cx.k, y, How::Spring(30.0, 1.0));
+        if l == List::Res {
+            self.show_files(true);
+        }
         self.hide_tip();
         self.moving();
     }
@@ -2436,6 +2810,9 @@ impl Menu {
         self.scrolling = true;
         self.later(0.04, |m| {
             m.scrolling = false;
+            if m.view == View::Res {
+                m.show_files(true);
+            }
             m.under_mouse();
             m.foot_look();
             if m.list_now().is_some_and(|l| m.list(l).0.y.moving()) {
@@ -2475,16 +2852,34 @@ impl Menu {
 
     /// The first result, what Enter opens.
     pub fn first_found(&self) -> Option<Key> {
-        self.found.first().cloned()
-    }
-    pub fn found(&self) -> &[Key] {
-        &self.found
+        self.key_at(0)
     }
     pub fn take_swallow(&mut self) -> bool {
         std::mem::take(&mut self.swallow)
     }
     pub fn swallow(&mut self) {
         self.swallow = true;
+    }
+}
+
+/// A file that can run as administrator.
+fn runs(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|x| ["exe", "msi", "bat", "cmd", "lnk", "com", "msc"].iter().any(|e| x.1.eq_ignore_ascii_case(e)))
+}
+/// The sign of a page of Windows Settings.
+fn page_sign(id: &str) -> &'static str {
+    match rtbcore::setcat::section(id) {
+        "System" => "display",
+        "Bluetooth and devices" => "bt",
+        "Network and internet" => "wifi",
+        "Personalization" => "image",
+        "Apps" => "apps",
+        "Accounts" => "user",
+        "Time and language" => "clock",
+        "Windows Update" => "update",
+        "Accessibility" => "eye",
+        "Privacy and security" => "shield",
+        _ => "gear",
     }
 }
 

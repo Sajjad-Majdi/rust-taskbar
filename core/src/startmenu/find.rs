@@ -1,52 +1,111 @@
-//! Search inside the menu: apps, settings and sums at once from the `Snapshot`; files come later from the service.
-//! The ranking is the approved design page's (`match`, `near`, `search` in index.html), checked against it.
+//! Search inside the menu: apps, settings, open windows and sums at once from the `Snapshot`; files and folders come
+//! from `files` in parts. The matching is the approved design page's (`match`, `near` in index.html).
 use super::{Ctl, Snapshot};
+use crate::winlist::WinInfo;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileHit {
     pub path: String,
     pub name: String,
-    /// its folder's name
-    pub place: String,
     pub folder: bool,
+    /// bytes (None: not known, or a folder)
+    pub size: Option<u64>,
     /// changed, Unix seconds (0: not known)
     pub when: u64,
 }
 
-/// One row of the results, in the order they stand. `marks`: the letters that matched (char indexes into the name).
+impl FileHit {
+    /// The folder it lies in ("D:\\"; empty: a drive itself).
+    pub fn dir(&self) -> &str {
+        let p = self.path.trim_end_matches('\\');
+        p.rfind('\\').map(|i| if i == 2 { &p[..3] } else { &p[..i] }).unwrap_or("")
+    }
+}
+
+/// One row of the results. `marks`: the letters that matched (char indexes into the name).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
     /// the answer of a sum, ready to show and to copy
     Sum { shown: String, copy: String },
+    /// today: the Persian date, and the other two calendars with today's occasion
+    Day { title: String, sub: String },
     App { id: String, marks: Vec<usize> },
     Set { id: &'static str, marks: Vec<usize> },
+    /// a page or a dialog of Windows Settings
+    Page { id: &'static str, title: String, marks: Vec<usize> },
+    Window { hwnd: isize, title: String, exe: String, marks: Vec<usize> },
     File { hit: FileHit, marks: Vec<usize> },
-    /// "7 more apps"
-    More { kind: Kind, n: usize },
     Web(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// What is looked for: the row of filters under the field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Kind {
+    #[default]
+    All,
     App,
-    Set,
     File,
+    Folder,
+    Image,
+    Video,
+    Music,
+    Doc,
+    Set,
+    Window,
+}
+
+/// The filters in their order: name on the screen, the word that picks it while typing.
+pub const KINDS: [(Kind, &str, &str); 10] = [
+    (Kind::All, "All", ":all"),
+    (Kind::App, "Apps", ":app"),
+    (Kind::File, "Files", ":file"),
+    (Kind::Folder, "Folders", ":folder"),
+    (Kind::Image, "Images", ":image"),
+    (Kind::Video, "Videos", ":video"),
+    (Kind::Music, "Music", ":music"),
+    (Kind::Doc, "Documents", ":doc"),
+    (Kind::Set, "Settings", ":set"),
+    (Kind::Window, "Windows", ":win"),
+];
+
+impl Kind {
+    /// Files belong to what it shows.
+    pub fn files(self) -> bool {
+        !matches!(self, Kind::App | Kind::Set | Kind::Window)
+    }
+}
+
+/// A filter typed as the first or the last word (":file report"), and the text without it.
+pub fn typed_kind(text: &str) -> (Option<Kind>, String) {
+    let of = |w: &str| KINDS.iter().find(|k| k.2.eq_ignore_ascii_case(w)).map(|k| k.0);
+    let t = text.trim();
+    let (first, rest) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+    if let Some(k) = of(first) {
+        return (Some(k), rest.trim().to_string());
+    }
+    if let Some((rest, last)) = t.rsplit_once(char::is_whitespace)
+        && let Some(k) = of(last)
+    {
+        return (Some(k), rest.trim().to_string());
+    }
+    (None, text.to_string())
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Found {
-    /// (the row, a gap stands before it)
+    /// what stands above the files, best first: (the row, a gap stands before it)
     pub rows: Vec<(Row, bool)>,
-    /// nothing on this PC matches (only the web row is there)
-    pub none: bool,
+    /// how many there are of the kind that is looked for (files not counted)
+    pub count: usize,
+    /// nothing here matches by a start or a part of its name: a file that does goes before it
+    pub weak: bool,
 }
 
-/// `more`: the kinds shown whole. `files`: what the service found for this text (None: still looking). `late`: the
-/// files came after the first rows were shown, so they never push the first row away.
-pub fn find(data: &Snapshot, text: &str, files: Option<&[FileHit]>, more: &[Kind], late: bool) -> Found {
+/// Apps, settings, windows and sums. With `Kind::All` the best of each, else everything of that kind.
+pub fn find(data: &Snapshot, wins: &[WinInfo], text: &str, kind: Kind) -> Found {
     let q = query(text);
     if q.is_empty() {
-        return Found::default();
+        return all_of(data, wins, kind);
     }
     let typed = Terms::new(&q);
     let other = Some(query(&other_layout(text))).filter(|a| *a != q && a.chars().count() > 1).map(|a| Terms::new(&a));
@@ -63,72 +122,148 @@ pub fn find(data: &Snapshot, text: &str, files: Option<&[FileHit]>, more: &[Kind
         Ctl::Power => -9.0,
         _ => 3.0,
     };
-    let files = files.unwrap_or(&[]);
-    let apps = run(data.apps.iter().map(|a| (a.app.name.as_str(), "")), &typed, other, |_| true, liked);
-    let sets = run(data.sets.iter().map(|s| (s.name, s.words)), &typed, other, |i| data.sets[i].ctl != Ctl::Power || typed.letters >= power_letters(data.sets[i].id), set_bonus);
-    let files_found = run(files.iter().map(|f| (f.name.as_str(), "")), &typed, other, |_| true, |_| 0.0);
+    let want = |k: Kind| kind == Kind::All || kind == k;
 
-    let mut kinds: Vec<(Kind, Vec<Hit>, usize, f64)> = vec![];
-    if let Some(h) = apps.first() {
-        let best = h.score + 6.0 + use_of(h.at);
-        kinds.push((Kind::App, apps, 3, best));
+    // (the row, its score)
+    let mut kinds: Vec<(Vec<(Row, f64)>, usize)> = vec![];
+    if want(Kind::App) {
+        let v = run(data.apps.iter().map(|a| (a.app.name.as_str(), "")), &typed, other, |_| true, liked);
+        kinds.push((v.into_iter().map(|h| (Row::App { id: data.apps[h.at].app.id.clone(), marks: h.marks }, h.score + if h.score >= 48.0 { 6.0 } else { 0.0 } + use_of(h.at))).collect(), 4));
     }
-    if let Some(h) = sets.first() {
-        let best = h.score + if data.sets[h.at].ctl == Ctl::Power { -9.0 } else { 3.0 };
-        kinds.push((Kind::Set, sets, 2, best));
+    if want(Kind::Set) {
+        let v = run(data.sets.iter().map(|s| (s.name, s.words)), &typed, other, |i| data.sets[i].ctl != Ctl::Power || typed.letters >= power_letters(data.sets[i].id), set_bonus);
+        let mut v: Vec<(Row, f64)> = v.into_iter().map(|h| (Row::Set { id: data.sets[h.at].id, marks: h.marks }, h.score + set_bonus(h.at))).collect();
+        // every other page and dialog of Windows, in both languages
+        let mut pages = pages(text);
+        if pages.is_empty() && v.is_empty() && typed.letters > 2 {
+            pages = self::pages(&other_layout(text));
+        }
+        v.extend(pages);
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        kinds.push((v, 3));
     }
-    if let Some(h) = files_found.first() {
-        let best = h.score;
-        kinds.push((Kind::File, files_found, 3, best));
+    if want(Kind::Window) {
+        let v = crate::search::search_windows(text, wins, 200);
+        kinds.push((v.into_iter().filter_map(|h| Some((window(wins.iter().find(|w| w.hwnd.to_string() == h.target)?, h.matched), points(h.score) - 2.0))).collect(), 2));
     }
-    kinds.sort_by(|a, b| b.3.total_cmp(&a.3));
-    if late {
-        kinds.sort_by_key(|k| k.0 == Kind::File);
-    }
+    kinds.retain(|k| !k.0.is_empty());
+    kinds.sort_by(|a, b| b.0[0].1.total_cmp(&a.0[0].1));
 
     let mut rows: Vec<(Row, bool)> = vec![];
-    if let Some((shown, copy)) = sum(text) {
-        rows.push((Row::Sum { shown, copy }, false));
+    let count = kinds.iter().map(|k| k.0.len()).sum();
+    let weak = kinds.first().is_none_or(|k| k.0[0].1 < 45.0);
+    if kind == Kind::All {
+        if let Some((shown, copy)) = sum(text) {
+            rows.push((Row::Sum { shown, copy }, false));
+        }
+        if let Some(a) = crate::answers::answer(text) {
+            let today = a.lines.iter().find(|l| l.1).or(a.lines.first()).map(|l| format!(" \u{b7} {}", l.0)).unwrap_or_default();
+            rows.push((Row::Day { title: a.title, sub: format!("{} \u{b7} {}{today}", a.sub, a.hijri) }, false));
+        }
     }
-    let room = match kinds.len() {
-        1 => 6,
-        2 => 4,
-        _ => 0,
+    let sure = !rows.is_empty();
+    for (i, (v, few)) in kinds.into_iter().enumerate() {
+        // weak ones (by another word, by a wrong letter) only when nothing better is there
+        let good = v[0].1 >= 45.0;
+        let most = if kind != Kind::All { usize::MAX } else if good { few } else { 2 };
+        for (n, (row, score)) in v.into_iter().take(most).enumerate() {
+            if kind == Kind::All && good && score < 40.0 {
+                break;
+            }
+            rows.push((row, n == 0 && i > 0 && kind == Kind::All));
+        }
+    }
+    Found { rows, count, weak: weak && !sure }
+}
+
+/// The points of the design page for a score of the old search.
+fn points(score: i32) -> f64 {
+    match score {
+        1000.. => 100.0,
+        900.. => 90.0,
+        780.. => 74.0,
+        690.. => 70.0,
+        480.. => 48.0,
+        _ => 36.0,
+    }
+}
+
+fn window(w: &WinInfo, marks: Vec<usize>) -> Row {
+    Row::Window { hwnd: w.hwnd, title: w.title.clone(), exe: w.exe.clone(), marks }
+}
+
+/// Pages and dialogs of Windows that are not among the menu's own settings.
+fn pages(text: &str) -> Vec<(Row, f64)> {
+    let own = |id: &str| super::sets::has_page(id) || id == "hiddenfiles";
+    crate::setcat::search(text, 60)
+        .into_iter()
+        .filter(|h| !own(&h.target))
+        .filter_map(|h| Some((Row::Page { id: crate::setcat::find(&h.target)?.id, title: h.title, marks: h.matched }, points(h.score) - 1.0)))
+        .collect()
+}
+
+/// Nothing is typed: the whole list of the kind.
+fn all_of(data: &Snapshot, wins: &[WinInfo], kind: Kind) -> Found {
+    let rows: Vec<Row> = match kind {
+        Kind::App => {
+            let mut v: Vec<&super::Item> = data.apps.iter().filter(|a| !a.extra).collect();
+            v.sort_by(|a, b| b.used.total_cmp(&a.used));
+            v.into_iter().map(|a| Row::App { id: a.app.id.clone(), marks: vec![] }).collect()
+        }
+        Kind::Set => {
+            let own = data.sets.iter().filter(|s| s.ctl != Ctl::Power).map(|s| Row::Set { id: s.id, marks: vec![] });
+            let more = crate::setcat::PAGES.iter().chain(crate::setcat::TOGGLES).filter(|s| !super::sets::has_page(s.id) && s.id != "hiddenfiles");
+            own.chain(more.map(|s| Row::Page { id: s.id, title: s.en.to_string(), marks: vec![] })).collect()
+        }
+        Kind::Window => wins.iter().filter(|w| !w.title.is_empty()).map(|w| window(w, vec![])).collect(),
+        _ => vec![],
     };
-    for (kind, hits, least, _) in kinds {
-        let whole = more.contains(&kind);
-        let mut hits = hits;
-        // copies of one folder: a file name stands once (the newest), its twins wait behind "more files"
-        let mut single = hits.len();
-        if kind == Kind::File && !whole {
-            let mut names = std::collections::HashSet::new();
-            let (first, twins): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(|h| names.insert(files[h.at].name.to_lowercase()));
-            single = first.len();
-            hits = first.into_iter().chain(twins).collect();
-        }
-        let mut n = if whole { hits.len() } else { least.max(room) };
-        // "1 more" takes the same row as the one it hides
-        if !whole && hits.len() == n + 1 {
-            n += 1;
-        }
-        let n = n.min(single);
-        let rest = hits.len().saturating_sub(n);
-        for (i, h) in hits.into_iter().take(n).enumerate() {
-            let row = match kind {
-                Kind::App => Row::App { id: data.apps[h.at].app.id.clone(), marks: h.marks },
-                Kind::Set => Row::Set { id: data.sets[h.at].id, marks: h.marks },
-                Kind::File => Row::File { hit: files[h.at].clone(), marks: h.marks },
-            };
-            let gap = i == 0 && !rows.is_empty();
-            rows.push((row, gap));
-        }
-        if rest > 0 {
-            rows.push((Row::More { kind, n: rest }, false));
-        }
+    Found { count: rows.len(), rows: rows.into_iter().map(|r| (r, false)).collect(), weak: true }
+}
+
+/// How well a name fits, as the files are ordered: 0 the whole name, 1 its start, 2 the start of a word, 3 the middle.
+pub(super) fn rank(name: &str, text: &str) -> Option<usize> {
+    let q = Terms::new(&query(text));
+    let mut n = vec![];
+    norm_into(name, &mut n);
+    let first = q.words.first()?;
+    if !q.words.iter().all(|w| position(&n, w).is_some()) {
+        return None;
     }
-    let none = rows.is_empty();
-    rows.push((Row::Web(text.trim().to_string()), !none));
-    Found { rows, none }
+    let at_word = |w: &[char]| n.starts_with(w) || (1..n.len()).any(|i| n[i - 1] == ' ' && n[i..].starts_with(w));
+    let stem = n.len() - name.rsplit_once('.').map(|x| x.1.chars().count() + 1).unwrap_or(0);
+    let all: Vec<char> = q.words.join(&' ');
+    Some(if n.starts_with(&all) && (n.len() == all.len() || stem == all.len()) { 0 } else if n.starts_with(first) { 1 } else if q.words.iter().all(|w| at_word(w)) { 2 } else { 3 })
+}
+
+/// The letters of a file's name that the text stands on (its search signs left out).
+pub fn marks(name: &str, text: &str) -> Vec<usize> {
+    let mut n = vec![];
+    norm_into(name, &mut n);
+    let of = |text: &str| {
+        let mut v = vec![];
+        for w in text.split(|c: char| c.is_whitespace() || "\"<>|*?\\".contains(c)) {
+            // "ext:pdf" and the like say nothing about the letters, "!word" says it is not there
+            if w.starts_with('!') || w.contains(':') {
+                continue;
+            }
+            for t in query(w).split(' ').filter(|t| !t.is_empty()) {
+                let t: Vec<char> = t.chars().collect();
+                let word = (0..n.len()).find(|&i| (i == 0 || n[i - 1] == ' ') && n[i..].starts_with(&t));
+                if let Some(i) = word.or_else(|| position(&n, &t)) {
+                    v.extend(i..i + t.len());
+                }
+            }
+        }
+        v
+    };
+    let mut v = of(text);
+    if v.is_empty() {
+        v = of(&other_layout(text));
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// Lock and Sleep from three letters, what ends the session from four.
@@ -220,14 +355,6 @@ pub fn other_layout(text: &str) -> String {
     text.trim().chars().map(|c| one(c.to_ascii_lowercase())).collect()
 }
 
-/// Would this name stand among the results of this text?
-pub(super) fn shows(name: &str, text: &str) -> bool {
-    let q = query(text);
-    let mut n = vec![];
-    norm_into(name, &mut n);
-    matched(&n, &Terms::new(&q), "").is_some() || matched(&n, &Terms::new(&query(&other_layout(text))), "").is_some_and(|m| m.0 >= 48.0)
-}
-
 struct Terms {
     words: Vec<Vec<char>>,
     /// letters without the spaces
@@ -272,6 +399,9 @@ fn matched(n: &[char], q: &Terms, words: &str) -> Option<(f64, Vec<usize>)> {
             if first { 72.0 } else { 52.0 }
         } else if (t.len() > 2 || t.len() > 1 && q.words.len() > 1) && !words.is_empty() && words.split(' ').any(|w| word_starts(w, t)) {
             42.0
+        } else if let Some(i) = position(n, t).filter(|_| t.len() == 2) {
+            marks.extend(i..i + 2);
+            41.0
         } else if t.len() > 3 && n.split(|c| *c == ' ').any(|w| near(t, &w[..w.len().min(t.len())]) || near(t, &w[..w.len().min(t.len() + 1)])) {
             30.0
         } else {
@@ -383,7 +513,7 @@ mod tests {
         Box::leak(s(v).into_boxed_str())
     }
 
-    fn page_data(p: &Value) -> (Snapshot, Vec<FileHit>) {
+    fn page_data(p: &Value) -> Snapshot {
         let apps = list(&p["apps"]).iter().map(|a| Item { app: App { name: s(&a[0]), id: s(&a[0]), ..Default::default() }, cat: Cat::Tool, hand: false, extra: false, used: a[1].as_f64().unwrap() as f32 }).collect();
         let sets = list(&p["sets"])
             .iter()
@@ -399,50 +529,21 @@ mod tests {
                 },
             })
             .collect();
-        let files = list(&p["files"]).iter().map(|f| FileHit { path: s(&f[0]), name: s(&f[0]), place: s(&f[1]), folder: false, when: 0 }).collect();
-        (Snapshot { apps, sets, ..Default::default() }, files)
+        Snapshot { apps, sets, ..Default::default() }
     }
 
-    /// Order, marks, gaps and rests of every query the page answered.
+    /// The apps of every query the page answered: the same ones first, in the same order, with the same letters marked.
     #[test]
-    fn the_same_rows_as_the_design_page() {
+    fn the_same_apps_as_the_design_page() {
         let p = page();
-        let (data, files) = page_data(&p);
+        let data = page_data(&p);
         let mut wrong = vec![];
         for c in list(&p["cases"]) {
             let q = c["q"].as_str().unwrap();
-            let more: Vec<Kind> = c["more"].as_array().map(|a| a.iter().map(|k| match k.as_str().unwrap() { "app" => Kind::App, "set" => Kind::Set, _ => Kind::File }).collect()).unwrap_or_default();
-            let got = find(&data, q, Some(&files), &more, c["late"] == true);
-            let marks = |m: &Vec<usize>| format!("{m:?}").replace(' ', "");
-            let mine: Vec<String> = got
-                .rows
-                .iter()
-                .map(|(r, gap)| {
-                    let t = match r {
-                        Row::Sum { shown, .. } => format!("calc {shown}"),
-                        Row::App { id, marks: m } => format!("app {id} {}", marks(m)),
-                        Row::Set { id, marks: m } => format!("set {id} {}", marks(m)),
-                        Row::File { hit, marks: m } => format!("file {} {}", hit.name, marks(m)),
-                        Row::More { kind, n } => format!("more {kind:?} {n}").to_lowercase(),
-                        Row::Web(t) => format!("web {t}"),
-                    };
-                    format!("{}{t}", if *gap { "- " } else { "" })
-                })
-                .collect();
-            let theirs: Vec<String> = list(&c["rows"])
-                .iter()
-                .map(|r| {
-                    let (t, n) = (r["t"].as_str().unwrap(), r["n"].as_str().unwrap());
-                    let body = match t {
-                        "app" | "file" => format!("{t} {n} {}", r["m"]),
-                        "set" => format!("set {} {}", r["id"].as_str().unwrap(), r["m"]),
-                        "more" => format!("more {} {}", r["k"].as_str().unwrap(), n.split(' ').next().unwrap()),
-                        _ => format!("{t} {n}"),
-                    };
-                    format!("{}{body}", if r["gap"] == true { "- " } else { "" })
-                })
-                .collect();
-            if mine != theirs || got.none != (c["none"] == true) {
+            let got = find(&data, &[], q, Kind::App);
+            let mine: Vec<String> = got.rows.iter().filter_map(|(r, _)| if let Row::App { id, marks } = r { Some(format!("{id} {marks:?}").replace(", ", ",")) } else { None }).collect();
+            let theirs: Vec<String> = list(&c["rows"]).iter().filter(|r| r["t"] == "app").map(|r| format!("{} {}", s(&r["n"]), r["m"])).collect();
+            if !mine.starts_with(&theirs) {
                 wrong.push(format!("{q}\n   mine {mine:?}\n   page {theirs:?}"));
             }
         }
@@ -467,8 +568,8 @@ mod tests {
 
     #[test]
     fn power_words_need_their_letters() {
-        let (data, _) = page_data(&page());
-        let power = |q: &str| find(&data, q, None, &[], false).rows.iter().any(|(r, _)| matches!(r, Row::Set { id, .. } if id.starts_with("p-")));
+        let data = page_data(&page());
+        let power = |q: &str| find(&data, &[], q, Kind::All).rows.iter().any(|(r, _)| matches!(r, Row::Set { id, .. } if id.starts_with("p-")));
         assert!(!power("lo") && power("loc") && !power("res") && power("rest") && !power("shu") && power("shut") && !power("sig") && power("sign"));
         // the same keys on the Persian layout
         assert!(!power("سا") && !power("قثس") && power("قثسف"));
@@ -480,7 +581,7 @@ mod tests {
         let app = |n: &str, used: f32| Item { app: App { name: n.into(), id: n.into(), ..Default::default() }, cat: Cat::Tool, hand: false, extra: false, used };
         let group = Fav::Group(Group { key: 1, name: "G".into(), size: 1, ids: vec!["Visual Code".into()] });
         let data = Snapshot { apps: vec![app("Virtual Assistant", 1.0), app("Visual Code", 0.0), app("Devi", 0.0)], favs: vec![group, Fav::App("Devi".into())], ..Default::default() };
-        let first = |q: &str| match &find(&data, q, None, &[], false).rows[0].0 {
+        let first = |q: &str| match &find(&data, &[], q, Kind::All).rows[0].0 {
             Row::App { id, .. } => id.clone(),
             r => format!("{r:?}"),
         };
@@ -488,23 +589,43 @@ mod tests {
     }
 
     #[test]
-    fn one_file_name_stands_once() {
-        let file = |p: &str, n: &str| FileHit { path: p.into(), name: n.into(), place: String::new(), folder: false, when: 0 };
-        let files = [file("new", "plan.txt"), file("old", "Plan.txt"), file("x", "plan b.txt")];
-        let rows = |more: &[Kind]| find(&Snapshot::default(), "plan", Some(&files), more, false).rows;
-        let paths = |v: &[(Row, bool)]| v.iter().filter_map(|(r, _)| match r { Row::File { hit, .. } => Some(hit.path.clone()), _ => None }).collect::<Vec<_>>();
-        let v = rows(&[]);
-        assert_eq!(paths(&v), ["new", "x"]);
-        assert!(v.iter().any(|(r, _)| *r == Row::More { kind: Kind::File, n: 1 }));
-        assert_eq!(paths(&rows(&[Kind::File])), ["new", "old", "x"]);
+    fn files_are_ranked_whole_start_word_middle() {
+        let r = |n: &str, q: &str| rank(n, q);
+        assert_eq!([r("Report.pdf", "report"), r("report 2.pdf", "report"), r("my-report.pdf", "report"), r("breporter.txt", "report"), r("plan.txt", "report")], [Some(0), Some(1), Some(2), Some(3), None]);
+        assert_eq!(r("main.rs", "main.rs"), Some(0));
+        assert_eq!(marks("my_report ext.pdf", "ext:pdf rep"), [3, 4, 5]);
+        assert_eq!(marks("rust.txt", "قعسف"), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_filter_can_be_typed() {
+        assert_eq!(typed_kind(":file report"), (Some(Kind::File), "report".into()));
+        assert_eq!(typed_kind("report :SET"), (Some(Kind::Set), "report".into()));
+        assert_eq!(typed_kind("ext:pdf a"), (None, "ext:pdf a".into()));
+    }
+
+    #[test]
+    fn windows_pages_and_dialogs_are_found_in_both_languages() {
+        let data = Snapshot { sets: crate::startmenu::sets::list(&Default::default()), ..Default::default() };
+        let has = |q: &str, id: &str| find(&data, &[], q, Kind::All).rows.iter().any(|(r, _)| matches!(r, Row::Page { id: x, .. } | Row::Set { id: x, .. } if *x == id));
+        assert!(has("bluetooth", "bt") && has("بلوتوث", "bt") && has("device manager", "run:devmgmt.msc") && has("متغیرهای محیطی", "run:envvars"));
+        let v = find(&data, &[], "", Kind::Set);
+        assert!(v.rows.len() > 100);
+    }
+
+    #[test]
+    fn open_windows_are_found() {
+        let w = WinInfo { hwnd: 7, title: "Thesis.docx - Word".into(), exe: r"C:\x\winword.exe".into(), ..Default::default() };
+        let f = find(&Snapshot::default(), &[w], "thesis", Kind::All);
+        assert!(matches!(&f.rows[0].0, Row::Window { hwnd: 7, .. }) && !f.weak);
     }
 
     #[test]
     fn nothing_typed_and_nothing_found() {
-        let (data, _) = page_data(&page());
-        assert_eq!(find(&data, "  ", None, &[], false), Found::default());
-        let f = find(&data, " zzzz ", None, &[], false);
-        assert_eq!((f.none, f.rows), (true, vec![(Row::Web("zzzz".into()), false)]));
+        let data = page_data(&page());
+        assert!(find(&data, &[], "  ", Kind::All).rows.is_empty());
+        let f = find(&data, &[], " zzzz ", Kind::All);
+        assert!(f.rows.is_empty() && f.weak);
     }
 
     #[test]
@@ -512,7 +633,7 @@ mod tests {
         let app = |n: &str, used: f32| Item { app: App { name: n.into(), id: n.into(), ..Default::default() }, cat: Cat::Tool, hand: false, extra: false, used };
         let data = Snapshot { apps: vec![app("My Paint Box", 4000.0), app("Paint", 0.0)], ..Default::default() };
         // 100 points for the whole name; 74 and at most 25 for the other
-        assert!(matches!(&find(&data, "paint", None, &[], false).rows[0].0, Row::App { id, .. } if id == "Paint"));
+        assert!(matches!(&find(&data, &[], "paint", Kind::All).rows[0].0, Row::App { id, .. } if id == "Paint"));
     }
 
     #[test]
@@ -529,7 +650,7 @@ mod tests {
 
     #[test]
     fn three_hundred_apps_are_quick() {
-        let (data, files) = page_data(&page());
+        let data = page_data(&page());
         let mut big = data.clone();
         for i in 0..300 - data.apps.len() {
             let mut a = data.apps[i % data.apps.len()].clone();
@@ -540,7 +661,7 @@ mod tests {
         let t = std::time::Instant::now();
         for _ in 0..20 {
             for q in qs {
-                std::hint::black_box(find(&big, q, Some(&files), &[], false));
+                std::hint::black_box(find(&big, &[], q, Kind::All));
             }
         }
         let each = t.elapsed().as_secs_f64() * 1000.0 / 120.0;
