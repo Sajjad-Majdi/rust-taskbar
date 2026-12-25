@@ -484,16 +484,22 @@ impl Core {
         pc::PARTS.into_iter().for_each(|p| self.look(Look::Facts(p)));
     }
 
+    /// The settings as they are now: switches, sliders, and what the page says about the PC.
+    fn look_settings(&mut self) {
+        let now: Vec<_> = sets::quick_states().into_iter().filter(|(id, _)| !self.dry && !self.busy(id)).collect();
+        self.states.extend(now);
+        self.look(Look::State("bright"));
+        self.look(Look::State("bt"));
+        self.look_facts();
+    }
+
     fn take(&mut self, m: Msg) {
         match m {
             Msg::Act(a) => self.act(a),
             Msg::Started(id) => self.count_start(&id),
             Msg::Opened => {
-                self.states.extend(sets::quick_states().into_iter().filter(|(id, _)| !self.dry && !self.busy(id)).collect::<Vec<_>>());
                 self.look(Look::Recent);
-                self.look(Look::State("bright"));
-                self.look(Look::State("bt"));
-                self.look_facts();
+                self.look_settings();
                 if self.apps.is_empty() {
                     self.look(Look::Apps);
                 }
@@ -920,11 +926,7 @@ impl Core {
             }),
             Act::Switch { id, on } => self.set(a, id, Wish::On(on), Ctl::Switch(on)),
             Act::Slider { id, v } => self.set(a, id, Wish::To(v), Ctl::Slider(v.clamp(0.0, 1.0))),
-            Act::Facts => {
-                self.look_facts();
-                self.look(Look::State("bright"));
-                self.look(Look::State("bt"));
-            }
+            Act::Facts => self.look_settings(),
             Act::Page(id) => match sets::page(id) {
                 Some(p) => {
                     let mode = self.mode();

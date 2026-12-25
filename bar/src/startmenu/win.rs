@@ -69,9 +69,6 @@ fn host() -> Option<Host> {
     HOST.with(|h| h.borrow().clone())
 }
 
-pub fn view() -> Option<HWND> {
-    host().map(|h| h.view)
-}
 /// Works on the menu; what it asks for outside of itself is done after it has let go.
 pub fn with(f: impl FnOnce(&mut Menu)) {
     let out = MENU.with(|m| {
