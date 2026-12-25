@@ -1,5 +1,6 @@
 //! The mouse and the keyboard, as in the approved page.
 use super::menu::*;
+use super::parts::Grab;
 use super::scene::*;
 use rtbcore::startmenu::favs;
 use crate::gfx::R;
@@ -25,6 +26,19 @@ pub enum Pointer {
     Arrow,
     Text,
     Wide,
+    High,
+    /// a corner (true: the left one)
+    Both(bool),
+}
+
+impl Pointer {
+    fn of(g: Grab) -> Pointer {
+        match (g.x, g.low) {
+            (0, _) => Pointer::High,
+            (_, false) => Pointer::Wide,
+            (x, true) => Pointer::Both(x < 0),
+        }
+    }
 }
 
 impl Menu {
@@ -44,8 +58,10 @@ impl Menu {
     }
     pub fn pointer(&self) -> Pointer {
         let (x, y) = self.mouse;
-        if matches!(self.hold, Some(Hold::Edge { .. } | Hold::Line { .. })) {
-            return Pointer::Wide;
+        match &self.hold {
+            Some(Hold::Edge { grab, .. }) => return Pointer::of(*grab),
+            Some(Hold::Line { .. }) => return Pointer::Wide,
+            _ => {}
         }
         if matches!(self.hold, Some(Hold::Text(_))) {
             return Pointer::Text;
@@ -53,7 +69,10 @@ impl Menu {
         if self.hold.is_some() || self.pop.open && self.pop.r.has(x, y) {
             return Pointer::Arrow;
         }
-        if self.edge_at(x, y).is_some() || self.on_line(x, y) {
+        if let Some((_, g)) = self.edge_at(x, y) {
+            return Pointer::of(g);
+        }
+        if self.on_line(x, y) {
             return Pointer::Wide;
         }
         let clear = &self.s.search.clear;
@@ -98,9 +117,9 @@ impl Menu {
                 let to = (rw + x - sx).max(1.0);
                 return self.split_to(to);
             }
-            Some(Hold::Edge { x: sx, on, .. }) => {
-                if *on || (x - sx).abs() >= 7.0 * cx.z.s {
-                    self.pull_edge(x);
+            Some(Hold::Edge { x: sx, y: sy, on, .. }) => {
+                if *on || (x - sx).hypot(y - sy) >= 7.0 * cx.z.s {
+                    self.pull_edge(x, y);
                 }
                 return;
             }
@@ -245,10 +264,9 @@ impl Menu {
             }
             return;
         }
-        if let Some((g, left)) = self.edge_at(x, y) {
-            let Some(f) = favs::group(&self.favs, g) else { return };
-            let base = favs::STEPS.iter().position(|s| *s == f.size).unwrap_or(0);
-            self.hold = Some(Hold::Edge { group: g, left, x, base, count: f.ids.len(), size: f.size, on: false });
+        if let Some((g, grab)) = self.edge_at(x, y) {
+            let Some(from) = self.span_of(g) else { return };
+            self.hold = Some(Hold::Edge { group: g, grab, x, y, from, by: (0, 0), before: self.favs.clone(), on: false });
             return;
         }
         let Some(i) = hit else { return };
@@ -311,7 +329,16 @@ impl Menu {
                     self.out.push(Out::Act(rtbcore::startmenu::Act::Split(self.split)));
                 }
             }
-            Some(Hold::Edge { group, on: true, .. }) => self.end_edge(group),
+            // not pulled: a click like any other on what lies there
+            Some(Hold::Edge { on: false, .. }) => {
+                if let Some(i) = self.hit(x, y) {
+                    self.act(&i.key);
+                }
+            }
+            h @ Some(Hold::Edge { .. }) => {
+                self.hold = h;
+                self.end_edge(true);
+            }
             h @ Some(Hold::Tile(_) | Hold::App(_)) => {
                 self.hold = h;
                 self.drop_it();
@@ -566,14 +593,20 @@ impl Menu {
                 self.open_group(g, true);
                 return true;
             }
-            if ctrl && matches!(vk, 0xBB | 0x6B | 0xBD | 0x6D) {
+            // Ctrl and + or -: bigger or smaller; Ctrl, Shift and an arrow: only wider, narrower, higher or lower
+            let plus = ctrl && matches!(vk, 0xBB | 0x6B | 0xBD | 0x6D);
+            let arrow = ctrl && shift && on_key && matches!(vk, VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN);
+            if plus || arrow {
                 self.last_key = true;
-                let up = matches!(vk, 0xBB | 0x6B);
-                let size = favs::group(&self.favs, g).map(|g| g.size).unwrap_or(1);
-                let i = favs::STEPS.iter().position(|s| *s == size).unwrap_or(0) as i32 + if up { 1 } else { -1 };
-                if let Some(z) = usize::try_from(i).ok().and_then(|i| favs::STEPS.get(i)).copied() {
-                    self.resize(g, z, false);
-                    let k = if favs::group(&self.favs, g).is_some_and(|g| g.size > 1) { Key::Name(g) } else { Key::Tile(format!("g:{g}")) };
+                let (now, cols) = (self.span_of(g).unwrap_or((1, 1)), cx.z.cols);
+                let to = if plus {
+                    favs::next_span(now, matches!(vk, 0xBB | 0x6B), cols)
+                } else {
+                    Some(favs::stretch(now, (vk == VK_RIGHT) as i32 - (vk == VK_LEFT) as i32, (vk == VK_DOWN) as i32 - (vk == VK_UP) as i32, cols))
+                };
+                if let Some(to) = to.filter(|t| *t != now) {
+                    self.resize(g, to);
+                    let k = if to == (1, 1) { Key::Tile(format!("g:{g}")) } else { Key::Name(g) };
                     if let Some(i) = self.item(&k) {
                         self.key_to(&i);
                     }

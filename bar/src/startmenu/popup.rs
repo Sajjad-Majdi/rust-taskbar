@@ -34,7 +34,8 @@ pub enum Do {
     DropRecent(String),
     OpenGroup(u32),
     Rename(u32),
-    Size(u32, u8),
+    /// so many cells wide and high
+    Size(u32, (usize, usize)),
     Ungroup(u32),
     RemoveGroup(u32),
     OpenFile(String, String),

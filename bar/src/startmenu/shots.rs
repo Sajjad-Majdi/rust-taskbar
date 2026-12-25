@@ -2,7 +2,10 @@
 //! (`rtb run-hidden`). Real data, read only: the service runs dry, nothing is opened or changed.
 //!
 //! Steps, one after the other, parted by ";": `open`, `search` (as the magnifier opens it), `text=..`, `kind=N` (the
-//! filter's place), `wait=ms`, `key=name*n` (down, up, pgdn, pgup, home, end, tab, esc), `wheel=n`, `menu`, `shot=name`.
+//! filter's place), `wait=ms`, `key=name*n` (down, up, left, right, plus, minus, pgdn, pgup, home, end, tab, esc; `^` in
+//! front: with Ctrl, `^+`: and Shift), `wheel=n`, `menu`, `shot=name`; `mouse=x,y` (from the menu's corner), `down`,
+//! `up`, `right`; `tiles` writes where the favourites stand and what the pointer
+//! looks like.
 use super::{Look, Place, Tell};
 use crate::gfx::Dev;
 use rtbcore::startmenu::service::Service;
@@ -68,15 +71,38 @@ pub fn run(dev: &'static Dev, dir: &str, steps: &str, dark: bool, scale: f32) ->
                 let z = m.cx.z;
                 m.wheel(z.w / 2.0, z.by + z.bh / 2.0, v.parse().unwrap_or(-1.0), true, false)
             }),
+            "mouse" => {
+                let (x, y) = v.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))).unwrap_or((0.0f32, 0.0f32));
+                // on the way like a hand, so what waits for a move gets some
+                let (x0, y0) = super::win::read(|m| m.mouse).filter(|p| p.0 > -1e3).unwrap_or((x, y));
+                for i in 1..=8 {
+                    let p = i as f32 / 8.0;
+                    super::win::with(|m| m.mouse_move(x0 + (x - x0) * p, y0 + (y - y0) * p));
+                    pump(16);
+                }
+            }
+            "down" => super::win::with(|m| m.mouse_down(m.mouse.0, m.mouse.1, 1, false)),
+            "up" => super::win::with(|m| m.mouse_up(m.mouse.0, m.mouse.1)),
+            "right" => super::win::with(|m| m.right_up(m.mouse.0, m.mouse.1, false)),
+            "tiles" => {
+                let all = super::win::read(|m| {
+                    let w = m.window(super::menu::List::Fav);
+                    m.s.home.tiles.iter().map(|t| format!("{} {} {} {} {}\n", t.key, w.x + t.x, w.y + t.y - m.s.home.fav.y.to, t.w, t.h)).collect::<String>()
+                });
+                let hand = super::win::read(|m| format!("pointer {:?} light {:?}\n", m.pointer(), m.cur)).unwrap_or_default();
+                log.push_str(&(all.unwrap_or_default() + &hand));
+            }
             "menu" => super::win::with(|m| {
                 m.key(0x5D, false, false, false);
             }),
             "key" => {
                 let (name, n) = v.split_once('*').unwrap_or((v, "1"));
-                let vk = match name { "down" => 0x28, "up" => 0x26, "pgdn" => 0x22, "pgup" => 0x21, "home" => 0x24, "end" => 0x23, "tab" => 0x09, "esc" => 0x1B, "back" => 0x08, _ => 0 };
+                let (name, shift) = name.strip_prefix("^+").map_or((name, false), |n| (n, true));
+                let (name, ctrl) = name.strip_prefix('^').map_or((name, shift), |n| (n, true));
+                let vk = match name { "down" => 0x28, "up" => 0x26, "left" => 0x25, "right" => 0x27, "plus" => 0xBB, "minus" => 0xBD, "pgdn" => 0x22, "pgup" => 0x21, "home" => 0x24, "end" => 0x23, "tab" => 0x09, "esc" => 0x1B, "back" => 0x08, _ => 0 };
                 for _ in 0..n.parse().unwrap_or(1) {
                     super::win::with(|m| {
-                        m.key(vk, false, false, false);
+                        m.key(vk, ctrl, shift, false);
                     });
                     pump(16);
                 }
