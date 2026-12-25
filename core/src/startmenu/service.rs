@@ -24,7 +24,8 @@ type Source = Arc<dyn Fn() -> Option<(Vec<App>, Times)> + Send + Sync>;
 
 pub struct Service {
     tx: Sender<Msg>,
-    files: OnceLock<Sender<(u64, String)>>,
+    files: OnceLock<Sender<super::files::Ask>>,
+    dry: bool,
     tell: Tell,
     stop: Mutex<Option<Stop>>,
 }
@@ -82,7 +83,7 @@ impl Service {
         let (t, w) = (tell.clone(), tx.clone());
         let _ = std::thread::Builder::new().name("start-menu".into()).spawn(move || Core::new(dry, apps, t, w).run(rx));
         let stop = watch(tx.clone());
-        Service { tx, files: OnceLock::new(), tell, stop: Mutex::new(stop) }
+        Service { tx, files: OnceLock::new(), dry, tell, stop: Mutex::new(stop) }
     }
     /// Never waits.
     pub fn act(&self, a: Act) {
@@ -92,24 +93,44 @@ impl Service {
     pub fn started(&self, id: &str) {
         let _ = self.tx.send(Msg::Started(id.to_string()));
     }
-    pub fn search_files(&self, search: u64, text: &str) {
+    /// Files for a text, or a later part of its list. Never waits; the parts come as `News::Files`.
+    pub fn search_files(&self, a: super::files::Ask) {
         let tx = self.files.get_or_init(|| {
-            let (tx, rx) = channel::<(u64, String)>();
-            let tell = self.tell.clone();
+            let (tx, rx) = channel::<super::files::Ask>();
+            let (tell, start) = (self.tell.clone(), !self.dry);
             let _ = std::thread::Builder::new().name("start-files".into()).spawn(move || {
-                while let Ok(mut q) = rx.recv() {
-                    // only the last text counts
-                    while let Ok(next) = rx.try_recv() {
-                        q = next;
+                let mut f = super::files::Finder::default();
+                let mut wait: Vec<super::files::Ask> = vec![];
+                loop {
+                    if wait.is_empty() {
+                        match rx.recv() {
+                            Ok(a) => wait.push(a),
+                            Err(_) => return,
+                        }
                     }
-                    let (search, text) = q;
-                    let files = timed(Duration::from_secs(4), move || super::files::search(&text)).unwrap_or_default();
-                    tell(News::Files { search, files });
+                    wait.extend(rx.try_iter());
+                    // only the last text counts; of its parts, the one asked for last is on the screen
+                    let no = wait.iter().map(|a| a.no).max().unwrap_or(0);
+                    wait.retain(|a| a.no == no);
+                    let i = wait.iter().position(|a| a.from == 0).unwrap_or(wait.len() - 1);
+                    let a = wait.remove(i);
+                    if a.from > 0 {
+                        if let Some(p) = f.part(a.no, a.from) {
+                            tell(News::Files(p));
+                        }
+                        continue;
+                    }
+                    let more = std::cell::RefCell::new(vec![]);
+                    f.first(&a, start, &|p| tell(News::Files(p)), &|| {
+                        more.borrow_mut().extend(rx.try_iter());
+                        more.borrow().iter().any(|m: &super::files::Ask| m.no != a.no)
+                    });
+                    wait.extend(more.into_inner());
                 }
             });
             tx
         });
-        let _ = tx.send((search, text.to_string()));
+        let _ = tx.send(a);
     }
     /// The menu opens: what may have changed outside is looked at again (recent files, switches), after the first frame.
     pub fn opened(&self) {
@@ -892,6 +913,26 @@ impl Core {
             Act::ShowFile(path) => self.beside(a, move |dry| {
                 there(&path)?;
                 show(&path, dry)
+            }),
+            Act::OpenFileAdmin(path) => self.beside(a, move |dry| {
+                there(&path)?;
+                shell("runas", &path, "", dry).map(|_| ())
+            }),
+            Act::OpenWith(path) => self.beside(a, move |dry| {
+                there(&path)?;
+                shell("openas", &path, "", dry).map(|_| ())
+            }),
+            Act::Tool { id, page } => {
+                let mode = self.mode();
+                self.beside(a, move |_| crate::setcat::act(id, "", page, mode).map(|_| ()))
+            }
+            Act::CloseWindow(h) => self.beside(a, move |dry| {
+                use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+                if !dry {
+                    let h = windows::Win32::Foundation::HWND(h as *mut _);
+                    unsafe { PostMessageW(Some(h), WM_CLOSE, Default::default(), Default::default()) }.map_err(|e| e.message())?;
+                }
+                Ok(())
             }),
             Act::Switch { id, on } => self.set(a, id, Wish::On(on), Ctl::Switch(on)),
             Act::Slider { id, v } => self.set(a, id, Wish::To(v), Ctl::Slider(v.clamp(0.0, 1.0))),

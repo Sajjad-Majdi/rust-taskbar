@@ -1,0 +1,140 @@
+//! Pictures of the menu for looking at it: `RustTaskbar.exe --menu-shot DIR --steps "..."`, only on a hidden desktop
+//! (`rtb run-hidden`). Real data, read only: the service runs dry, nothing is opened or changed.
+//!
+//! Steps, one after the other, parted by ";": `open`, `search` (as the magnifier opens it), `text=..`, `kind=N` (the
+//! filter's place), `wait=ms`, `key=name*n` (down, up, pgdn, pgup, home, end, tab, esc), `wheel=n`, `menu`, `shot=name`.
+use super::{Look, Place, Tell};
+use crate::gfx::Dev;
+use rtbcore::startmenu::service::Service;
+use rtbcore::startmenu::{News, files::Ask};
+use std::rc::Rc;
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub fn run(dev: &'static Dev, dir: &str, steps: &str, dark: bool, scale: f32) -> Result<(), String> {
+    if rtbcore::testdesk::current_desktop().eq_ignore_ascii_case("Default") {
+        return Err("only on a hidden desktop".into());
+    }
+    let (tx, rx) = channel::<News>();
+    let service = Rc::new(Service::new(true, move |n| {
+        let _ = tx.send(n);
+    }));
+    let (s1, s2) = (service.clone(), service.clone());
+    let look = Look { dark, accent: 0x4C8DD6, blur: true, motion: true };
+    super::create(dev, look, move |a| s1.act(a), move |a: Ask| s2.search_files(a), |_: Tell| {}).map_err(|e| e.message())?;
+    let (w, h) = ((1920.0 * scale) as i32, (1080.0 * scale) as i32);
+    let bar = (50.0 * scale) as i32;
+    let place = Place { mon: RECT { left: 0, top: 0, right: w, bottom: h }, work: RECT { left: 0, top: 0, right: w, bottom: h - bar }, scale, start: RECT { left: w / 2 - 20, top: h - 45, right: w / 2 + 20, bottom: h - 5 } };
+    let mut log = String::new();
+    let pump = |ms: u64| {
+        let t = Instant::now();
+        loop {
+            while let Ok(n) = rx.try_recv() {
+                super::news(n);
+            }
+            let mut m = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
+            if t.elapsed() >= Duration::from_millis(ms) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let t = Instant::now();
+    while super::win::read(|m| m.data.apps.is_empty()).unwrap_or(true) && t.elapsed() < Duration::from_secs(20) {
+        pump(50);
+    }
+    pump(600);
+    for st in steps.split(';') {
+        let (k, v) = st.split_once('=').unwrap_or((st, ""));
+        match k.trim() {
+            "open" => super::open(place, false),
+            "search" => super::open_search(place, false),
+            "text" => super::win::with(|m| {
+                m.act(&super::menu::Key::Clear);
+                m.letter(v);
+            }),
+            "kind" => super::win::with(|m| m.act(&super::menu::Key::Chip(v.parse().unwrap_or(0)))),
+            "wait" => pump(v.parse().unwrap_or(500)),
+            "wheel" => super::win::with(|m| {
+                let z = m.cx.z;
+                m.wheel(z.w / 2.0, z.by + z.bh / 2.0, v.parse().unwrap_or(-1.0), true, false)
+            }),
+            "menu" => super::win::with(|m| {
+                m.key(0x5D, false, false, false);
+            }),
+            "key" => {
+                let (name, n) = v.split_once('*').unwrap_or((v, "1"));
+                let vk = match name { "down" => 0x28, "up" => 0x26, "pgdn" => 0x22, "pgup" => 0x21, "home" => 0x24, "end" => 0x23, "tab" => 0x09, "esc" => 0x1B, "back" => 0x08, _ => 0 };
+                for _ in 0..n.parse().unwrap_or(1) {
+                    super::win::with(|m| {
+                        m.key(vk, false, false, false);
+                    });
+                    pump(16);
+                }
+            }
+            "shot" => {
+                let r = super::win::read(|m| (m.at, m.cx.z.w, m.cx.z.h, m.said_now()));
+                let Some((at, pw, ph, said)) = r else { continue };
+                let pad = (40.0 * scale) as i32;
+                let r = RECT { left: (at.0 as i32 - pad).max(0), top: (at.1 as i32 - pad).max(0), right: (at.0 + pw) as i32 + pad, bottom: ((at.1 + ph) as i32 + pad).min(h) };
+                let done = super::win::view().ok_or("no window").and_then(|v| save(v, r, &format!("{dir}\\{v2}.png", v2 = v_name(st))).map_err(|_| "no picture"));
+                log.push_str(&format!("{}: {done:?} {said}\n", v_name(st)));
+            }
+            _ => {}
+        }
+        pump(1);
+    }
+    let _ = std::fs::write(format!("{dir}\\shots.log"), log);
+    Ok(())
+}
+
+fn v_name(st: &str) -> &str {
+    st.split_once('=').map(|x| x.1).unwrap_or("shot")
+}
+
+fn save(h: HWND, r: RECT, path: &str) -> Result<(), String> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PrintWindow(h: HWND, dc: HDC, flags: u32) -> i32;
+    }
+    unsafe {
+        let mut all = RECT::default();
+        GetWindowRect(h, &mut all).map_err(|e| e.message())?;
+        let (w, hh) = (all.right - all.left, all.bottom - all.top);
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -hh, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(Some(screen), &bi, DIB_RGB_COLORS, &mut bits, None, 0).map_err(|e| e.message())?;
+        let old = SelectObject(dc, bmp.into());
+        // 2: what the compositor shows
+        let ok = PrintWindow(h, dc, 2) != 0;
+        let _ = GdiFlush();
+        let px = std::slice::from_raw_parts(bits as *const u8, (w * hh * 4) as usize);
+        let (x0, y0, cw, ch) = (r.left - all.left, r.top - all.top, r.right.min(all.right) - r.left, r.bottom.min(all.bottom) - r.top);
+        let mut out = Vec::with_capacity((cw * ch * 4) as usize);
+        for y in 0..ch {
+            let o = (((y + y0) * w + x0) * 4) as usize;
+            for p in px[o..o + (cw * 4) as usize].chunks_exact(4) {
+                out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+        }
+        SelectObject(dc, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        if !ok {
+            return Err("PrintWindow".into());
+        }
+        rtbcore::icons::save_png(&rtbcore::icons::Image { w: cw as u32, h: ch as u32, px: out }, path)
+    }
+}

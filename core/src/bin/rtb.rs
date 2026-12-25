@@ -386,13 +386,13 @@ fn main() {
                 Err(e) => fail(e),
             }
         }
-        ["ev-raw", q, max, req, sort, mp] => {
+        ["ev-raw", q, max, req, sort, mp, rest @ ..] => {
             // relay for a caller on another desktop: hex UTF-16 query in, raw reply bytes out
             use std::io::Write;
             let units: Vec<u16> = (0..q.len() / 4).filter_map(|i| u16::from_str_radix(&q[i * 4..i * 4 + 4], 16).ok()).collect();
             let qs = String::from_utf16_lossy(&units);
             let n = |s: &str| s.parse::<u32>().unwrap_or(0);
-            if let Ok(b) = evipc::query_raw(&qs, n(max), n(req), n(sort), *mp == "1", std::time::Duration::from_secs(3)) {
+            if let Ok(b) = evipc::query_raw(&qs, rest.first().map(|s| n(s)).unwrap_or(0), n(max), n(req), n(sort), *mp == "1", std::time::Duration::from_secs(3)) {
                 let _ = std::io::stdout().write_all(&b);
             }
         }

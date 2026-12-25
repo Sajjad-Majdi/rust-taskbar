@@ -60,9 +60,9 @@ fn make(dev: &'static Dev, l: Look) {
             s.act(a);
         }
     };
-    let files = |n, text: &str| {
+    let files = |a| {
         if let Some(s) = service() {
-            s.search_files(n, text);
+            s.search_files(a);
         }
     };
     if let Err(e) = menu::create(dev, l, act, files, |t| put(Msg::Tell(t))) {
@@ -144,13 +144,36 @@ pub(super) fn said() {
                 let at = with_app(|a| a.tile_on_screen(&id)).flatten();
                 menu::fly_to(at);
             }
+            Msg::Tell(Tell::Window(h)) => unsafe {
+                let h = HWND(h as *mut _);
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindowAsync(h, SW_RESTORE);
+                }
+                SwitchToThisWindow(h, true);
+            },
+            Msg::Tell(Tell::Calendar) => {
+                with_app(|a| {
+                    let i = a.menu_on.unwrap_or(0);
+                    a.open_panel(PanelKind::Calendar, i)
+                });
+            }
         }
     }
 }
 
 impl App {
-    /// The Start button, the Windows key, Search: the menu opens on this bar, or closes.
+    /// The magnifier: the menu opens as a search of everything, or closes.
+    pub(super) fn search_menu(&mut self, i: usize, key: bool) {
+        if menu::is_open() && self.menu_on == Some(i) && !menu::is_seeking() {
+            return menu::seek();
+        }
+        self.menu(i, key, true);
+    }
+    /// The Start button, the Windows key: the menu opens on this bar, or closes.
     pub(super) fn toggle_menu(&mut self, i: usize, key: bool) {
+        self.menu(i, key, false);
+    }
+    fn menu(&mut self, i: usize, key: bool, search: bool) {
         let here = self.menu_on == Some(i);
         if menu::is_open() {
             if here {
@@ -164,7 +187,7 @@ impl App {
         self.menu_on = Some(i);
         // the island comes out first: the menu grows out of its button
         self.reveal(i, APPS);
-        menu::open(place, key);
+        if search { menu::open_search(place, key) } else { menu::open(place, key) }
         self.close_panel();
         self.fold_check();
     }

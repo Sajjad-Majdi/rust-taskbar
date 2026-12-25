@@ -13,13 +13,16 @@ mod menu;
 mod pages;
 mod parts;
 mod popup;
+mod respage;
 mod scene;
+pub mod shots;
 mod signs;
 mod text;
 mod when;
 mod win;
 
 use crate::gfx::*;
+use rtbcore::startmenu::files::Ask;
 use rtbcore::startmenu::{Act, News};
 use std::rc::Rc;
 use windows::Win32::Foundation::RECT;
@@ -54,19 +57,57 @@ pub enum Tell {
     Closed,
     /// an app was opened: its picture flies to its place in the bar; the bar answers with `fly_to`
     Launched(String),
+    /// an open window was chosen: it comes in front
+    Window(isize),
+    /// the calendar was asked for
+    Calendar,
 }
 
 /// An app's icon through Windows' shell. The id may be a file.
 fn shell(id: &str, px: u32) -> Option<rtbcore::icons::Image> {
     let of = |s: &str| rtbcore::icons::shell_icon(s, px);
+    if let Some(file) = id.strip_prefix("file:") {
+        // (nothing on another computer is read for a small picture)
+        let ext = file.rsplit_once('.').map(|x| x.1.to_lowercase()).unwrap_or_default();
+        return if file.starts_with(r"\\") { None } else { rtbcore::icons::shell_thumb(file, px) }.or_else(|| ending_icon(&ext));
+    }
+    if let Some(ext) = id.strip_prefix("ext:") {
+        return ending_icon(ext);
+    }
     if let Some(file) = id.strip_prefix(rtbcore::apps::PATH) {
         return of(file);
     }
     of(&format!("shell:AppsFolder\\{id}")).or_else(|| of(id))
 }
 
+/// The icon Windows gives to files with this ending ("" none, "/" a folder); no file is touched.
+fn ending_icon(ext: &str) -> Option<rtbcore::icons::Image> {
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+    use windows::Win32::UI::Shell::*;
+    use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+    use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+    let (name, attr) = match ext {
+        "/" => ("folder".to_string(), FILE_ATTRIBUTE_DIRECTORY),
+        "" => ("file".to_string(), FILE_ATTRIBUTE_NORMAL),
+        e => (format!("file.{e}"), FILE_ATTRIBUTE_NORMAL),
+    };
+    let w = rtbcore::util::wide(&name);
+    let mut i = SHFILEINFOW::default();
+    unsafe {
+        if SHGetFileInfoW(windows::core::PCWSTR(w.as_ptr()), attr, Some(&mut i), size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) == 0 {
+            return None;
+        }
+        // 48 pixels: every icon has a real picture of that size
+        let l: IImageList = SHGetImageList(SHIL_EXTRALARGE as i32).ok()?;
+        let icon = l.GetIcon(i.iIcon, ILD_TRANSPARENT.0).ok()?;
+        let img = rtbcore::icons::hicon_to_image(icon, 48).map(rtbcore::icons::Image::trim_excess_padding);
+        let _ = DestroyIcon(icon);
+        img
+    }
+}
+
 /// Made once, hidden, right after the bar is up; `act` does what the user asked for, `files` starts a file search.
-pub fn create(dev: &'static Dev, look: Look, act: impl Fn(Act) + 'static, files: impl Fn(u64, &str) + 'static, tell: impl Fn(Tell) + 'static) -> windows::core::Result<()> {
+pub fn create(dev: &'static Dev, look: Look, act: impl Fn(Act) + 'static, files: impl Fn(Ask) + 'static, tell: impl Fn(Tell) + 'static) -> windows::core::Result<()> {
     // tests: RTB_GLASS_TEST=RRGGBB stands for the screen behind (a hidden desktop has none)
     let glass = std::env::var("RTB_GLASS_TEST").ok().and_then(|s| u32::from_str_radix(&s, 16).ok()).map(C::hex);
     win::create(dev, look, win::Setup { load: std::sync::Arc::new(shell), glass }, None, Rc::new(act), Rc::new(files), Rc::new(tell))
@@ -77,6 +118,18 @@ pub fn destroy() {
 /// `key`: by the Windows key (the keyboard leads until the mouse moves).
 pub fn open(at: Place, key: bool) {
     win::with(|m| m.open(at, key))
+}
+/// Open for a search of everything: the filters and the last used files are there before a letter is typed.
+pub fn open_search(at: Place, key: bool) {
+    win::with(|m| m.open_search(at, key))
+}
+/// It is open and shows the search page of the magnifier.
+pub fn is_seeking() -> bool {
+    win::read(|m| m.open && m.seek).unwrap_or(false)
+}
+/// It is open: the first page becomes the search of everything.
+pub fn seek() {
+    win::with(|m| m.go_seek())
 }
 pub fn close() {
     win::with(|m| m.close())

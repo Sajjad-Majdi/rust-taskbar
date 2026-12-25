@@ -89,6 +89,11 @@ pub fn page(id: &str) -> Option<&'static str> {
     DEFS.iter().find(|d| d.id == id).map(|d| d.page).filter(|p| !p.is_empty())
 }
 
+/// Is this page of Windows Settings one of the menu's own rows?
+pub fn has_page(uri: &str) -> bool {
+    DEFS.iter().any(|d| d.page == uri)
+}
+
 pub fn from_id(id: &str) -> Option<&'static str> {
     DEFS.iter().find(|d| d.id == id).map(|d| d.id)
 }

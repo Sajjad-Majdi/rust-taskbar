@@ -67,6 +67,15 @@ fn main() {
         });
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
+    // pictures of the Start menu, on a hidden desktop only: --menu-shot DIR --steps "search;text=report;wait=900;shot=a"
+    if let Some(dir) = val("--menu-shot") {
+        let _com = rtbcore::util::Com::init();
+        let r = gfx::Dev::new().map_err(|e| e.message()).and_then(|d| startmenu::shots::run(Box::leak(Box::new(d)), &dir, &val("--steps").unwrap_or_default(), !flag("--light"), val("--scale").and_then(|s| s.parse().ok()).unwrap_or(1.0)));
+        if let Err(e) = &r {
+            let _ = std::fs::write(format!("{dir}\\shots.log"), e);
+        }
+        std::process::exit(r.is_err() as i32);
+    }
     let target = if flag("--real-taskbar") {
         rtbcore::taskbar::allow_real(true);
         Some(rtbcore::taskbar::Target::Real)

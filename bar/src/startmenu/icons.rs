@@ -304,19 +304,34 @@ pub struct Icons {
 
 impl Icons {
     /// `wake` is called on the worker's thread when pictures are there.
-    pub fn new(k: &Rc<Kit>, load: Load, wake: impl Fn() + Send + 'static) -> Rc<Icons> {
+    pub fn new(k: &Rc<Kit>, load: Load, wake: impl Fn() + Send + Sync + 'static) -> Rc<Icons> {
         let (ask, todo) = channel::<(String, u32)>();
         let (out, got) = channel();
-        let _ = std::thread::Builder::new().name("start-icons".into()).spawn(move || {
-            let _c = rtbcore::util::Com::init();
-            while let Ok((id, px)) = todo.recv() {
-                let img = load(&id, px).map(|i| exact(i, px));
-                if out.send((id, px, img)).is_err() {
-                    break;
+        // small pictures of images and films take long: they have a worker of their own and hold up no icon
+        let (slow, films) = channel::<(String, u32)>();
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(wake);
+        for (todo, slow) in [(todo, Some(slow)), (films, None)] {
+            let (load, out, wake) = (load.clone(), out.clone(), wake.clone());
+            let _ = std::thread::Builder::new().name("start-icons".into()).spawn(move || {
+                let _c = rtbcore::util::Com::init();
+                let mut wait: Vec<(String, u32)> = vec![];
+                loop {
+                    wait.extend(todo.try_iter());
+                    // of the files, what was asked for last is on the screen now; apps come in their order
+                    let next = wait.iter().rposition(|w| w.0.starts_with("file:") || w.0.starts_with("ext:")).or((!wait.is_empty()).then_some(0));
+                    let Some((id, px)) = next.map(|i| wait.remove(i)).or_else(|| todo.recv().ok()) else { break };
+                    if let Some(s) = slow.as_ref().filter(|_| id.starts_with("file:")) {
+                        let _ = s.send((id, px));
+                        continue;
+                    }
+                    let img = load(&id, px).map(|i| exact(i, px));
+                    if out.send((id, px, img)).is_err() {
+                        break;
+                    }
+                    wake();
                 }
-                wake();
-            }
-        });
+            });
+        }
         Rc::new(Icons { k: k.clone(), map: RefCell::default(), ask, got, colors: RefCell::default(), scale: Cell::new(1.0), drop: Cell::new(0.2), waiting: Cell::new(0), light: Cell::new(false) })
     }
 
@@ -331,6 +346,14 @@ impl Icons {
                     let e = self.map.borrow().get(&(Pict::App(id.clone()), px, shadow)).cloned();
                     if let Some(e) = e.filter(|e| !e.got.get()) {
                         self.app(&e, &img, px, shadow);
+                        // the picture of its kind stands in for a file whose own one is not here yet
+                        if let (Some(ext), Ok(p)) = (id.strip_prefix("ext:"), e.brush.Surface()) {
+                            for ((w, n, _), o) in self.map.borrow().iter() {
+                                if *n == px && !o.got.get() && matches!(w, Pict::App(f) if f.starts_with("file:") && ending(f) == ext) {
+                                    let _ = o.brush.SetSurface(&p);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -394,6 +417,15 @@ impl Icons {
             let _ = self.ask.send(a);
         }
     }
+    /// The small pictures of files are many: only some hundred are kept.
+    pub fn forget_files(&self) {
+        let mut m = self.map.borrow_mut();
+        let own = |w: &Pict| matches!(w, Pict::App(id) if id.starts_with("file:"));
+        if m.keys().filter(|k| own(&k.0)).count() > 400 {
+            m.retain(|k, _| !own(&k.0));
+            self.colors.borrow_mut().retain(|id, _| !id.starts_with("file:"));
+        }
+    }
     /// Forget pictures nobody shows any more (a new scale).
     pub fn clear(&self) {
         self.map.borrow_mut().clear();
@@ -410,6 +442,13 @@ impl Icons {
         let white = C(1.0, 1.0, 1.0, 1.0);
         let pic = match what {
             Pict::App(id) => {
+                if id.starts_with("file:")
+                    && let Some(k) = self.get(&Pict::App(format!("ext:{}", ending(id))), px, shadow)
+                    && k.got.get()
+                    && let Ok(p) = k.brush.Surface()
+                {
+                    let _ = e.brush.SetSurface(&p);
+                }
                 self.waiting.set(self.waiting.get() + 1);
                 let _ = self.ask.send((id.clone(), px));
                 None
@@ -439,6 +478,11 @@ impl Icons {
         self.map.borrow_mut().insert(key, e.clone());
         Some(e)
     }
+}
+
+/// A file's ending in small letters.
+fn ending(name: &str) -> String {
+    name.rsplit_once('.').map(|x| x.1.to_lowercase()).unwrap_or_default()
 }
 
 /// Mostly almost white: it needs an edge to be seen on a light ground.

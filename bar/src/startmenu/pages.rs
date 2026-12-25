@@ -4,6 +4,7 @@ use super::edit::Edit;
 use super::icons::{Icon, Pict, sign_icon};
 use super::parts::*;
 use super::popup::{shade_around, shade_picture};
+use super::respage::ResPage;
 use super::scene::*;
 use super::text::{self, Label, Sty};
 use rtbcore::startmenu::favs;
@@ -56,7 +57,7 @@ impl Sign {
 /// A list's own scroll bar.
 pub struct Bar {
     root: ContainerVisual,
-    shape: Shape,
+    pub(super) shape: Shape,
     /// the list's right end, its top and height in the page
     pub x: f32,
     pub top: f32,
@@ -67,7 +68,7 @@ pub struct Bar {
 }
 
 impl Bar {
-    fn new(cx: &Cx, s: &Scroll, x: f32, top: f32, into: &VisualCollection) -> Result<Bar> {
+    pub(super) fn new(cx: &Cx, s: &Scroll, x: f32, top: f32, into: &VisualCollection) -> Result<Bar> {
         let (k, z) = (&cx.k, &cx.z);
         let root = k.group()?;
         let mut shape = Shape::new(k, z.p(3.0), cx.t.tx2, None)?;
@@ -362,7 +363,7 @@ impl Search {
         let lh = z.sh;
         let left = z.p(52.0);
         let mut ph = Label::new(k, t.tx2)?;
-        ph.set(k, "Search apps, files and settings", &Sty::new(z.sfs, 400, lh), r.w);
+        ph.set(k, "Search apps, files, settings and more", &Sty::new(z.sfs, 400, lh), r.w);
         ph.place(k, r.x + z.p(57.0), r.y, How::Now);
         c.InsertAtTop(&ph.pic.sprite)?;
         let st = Sty::new(z.sfs, 400, lh);
@@ -673,7 +674,7 @@ pub struct Page {
 }
 
 impl Page {
-    fn new(cx: &Cx, fy: f32, into: &VisualCollection) -> Result<Page> {
+    pub(super) fn new(cx: &Cx, fy: f32, into: &VisualCollection) -> Result<Page> {
         let (mut n, c) = Node::group(&cx.k)?;
         into.InsertAtTop(&n.v)?;
         n.go(&cx.k, P::O, 0.0, How::Now);
@@ -1632,315 +1633,6 @@ impl SetPage {
 
 fn p_insert(c: &VisualCollection, v: &Visual) -> Result<()> {
     c.InsertAtTop(v)
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// search results
-
-pub struct ResRow {
-    pub key: String,
-    pub row: rtbcore::startmenu::find::Row,
-    pub root: Node,
-    pub wrap: Node,
-    pub icon: Icon,
-    label: Label,
-    pub full: String,
-    marks: Vec<usize>,
-    sub: Option<Label>,
-    hint: Option<(Node, Label, Icon)>,
-    pub knob: Option<Knob>,
-    kids: VisualCollection,
-    pub top: bool,
-    pub y: f32,
-    pub h: f32,
-    on: bool,
-    pub err: bool,
-}
-
-pub struct ResPage {
-    pub p: Page,
-    pub list: Scroll,
-    pub rows: Vec<ResRow>,
-    none: Label,
-    pub bar: Bar,
-}
-
-/// What a result row says, made by the menu from its data.
-pub struct ResFace {
-    pub key: String,
-    pub row: rtbcore::startmenu::find::Row,
-    pub pict: Pict,
-    pub words: String,
-    pub marks: Vec<usize>,
-    pub sub: Option<String>,
-    pub hint: Option<(&'static str, &'static str)>,
-    pub ctl: Option<rtbcore::startmenu::Ctl>,
-    pub gap: bool,
-}
-
-impl ResRow {
-    fn new(cx: &Cx, f: &ResFace, w: f32, into: &VisualCollection) -> Result<ResRow> {
-        let k = &cx.k;
-        let (root, rc) = Node::group(k)?;
-        let (wrap, kids) = Node::group(k)?;
-        rc.InsertAtTop(&wrap.v)?;
-        into.InsertAtTop(&root.v)?;
-        let icon = Icon::new(k, &cx.ic, f.pict.clone(), false, Some(cx.t.tx2))?;
-        kids.InsertAtTop(&icon.visual())?;
-        // (its letters have two colours: a whole picture, not a shape)
-        let mut label = Label::new(k, cx.t.tx)?;
-        label.pic = Pic::new(k, None)?;
-        kids.InsertAtTop(&label.pic.sprite)?;
-        let _ = w;
-        Ok(ResRow { key: f.key.clone(), row: f.row.clone(), root, wrap, icon, label, full: String::new(), marks: vec![], sub: None, hint: None, knob: None, kids, top: false, y: 0.0, h: 0.0, on: false, err: false })
-    }
-    fn set(&mut self, cx: &Cx, f: &ResFace, top: bool, w: f32, h: f32, fresh: bool) -> Result<()> {
-        let (k, z, t) = (&cx.k, &cx.z, &cx.t);
-        let was = self.top;
-        self.row = f.row.clone();
-        self.top = top;
-        self.h = h;
-        self.wrap.pivot(w / 2.0, h / 2.0);
-        self.icon.change(f.pict.clone());
-        let how = if fresh { How::Now } else { ease(200.0) };
-        let mid = z.p(16.0) + z.p(40.0) / 2.0;
-        let sign = matches!(f.pict, Pict::Sign(_));
-        let side = match (sign, top) {
-            (true, true) => 27.0,
-            (true, false) => 21.0,
-            (false, true) => 40.0,
-            _ => 28.0,
-        };
-        self.icon.place(mid, h / 2.0, z.p(side), how);
-        self.icon.ink(if top { t.acc } else { t.tx2 }, 200.0);
-        // what stands at the right end first: it decides how much room the words have
-        let right = w - z.p(16.0);
-        let lh = |s: f32| (1.33 * s).round();
-        if let (Some(c), None) = (f.ctl, &self.knob) {
-            self.knob = Knob::new(cx, c, right, h, &self.kids)?;
-        } else if let (Some(c), Some(n)) = (f.ctl, &mut self.knob) {
-            if was != top {
-                n.off();
-                self.knob = Knob::new(cx, c, right, h, &self.kids)?;
-            } else {
-                n.set(cx, c, 200.0);
-            }
-        }
-        let mut used = self.knob.as_ref().map(|n| n.width(cx) + z.p(14.0)).unwrap_or(0.0);
-        if let Some((words, sign)) = f.hint {
-            if self.hint.is_none() {
-                let (mut n, c) = Node::group(k)?;
-                self.kids.InsertAtTop(&n.v)?;
-                n.go(k, P::O, 0.0, How::Now);
-                let l = Label::new(k, t.tx2)?;
-                let i = Icon::new(k, &cx.ic, Pict::SignW(sign, 17), false, Some(t.tx2))?;
-                c.InsertAtTop(&l.pic.sprite)?;
-                c.InsertAtTop(&i.visual())?;
-                self.hint = Some((n, l, i));
-            }
-            self.say(cx, words, sign, w);
-        }
-        if let Some(s) = &f.sub
-            && !self.err
-        {
-            let l = match &mut self.sub {
-                Some(l) => l,
-                None => {
-                    let l = Label::new(k, t.tx2)?;
-                    self.kids.InsertAtTop(&l.pic.sprite)?;
-                    self.sub.insert(l)
-                }
-            };
-            let st = Sty::new(0.9 * z.fs, 400, lh(0.9 * z.fs));
-            l.set(k, s, &st, (w * 0.4).round());
-            used += l.w + z.p(14.0);
-        }
-        self.sub_at(cx, w, How::Now);
-        // the words
-        let size = z.fs * if top { 1.3 } else { 1.06 };
-        let mut st = Sty::new(size, if top { 600 } else { 400 }, lh(size));
-        if top {
-            st = st.display();
-        }
-        let left = z.p(16.0) + z.p(40.0) + z.p(14.0);
-        let hint = self.hint.as_ref().map(|h| h.1.w + z.p(22.0 + 14.0)).unwrap_or(0.0);
-        let room = right - left - used - hint - z.p(8.0) - z.p(14.0);
-        (self.full, self.marks) = (f.words.clone(), f.marks.clone());
-        self.label.set_marked(k, &f.words, &st, room, &f.marks, Some((t.tx, t.acc)));
-        self.label.place(k, left, ((h - st.lh) / 2.0).round(), How::Now);
-        if was != top && !fresh {
-            // the letters grow out of their old size
-            let (ph, r) = (self.label.pic.size.1 as f32, if top { 1.06 / 1.3 } else { 1.3 / 1.06 });
-            self.label.pic.n.pivot(2.0, ph / 2.0);
-            self.label.pic.n.start(k, P::S, Some(r), 1.0, ease(200.0));
-        }
-        Ok(())
-    }
-    fn say(&mut self, cx: &Cx, words: &str, sign: &'static str, w: f32) {
-        let (k, z) = (&cx.k, &cx.z);
-        let Some((n, l, i)) = &mut self.hint else { return };
-        let size = 0.92 * z.fs;
-        let lh = (1.33 * size).round();
-        l.set(k, words, &Sty::new(size, 400, lh), 1e4);
-        i.change(Pict::SignW(sign, 17));
-        let side = z.p(16.0);
-        let all = (l.w + z.p(6.0) + side).ceil();
-        l.place(k, 0.0, ((self.h - lh) / 2.0).round(), How::Now);
-        i.place(all - side / 2.0, ((self.h - side) / 2.0).round() + side / 2.0, side, How::Now);
-        let x = w - z.p(16.0) - all;
-        n.go(k, P::X, x + if self.on { 0.0 } else { z.p(6.0) }, How::Now);
-    }
-    fn sub_at(&mut self, cx: &Cx, w: f32, how: How) {
-        let z = &cx.z;
-        let hint = self.hint.as_ref().filter(|_| self.on).map(|h| (h.1.w + z.p(6.0) + z.p(16.0)).ceil() + z.p(14.0)).unwrap_or(0.0);
-        if let Some(l) = &mut self.sub {
-            let lh = (1.33 * 0.9 * z.fs).round();
-            l.place(&cx.k, (w - z.p(16.0) - hint - l.w).round(), ((self.h - lh) / 2.0).round(), how);
-        }
-    }
-    pub fn hover(&mut self, cx: &Cx, on: bool, w: f32) {
-        self.on = on;
-        let (k, z) = (&cx.k, &cx.z);
-        if let Some((n, l, _)) = &mut self.hint {
-            let x = w - z.p(16.0) - (l.w + z.p(6.0) + z.p(16.0)).ceil();
-            n.go(k, P::O, on as u8 as f32, ease(140.0));
-            n.go(k, P::X, x + if on { 0.0 } else { z.p(6.0) }, ease(220.0));
-        }
-        if let Some(n) = &mut self.knob {
-            n.hover(cx, on);
-        }
-        self.sub_at(cx, w, ease(220.0));
-    }
-    pub fn press(&mut self, cx: &Cx, on: bool) {
-        self.wrap.go(&cx.k, P::S, if on { 0.955 } else { 1.0 }, if on { PRESS } else { LETGO });
-        if let Some(n) = &mut self.knob {
-            n.press(cx, on);
-        }
-    }
-    /// The sum was copied: the row says so for a moment.
-    pub fn told(&mut self, cx: &Cx, words: &str, sign: &'static str, w: f32) {
-        self.say(cx, words, sign, w);
-        if let Some((n, ..)) = &mut self.hint {
-            n.start(&cx.k, P::O, Some(0.0), 1.0, ease(140.0));
-        }
-    }
-    pub fn missing(&mut self, cx: &Cx, words: &str, w: f32) {
-        self.err = true;
-        let size = 0.9 * cx.z.fs;
-        if let Some(l) = &mut self.sub {
-            l.set(&cx.k, words, &Sty::new(size, 400, (1.33 * size).round()), (w * 0.4).round());
-            l.pic.color(&cx.k, cx.t.danger, 150.0);
-        }
-        self.sub_at(cx, w, How::Now);
-        shake(cx, &mut self.wrap);
-    }
-    pub fn cut(&self) -> bool {
-        self.label.cut
-    }
-    fn tint(&mut self, cx: &Cx, ms: f32) {
-        let (k, t) = (&cx.k, &cx.t);
-        self.icon.ink(if self.top { t.acc } else { t.tx2 }, ms);
-        if let Some(l) = &mut self.sub {
-            l.pic.color(k, if self.err { t.danger } else { t.tx2 }, ms);
-        }
-        if let Some((_, l, i)) = &mut self.hint {
-            l.pic.color(k, t.tx2, ms);
-            i.ink(t.tx2, ms);
-        }
-        if let Some(n) = &mut self.knob {
-            n.tint(cx, ms);
-        }
-    }
-}
-
-impl ResPage {
-    fn new(cx: &Cx, into: &VisualCollection) -> Result<ResPage> {
-        let (k, z) = (&cx.k, &cx.z);
-        let p = Page::new(cx, z.p(8.0), into)?;
-        let list = Scroll::new(k, z.bw, z.bh, z.p(18.0))?;
-        p.c.InsertAtTop(&list.n.v)?;
-        let mut none = Label::new(k, cx.t.tx2)?;
-        let size = 1.04 * z.fs;
-        let lh = (1.33 * size).round();
-        none.set(k, "Nothing on this PC matches", &Sty::new(size, 400, lh), z.bw);
-        none.place(k, z.p(16.0), ((z.p(54.0) - lh) / 2.0).round(), How::Now);
-        none.pic.n.go(k, P::O, 0.0, How::Now);
-        list.body.Children()?.InsertAtTop(&none.pic.sprite)?;
-        let bar = Bar::new(cx, &list, z.bw, 0.0, &p.c)?;
-        Ok(ResPage { p, list, rows: vec![], none, bar })
-    }
-    pub fn fill(&mut self, cx: &Cx, list: &[ResFace], none: bool) -> Result<()> {
-        let (k, z) = (&cx.k, &cx.z);
-        self.none.pic.n.go(k, P::O, none as u8 as f32, ease(160.0));
-        let into = self.list.body.Children()?;
-        let mut i = 0;
-        while i < self.rows.len() {
-            if list.iter().any(|f| f.key == self.rows[i].key) {
-                i += 1;
-                continue;
-            }
-            let mut r = self.rows.remove(i);
-            r.wrap.go(k, P::O, 0.0, ease(160.0));
-            r.wrap.go(k, P::Y, z.p(8.0), ease(160.0));
-            let root = Visual2::of(&r.root);
-            let off = move || {
-                let _r = r;
-                root.off();
-            };
-            if k.motion.get() { k.later(0.17, off) } else { off() }
-        }
-        let big = [0.94, 1.0, 1.12][z.class as usize];
-        let mut y = if none { z.p(54.0) } else { 0.0 };
-        for (i, f) in list.iter().enumerate() {
-            let top = i == 0 && !none;
-            let h = z.p((if top { 64.0f32 } else { 43.0 } * big).round());
-            if i > 0 && f.gap {
-                y += z.p(8.0);
-            }
-            let at = self.rows[i..].iter().position(|r| r.key == f.key).map(|a| a + i);
-            let fresh = at.is_none();
-            let at = match at {
-                Some(a) => a,
-                None => {
-                    self.rows.push(ResRow::new(cx, f, z.bw, &into)?);
-                    self.rows.len() - 1
-                }
-            };
-            self.rows.swap(at, i);
-            let r = &mut self.rows[i];
-            r.set(cx, f, top, z.bw, h, fresh)?;
-            r.y = y;
-            r.root.go(k, P::Y, y, if fresh { How::Now } else { bez(240.0, 0.2, 1.0, 0.35, 1.0) });
-            if fresh {
-                r.wrap.start(k, P::O, Some(0.0), 1.0, ease(160.0));
-                r.wrap.start(k, P::Y, Some(z.p(8.0)), 0.0, bez(240.0, 0.3, 1.4, 0.5, 1.0));
-            }
-            y += h;
-        }
-        self.list.len(k, y);
-        self.bar.sync(cx, &self.list);
-        Ok(())
-    }
-    /// Every title gets an empty picture that fades in while the old one fades out; `fill` paints it.
-    pub fn new_titles(&mut self, cx: &Cx) -> Result<()> {
-        let k = &cx.k;
-        for r in &mut self.rows {
-            let mut l = Label::new(k, cx.t.tx)?;
-            l.pic = Pic::new(k, None)?;
-            r.kids.InsertAtTop(&l.pic.sprite)?;
-            l.pic.n.start(k, P::O, Some(0.0), 1.0, ease(300.0));
-            let mut old = std::mem::replace(&mut r.label, l);
-            old.pic.n.go(k, P::O, 0.0, ease(300.0));
-            let off = move || old.pic.n.off();
-            if k.motion.get() { k.later(0.32, off) } else { off() }
-        }
-        Ok(())
-    }
-    fn tint(&mut self, cx: &Cx, ms: f32) {
-        self.none.pic.color(&cx.k, cx.t.tx2, ms);
-        self.rows.iter_mut().for_each(|r| r.tint(cx, ms));
-        self.bar.shape.fill.go(&cx.k, cx.t.tx2, ms);
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
