@@ -316,9 +316,10 @@ impl Icons {
                 let _c = rtbcore::util::Com::init();
                 let mut wait: Vec<(String, u32)> = vec![];
                 loop {
-                    // what was asked for last is on the screen now
                     wait.extend(todo.try_iter());
-                    let Some((id, px)) = wait.pop().or_else(|| todo.recv().ok()) else { break };
+                    // of the files, what was asked for last is on the screen now; apps come in their order
+                    let next = wait.iter().rposition(|w| w.0.starts_with("file:") || w.0.starts_with("ext:")).or((!wait.is_empty()).then_some(0));
+                    let Some((id, px)) = next.map(|i| wait.remove(i)).or_else(|| todo.recv().ok()) else { break };
                     if let Some(s) = slow.as_ref().filter(|_| id.starts_with("file:")) {
                         let _ = s.send((id, px));
                         continue;

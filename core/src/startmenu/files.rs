@@ -210,7 +210,7 @@ impl Finder {
         // a longer form of a text that found few files finds few as well; so does a long word
         let text = a.text.trim().to_lowercase();
         let longest = text.split_whitespace().map(|w| w.chars().count()).max().unwrap_or(0);
-        let few = if !self.last.0.is_empty() && text.contains(&self.last.0) { self.last.1 <= 3 * FEW } else { longest >= 5 };
+        let few = if !self.last.0.is_empty() && text.contains(&self.last.0) { self.last.1 <= 3 * FEW } else { longest >= if text.is_ascii() { 5 } else { 3 } };
         self.last = (String::new(), 0);
         if few && self.at_once(&a.text, a) {
             if self.total() == 0 {
@@ -376,9 +376,10 @@ impl Finder {
 /// So many files come with one question.
 const FEW: usize = 1000;
 
+/// (The attributes are not in its index: asking for them costs a look at the disk for each file.)
 /// One question, the newest first: how many there are, and `most` of them from number `from` on.
 fn ask_everything(q: &str, from: usize, most: usize) -> Result<(usize, Vec<FileHit>), String> {
-    let r = evipc::query_from(q, from as u32, most as u32, evipc::REQ_NAME | evipc::REQ_PATH | evipc::REQ_SIZE | evipc::REQ_MODIFIED | evipc::REQ_ATTRS, evipc::SORT_DATE_MODIFIED_DESC, false, Duration::from_millis(2500))?;
+    let r = evipc::query_from(q, from as u32, most as u32, evipc::REQ_NAME | evipc::REQ_PATH | evipc::REQ_SIZE | evipc::REQ_MODIFIED, evipc::SORT_DATE_MODIFIED_DESC, false, Duration::from_millis(2500))?;
     Ok((r.total as usize, r.items.into_iter().map(|i| FileHit { path: i.full(), name: i.name, folder: i.is_dir, size: i.size.filter(|_| !i.is_dir), when: super::reg::unix(i.modified) }).collect()))
 }
 

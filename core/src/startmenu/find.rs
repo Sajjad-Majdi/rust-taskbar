@@ -157,8 +157,8 @@ pub fn find(data: &Snapshot, wins: &[WinInfo], text: &str, kind: Kind) -> Found 
             rows.push((Row::Sum { shown, copy }, false));
         }
         if let Some(a) = crate::answers::answer(text) {
-            let today = a.lines.iter().find(|l| l.1).or(a.lines.first()).map(|l| format!(" \u{b7} \u{2068}{}\u{2069}", l.0)).unwrap_or_default();
-            rows.push((Row::Day { title: a.title, sub: format!("{} \u{b7} \u{2068}{}\u{2069}{today}", a.sub, a.hijri) }, false));
+            let today = a.lines.iter().find(|l| l.1).or(a.lines.first()).map(|l| format!("\u{200e} \u{b7} \u{200f}{}\u{200e}", l.0)).unwrap_or_default();
+            rows.push((Row::Day { title: a.title, sub: format!("{} \u{b7} \u{200f}{}\u{200e}{today}", a.sub, a.hijri) }, false));
         }
     }
     let sure = !rows.is_empty();
