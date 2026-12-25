@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use windows::Win32::UI::Shell::*;
 use windows::core::{GUID, PCWSTR};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct App {
     pub name: String,
     /// parsing name inside AppsFolder: an AUMID ("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "Chrome") or a

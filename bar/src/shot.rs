@@ -77,6 +77,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         cfg.pins = default_pins(&apps);
     }
     cfg.start_defaults(&apps);
+    cfg.init_home(&apps);
     step("apps");
     let mut m = Model::new(cfg);
     m.apps = apps;
@@ -153,6 +154,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "names" => m.cfg.st.names = n > 0.0,
             "cols" => m.cfg.st.cols = n as u8,
             "low" => m.cfg.st.field_low = n > 0.0,
+            "groups" => m.browse_groups = n > 0.0,
             "allwide" => m.all_wide = n > 0.0,
             "page" => (m.cfg.st.w, m.cfg.st.h) = PAGE_STEPS[(n as usize).min(2)],
             "wide" => m.cfg.st.wide = vec![SEC_FAVS.to_string()],
@@ -180,6 +182,17 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "maxapp" => maxapp = n as u8,
             "maxmode" => m.cfg.max_mode = if n > 0.0 { MAX_RESERVE } else { MAX_FULL },
             "foldk" => foldk = Some(n),
+            // Offscreen runs cannot receive taskband messages from the
+            // interactive desktop. Exercise a red overlay with the actual
+            // Telegram window title and shell icon when explicitly requested.
+            "previewbadge" if n > 0.0 => {
+                for w in m.windows.iter().filter(|w| telegram_count(w).is_some()) {
+                    let red = icons::Image { w: 1, h: 1, px: vec![40, 40, 220, 255] };
+                    m.win_badges.insert(w.hwnd, tray::WinBadge {
+                        hwnd: w.hwnd, overlay_rgba: Some(std::sync::Arc::new(red)), ..Default::default()
+                    });
+                }
+            }
             "magnify" => m.cfg.magnify = n > 0.0,
             "full" => m.cfg.full = n > 0.0,
             "appsleft" => m.cfg.apps_left = n > 0.0,
@@ -367,6 +380,12 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 // start-drag-merge = resting on a folder (it joins it), start-drag-new = below the last group
                 (m.restart_due, m.can_hibernate) = settings::power_state();
                 m.face = settings::account_picture();
+                if o.panel.starts_with("start-folder") || o.panel.starts_with("start-drag") || o.panel == "start-menu" {
+                    m.browse_groups = true;
+                }
+                if o.panel == "start-letters" {
+                    m.all_wide = true;
+                }
                 if o.panel == "start-toast" {
                     m.toast = Some(("Codex is in Programming".into(), std::time::Instant::now(), true));
                 }

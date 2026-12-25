@@ -763,18 +763,45 @@ pub fn apply_full_work_area(t: &Target, st: &mut State) -> Vec<RECT> {
 // hide / restore
 
 pub fn hide(t: &Target, owner_pid: u32) -> Res<Value> {
+    hide_now(t, owner_pid)
+}
+
+/// Explorer's taskbar the last `hide` met (0: none yet).
+static KNOWN_TRAY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// How often Explorer came (again) while the bar runs: the bar reads its apps and missing icons again then.
+static SHELL_CAME: AtomicU32 = AtomicU32::new(0);
+
+pub fn shell_came() -> u32 {
+    SHELL_CAME.load(Ordering::SeqCst)
+}
+
+/// Has Explorer made its taskbar yet (this session's sign-in)?
+pub fn explorer_here() -> bool {
+    shell_tray(&Target::Real) != 0
+}
+
+fn shell_tray(t: &Target) -> isize {
+    tray_windows(t).into_iter().find(|&h| class_name(h) == t.classes()[0]).map(|h| h.0 as isize).unwrap_or(0)
+}
+
+fn hide_now(t: &Target, owner_pid: u32) -> Res<Value> {
     if t.is_real() && !ALLOW_REAL.load(Ordering::SeqCst) {
         return Err("hiding the real Windows taskbar needs the explicit --real-taskbar flag".into());
     }
     let _g = state_lock();
     let mut st = State::load(t);
+    // started by the sign-in task the bar may be here before Explorer: then there is no taskbar to ask, and what
+    // Windows would answer now is not the user's setting. TaskbarCreated brings us here again
+    let shell = shell_tray(t) != 0;
+    KNOWN_TRAY.store(shell_tray(t), Ordering::SeqCst);
     if !st.hidden {
-        st.saved = monitors::list().iter().map(|m| (m.rect, m.work)).collect();
-        // an old state that never got back (see restore) is still the true original
-        if st.orig_abstate.is_none() {
-            st.orig_abstate = Some(appbar_state(t));
-        }
+        // without saved work areas a restore works them out from where the taskbar is
+        st.saved = if shell { monitors::list().iter().map(|m| (m.rect, m.work)).collect() } else { vec![] };
         st.simulated.clear();
+    }
+    // an old state that never got back (see restore) is still the true original
+    if st.orig_abstate.is_none() && shell {
+        st.orig_abstate = Some(appbar_state(t));
     }
     if st.kept {
         log("hide: the taskbar was kept auto-hidden since the last session (no flash at sign-in)");
@@ -783,6 +810,10 @@ pub fn hide(t: &Target, owner_pid: u32) -> Res<Value> {
     st.hidden = true;
     st.owner_pid = owner_pid;
     st.save(t)?; // write-ahead: the guard can always undo what follows
+    if !shell {
+        log("hide: no Explorer yet; its taskbar goes as soon as it is made");
+        return Ok(json!({"target": t.id(), "hidden_windows": 0, "waiting_for_explorer": true}));
+    }
     let ws = tray_windows(t);
     show_all(&ws, false, Duration::from_millis(300));
     // windows run under our bar: Explorer frees its strip only while its taskbar auto-hides (FEATURES.md);
@@ -1185,10 +1216,14 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
     unsafe {
         let tc = MSG_TASKBAR_CREATED.load(Ordering::SeqCst);
         if m != 0 && m == tc {
-            if is_recent_ms(SELF_ANNOUNCE_MS.load(Ordering::SeqCst), now_ms(), 2500) {
+            // our own broadcast, unless Explorer made its taskbar in the same moment (both start at sign-in)
+            let known = KNOWN_TRAY.load(Ordering::SeqCst);
+            let new_tray = owner_target().is_some_and(|t| shell_tray(&t) != known);
+            if !new_tray && is_recent_ms(SELF_ANNOUNCE_MS.load(Ordering::SeqCst), now_ms(), 2500) {
                 log("owner: TaskbarCreated (self-announce ignored)");
                 return LRESULT(0);
             }
+            SHELL_CAME.fetch_add(1, Ordering::SeqCst);
             // Explorer (re)started and made a new taskbar: hide it now and once more a moment later
             if let Some(t) = owner_target() {
                 log("owner: TaskbarCreated");
@@ -1208,6 +1243,14 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 if let Some(t) = owner_target() {
                     match wp.0 {
                         T_POLL => {
+                            // Explorer came and its broadcast was missed (it was still starting)
+                            if KNOWN_TRAY.load(Ordering::SeqCst) == 0 && shell_tray(&t) != 0 {
+                                log("owner: Explorer's taskbar is there now");
+                                SHELL_CAME.fetch_add(1, Ordering::SeqCst);
+                                let _ = hide(&t, std::process::id());
+                                crate::tray::on_explorer_restart();
+                                SetTimer(Some(h), T_REHIDE, 400, None);
+                            }
                             rehide(&t);
                             work_check(&t);
                         }

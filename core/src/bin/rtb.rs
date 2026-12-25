@@ -192,6 +192,14 @@ fn main() {
                 _ => print(&json!({"quit": "no bar running"})),
             }
         }
+        ["autostart", "off"] => {
+            // the uninstaller: the sign-in task and the Run value of this run name go
+            let name = a.val("--run-name").unwrap_or_else(|| onoff::DEFAULT_RUN_NAME.to_string());
+            match onoff::set_autostart(&name, None) {
+                Ok(()) => print(&json!({"autostart": "off"})),
+                Err(e) => fail(e),
+            }
+        }
         ["taskbar", "status"] => print(&taskbar::status(&target(&a))),
         ["taskbar", "hold"] => {
             let t = target(&a);

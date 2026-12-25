@@ -1406,7 +1406,7 @@ fn run_entries(exe: &str) -> Vec<String> {
 }
 
 /// Not switched off in Task Manager (no StartupApproved value means on; an odd first byte means off).
-fn run_approved(name: &str) -> bool {
+pub(crate) fn run_approved(name: &str) -> bool {
     let (k, n) = (wide(RUN_OK), wide(name));
     let mut b = [0u8; 12];
     let mut sz = b.len() as u32;

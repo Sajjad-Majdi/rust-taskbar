@@ -109,12 +109,35 @@ pub fn dynamic_window_icon(h: HWND) -> Option<isize> {
     None
 }
 
-/// Convert a raw HICON handle into a trimmed straight-BGRA image at `size`.
+/// Keep the original pixels. DrawIconEx stretches small bitmaps with GDI before
+/// Direct2D ever sees them. A second resize then blurs fine edges and digits.
+pub fn native_icon(icon: HICON, fallback: u32) -> Option<Image> {
+    let mut info = ICONINFO::default();
+    let mut side = fallback;
+    unsafe {
+        if GetIconInfo(icon, &mut info).is_ok() {
+            let mut bm = BITMAP::default();
+            let bmp = if info.hbmColor.0.is_null() { info.hbmMask } else { info.hbmColor };
+            if GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) != 0 {
+                side = bm.bmWidth.clamp(1, 512) as u32;
+            }
+            // GetIconInfo creates both of these. The caller still owns the HICON.
+            for b in [info.hbmColor, info.hbmMask] {
+                if !b.0.is_null() {
+                    let _ = DeleteObject(b.into());
+                }
+            }
+        }
+    }
+    hicon_to_image(icon, side)
+}
+
+/// Convert a raw HICON handle without a lossy intermediate resize.
 pub fn icon_from_hicon(hicon: isize, size: u32) -> Option<Image> {
     if hicon == 0 {
         return None;
     }
-    let img = hicon_to_image(HICON(hicon as *mut _), size)?.trim_excess_padding();
+    let img = native_icon(HICON(hicon as *mut _), size)?.trim_excess_padding();
     img.px.chunks_exact(4).any(|p| p[3] > 8).then_some(img)
 }
 
@@ -367,6 +390,19 @@ mod glyph_tests {
         }
         Image { w: 4, h: px.len() as u32, px: v }
     }
+    #[test]
+    fn keep_original_icon_pixels_even_for_magnifier() {
+        use super::*;
+        unsafe {
+            let h = LoadIconW(None, IDI_APPLICATION).unwrap();
+            let small = native_icon(h, 14).unwrap();
+            let zoom = native_icon(h, 72).unwrap();
+            assert_eq!(small.w, zoom.w);
+            assert_eq!(small.px, zoom.px);
+            assert!(zoom.opaque_pixels() > 0);
+        }
+    }
+
     #[test]
     fn light_glyphs_turn_dark_and_colour_stays() {
         let white = img(&[[255, 255, 255, 255], [240, 240, 240, 200], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [250, 250, 250, 255]]);

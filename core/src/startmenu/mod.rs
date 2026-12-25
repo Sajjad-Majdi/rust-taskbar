@@ -1,0 +1,154 @@
+//! The Start menu's data (0.6.0): favourites and groups, categories, recent items, settings, search. No drawing here.
+//!
+//! One worker (`Service`) prepares everything in the background and keeps it: the menu gets a finished `Snapshot`
+//! and never waits for a disk, a registry or a shell call while it opens. What the user does goes back as an `Act`.
+use crate::apps::App;
+use std::sync::Arc;
+
+pub mod find;
+pub mod service;
+
+/// The eight categories, in the order the page shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cat {
+    Dev,
+    Work,
+    Net,
+    Media,
+    Sound,
+    Game,
+    Tool,
+    System,
+}
+
+pub const CATS: [(Cat, &str, &str); 8] = [
+    (Cat::Dev, "dev", "Development"),
+    (Cat::Work, "work", "Office and study"),
+    (Cat::Net, "net", "Internet and chat"),
+    (Cat::Media, "media", "Video and photo"),
+    (Cat::Sound, "sound", "Sound"),
+    (Cat::Game, "game", "Games"),
+    (Cat::Tool, "tool", "Everyday tools"),
+    (Cat::System, "system", "System"),
+];
+
+/// One app as the menu shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub app: App,
+    pub cat: Cat,
+    /// a help file, web link or uninstaller: stands last in the category of its app
+    pub extra: bool,
+    /// how much it is used (`score`: a start's weight halves every 30 days)
+    pub used: f32,
+}
+
+/// What stands on the favourites' grid, in order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fav {
+    App(String),
+    Group(Group),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    /// stays the same while the group lives (motion and the open group go by it)
+    pub key: u32,
+    pub name: String,
+    /// places: 1 (small), 4, 6 or 9
+    pub size: u8,
+    /// app ids
+    pub ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RecentKind {
+    App(String),
+    File { path: String, folder: bool },
+}
+
+/// One line of Recent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recent {
+    pub kind: RecentKind,
+    pub name: String,
+    /// the folder's name for a file ("Documents"); empty for an app
+    pub place: String,
+    /// Unix seconds
+    pub when: u64,
+    /// a newly installed app that was not opened yet: "Recently added"
+    pub fresh: bool,
+}
+
+/// How a setting is changed in the menu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ctl {
+    Switch(bool),
+    /// 0.0..=1.0
+    Slider(f32),
+    /// opens its page of Windows Settings
+    Page,
+    /// lock, sleep, restart, shut down, sign out
+    Power,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Set {
+    /// the design page's id: "dark", "night", "bright", ... "p-off"
+    pub id: &'static str,
+    pub name: &'static str,
+    /// words it is also found by
+    pub words: &'static str,
+    pub ctl: Ctl,
+}
+
+/// Everything the menu shows, finished. Cheap to clone (`Arc` it).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    /// by name, as in All apps
+    pub apps: Vec<Item>,
+    pub favs: Vec<Fav>,
+    /// newest first, favourite apps left out unless they are new
+    pub recent: Vec<Recent>,
+    /// the settings page's 14 first, then the ones only search finds
+    pub sets: Vec<Set>,
+    /// All apps opens with the categories (the last choice)
+    pub all_cats: bool,
+}
+
+/// What the user did. The service carries it out (or only notes it, `dry`), saves, and sends a new `Snapshot` when
+/// something shown changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    /// the whole new order (drag, group, resize, rename, remove, undo): the menu holds the list while it is open
+    Favs(Vec<Fav>),
+    AllCats(bool),
+    MoveCat { id: String, cat: Cat },
+    /// undo of a move: the hand's choice as it was before
+    UnmoveCat { id: String, before: Option<Cat> },
+    Launch(String),
+    LaunchAdmin(String),
+    AppFolder(String),
+    Uninstall(String),
+    OpenFile(String),
+    ShowFile(String),
+    DropRecent(Recent),
+    /// undo of `DropRecent`
+    KeepRecent(Recent),
+    Switch { id: &'static str, on: bool },
+    Slider { id: &'static str, v: f32 },
+    /// open its page of Windows Settings
+    Page(&'static str),
+    Power(&'static str),
+    Web(String),
+}
+
+/// What the service tells the menu. It comes on a worker's thread: post it to the menu's own.
+#[derive(Clone, Debug)]
+pub enum News {
+    Data(Arc<Snapshot>),
+    /// files for the search `gen` (Everything, else Windows' index); an answer for older text is dropped by its number
+    Files { search: u64, files: Vec<find::FileHit> },
+    /// an act failed: a short sentence for the user
+    Failed { act: Act, why: String },
+}

@@ -1,6 +1,6 @@
 [package]
 name = "rtbcore"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "Rust Taskbar: core backend (taskbar control, window list, apps, search, settings, media, progress) and the rtb CLI"
 
@@ -25,7 +25,7 @@ windows-future = "0.2"
 # the AI sign-in window (WebView2; the loader is found at run time, see ailogin.rs)
 webview2-com = "0.38"
 windows = { version = "0.61", features = [
-    "Win32_System_RemoteDesktop", "Win32_System_JobObjects", "Win32_Graphics_Printing", "UI_Notifications", "UI_Notifications_Management",
+    "Win32_System_TaskScheduler", "Win32_Security_Authorization", "Win32_System_RemoteDesktop", "Win32_System_JobObjects", "Win32_Graphics_Printing", "UI_Notifications", "UI_Notifications_Management",
   "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Networking_WinHttp", "Win32_System_Threading", "Win32_System_StationsAndDesktops",
   "Win32_System_LibraryLoader", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel",
   "Win32_System_Registry", "Win32_System_Pipes", "Win32_System_IO", "Win32_Storage_FileSystem",

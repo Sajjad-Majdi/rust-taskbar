@@ -168,6 +168,25 @@ fn fake_taskbar_hide_restore_and_watchdog() {
         let _ = DestroyWindow(primary);
         let _ = DestroyWindow(secondary);
     }
+
+    // 7. started before Explorer (the sign-in task): nothing is asked or saved yet; the taskbar goes when it comes,
+    // its broadcast missed, and a quit brings it back
+    let (hp, _) = desk.spawn(&env.hold_cmd("").replace("60000", "300")).unwrap();
+    assert!(pump_until(8000, || env.log().contains("no Explorer yet")), "log: {}", env.log());
+    assert!(env.state().hidden && env.state().orig_abstate.is_none() && env.state().saved.is_empty());
+    pump_for(700);
+    let late = make_fake(&env.class, (0, 1032, 1920, 48));
+    assert!(pump_until(5000, || !vis(late) && env.state().orig_abstate.is_some()), "the late taskbar was not taken; log: {}", env.log());
+    let ow = owner_window(&env.target).expect("owner window 3");
+    unsafe {
+        let _ = PostMessageW(Some(ow), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    assert!(pump_until(8000, || vis(late)), "the late taskbar did not come back");
+    unsafe {
+        WaitForSingleObject(hp, 5000);
+        let _ = CloseHandle(hp);
+        let _ = DestroyWindow(late);
+    }
     let _ = std::fs::remove_dir_all(&env.data);
 }
 

@@ -23,10 +23,10 @@ pub const LIST_ROW: f32 = 34.0;
 pub const LIST_HEAD: f32 = 36.0;
 const LET_H: f32 = 26.0;
 /// a section's or a group's title band; the room between two of them; between two cards
-const HEAD: f32 = 24.0;
-const GAP: f32 = 10.0;
+const HEAD: f32 = 32.0;
+const GAP: f32 = 14.0;
 const CARD_GAP: f32 = 8.0;
-const REC_H: f32 = 44.0;
+const REC_H: f32 = 50.0;
 const EMPTY_H: f32 = 44.0;
 /// Recently added shows this many apps (two rows of two)
 pub const RECENT_MAX: usize = 4;
@@ -34,8 +34,8 @@ pub const RECENT_MAX: usize = 4;
 const TITLE_H: f32 = 23.0;
 const FOOT_H: f32 = 5.0;
 /// a name's line under an icon, and its size
-const NAME_H: f32 = 15.0;
-const NAME_PX: f32 = 11.5;
+const NAME_H: f32 = 19.0;
+const NAME_PX: f32 = 13.0;
 /// radii: cards and panels, everything inside them
 pub const R_CARD: f32 = 14.0;
 pub const R_CELL: f32 = 10.0;
@@ -132,7 +132,10 @@ pub fn met(m: &Model, w: f32, s: f32) -> Met {
     if (card - gap) % 2.0 != 0.0 {
         card += 1.0;
     }
-    let fit = (((w + gap) / (st.cell_min() * s)).floor() as usize).clamp(3, 14);
+    // Two-row folders share a tighter grid so a small fourth folder can
+    // stay beside three two-column ones. Pins keep their own stable pitch.
+    let pitch = if m.browse_groups && !m.start_edit && st.names { st.cell_min() - 10.0 } else { st.cell_min() };
+    let fit = (((w + gap) / (pitch * s)).floor() as usize).clamp(3, 14);
     let cols = if st.cols == 0 { fit } else { (st.cols as usize).min(((w + gap) / ((st.icon_px() + 12.0) * s)).floor() as usize).max(3) };
     let cw = (w + gap) / cols as f32;
     Met { cols, cw, gap, icon, row, title, card, unit: ((card - gap) / 2.0).round() }
@@ -268,6 +271,17 @@ pub struct Geo {
 /// The columns in the middle part `area`, eased while the All apps column comes, goes, spreads or changes sides.
 /// `alone`: no section shows, the list has the page to itself.
 pub fn geo(m: &mut Model, area: R, alone: bool, s: f32) -> Geo {
+    if m.all_wide && !m.start_edit {
+        // A full list has no underlying grid to resize or hit during its fade.
+        let h = (LIST_HEAD * s).round();
+        return Geo {
+            list: area,
+            body: R::new(area.x + (6.0 * s).round(), area.y + h, area.w - (12.0 * s).round(), area.h - h),
+            right: area,
+            wide: 1.0,
+            me: met(m, area.w, s),
+        };
+    }
     let shown = !m.cfg.start_hidden.iter().any(|k| k == SEC_ALL);
     let carried = m.secdrag.clone().filter(|d| d.moved && d.key == SEC_ALL);
     let right_side = match &carried {
@@ -276,7 +290,7 @@ pub fn geo(m: &mut Model, area: R, alone: bool, s: f32) -> Geo {
     };
     let ak = m.fx.get("st:all", if shown { 1.0 } else { 0.0 }, 0.26);
     let side = m.fx.get("st:side", if right_side { 1.0 } else { 0.0 }, 0.26);
-    let wide = m.fx.get("st:wide", if shown && (m.all_wide || alone) && !m.start_edit { 1.0 } else { 0.0 }, 0.32);
+    let wide = m.fx.get("st:wide", if shown && alone && !m.start_edit { 1.0 } else { 0.0 }, 0.32);
     let gap = (16.0 * s).round();
     let lw_col = (area.w * 0.27).clamp(190.0 * s, 248.0 * s).round();
     let lw = ((lw_col + (area.w - lw_col) * wide) * ak).round();
@@ -414,21 +428,15 @@ pub fn colour_of(m: &Model, item: &str) -> Option<C> {
 /// A raised card: a soft contact shadow, a light surface of the page's own hue (tinted with the folder's colour), a
 /// bright upper edge. The pointer lifts it a little, a press sinks it.
 pub fn card(cv: &Canvas, t: &Theme, r: R, rad: f32, tint: Option<C>, hot: f32, down: f32, s: f32) {
-    let sw = 1.0_f32.max(s.floor());
-    cv.shadow_outside(r, rad, 1.5 * s, 6.0 * s, (if t.dark { 0.34 + 0.12 * hot } else { 0.12 + 0.08 * hot }) * (1.0 - 0.6 * down));
-    if t.dark {
-        cv.fill_round(r, rad, t.lift.a(0.088 + 0.045 * hot - 0.03 * down));
-        if let Some(c) = tint {
-            cv.fill_round(r, rad, c.a(0.20 + 0.05 * hot));
-        }
-        cv.stroke_round_vgrad_stops(r.inset(sw * 0.5, sw * 0.5), rad - sw * 0.5, &[(0.0, t.lift.a(0.26 + 0.12 * hot)), (0.3, t.lift.a(0.13 + 0.08 * hot)), (1.0, t.lift.a(0.07 + 0.06 * hot))], sw);
-    } else {
-        cv.fill_round(r, rad, t.tile.mix(t.accent, 0.03).a(0.66 + 0.16 * hot - 0.10 * down));
-        if let Some(c) = tint {
-            cv.fill_round(r, rad, c.a(0.13 + 0.04 * hot));
-        }
-        cv.stroke_round_vgrad_stops(r.inset(sw * 0.5, sw * 0.5), rad - sw * 0.5, &[(0.0, t.tile.a(0.95)), (0.25, t.tile.a(0.55)), (1.0, t.sink.a(0.07))], sw);
-        cv.stroke_round(r, rad, t.sink.a(0.09 + 0.05 * hot), sw);
+    let base = if t.dark { t.lift.a(0.045) } else { t.tile.a(0.48) };
+    cv.fill_round(r, rad, base);
+    if let Some(c) = tint {
+        cv.fill_round(r, rad, c.a(0.13));
+    }
+    cv.fill_round(r, rad, t.hover.a(t.hover.3 * hot));
+    cv.fill_round(r, rad, t.press.a(t.press.3 * down));
+    if hot > 0.0 {
+        cv.stroke_round(r, rad, t.accent.a(0.24 * hot), s);
     }
 }
 
@@ -437,10 +445,23 @@ pub fn fit(cv: &Canvas, name: &str, size: f32, weight: u32, w: f32) -> (String, 
     if cv.measure(name, size, weight) <= w {
         return (name.to_string(), false);
     }
-    match short_name(name) {
-        Some(n) => (n, true),
-        None => (name.to_string(), true),
+    let text = short_name(name).unwrap_or_else(|| name.to_owned());
+    if cv.measure(&text, size, weight) <= w {
+        return (text, true);
     }
+    // The distinguishing part of a family of utilities is often the last
+    // word. Preserve it when both ends can be shown together.
+    if let Some((first, last)) = text.rsplit_once(' ') {
+        let mut prefix = first;
+        while prefix.chars().count() >= 3 {
+            let candidate = format!("{prefix}… {last}");
+            if cv.measure(&candidate, size, weight) <= w {
+                return (candidate, true);
+            }
+            prefix = &prefix[..prefix.char_indices().next_back().unwrap().0];
+        }
+    }
+    (text, true)
 }
 
 /// An app's icon with its soft shadow; under it a short bar when a window of it is open, at its corner a dot when it is
@@ -496,21 +517,19 @@ fn app_cell(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, out: &
     let (hk, pk) = (m.hot(hit), m.down(hit));
     let names = m.cfg.st.names;
     let nh = if names { (NAME_H * s).round() } else { 0.0 };
-    let isz = me.icon.min(r.h - nh - 2.0 * s);
+    let isz = me.icon.min(r.h - nh - 2.0 * s).min(r.w - 2.0 * s).max(1.0).round();
     let top = (r.y + (r.h - isz - nh - if names { 1.0 * s } else { 0.0 }) / 2.0).round();
     let dip = (2.0 * s * pk).round();
     let ir = R::new((r.cx() - isz / 2.0).round(), top - (1.0 * s * hk * (1.0 - pk)).round(), isz, isz).inset(dip, dip);
     app_icon(cv, t, m, icons, id, ir, true, s);
     if out.open.contains(id) {
         let w = (12.0 + 4.0 * hk) * s;
-        let y = if names { top + isz + 0.5 * s } else { r.b() - 4.0 * s };
-        let _ = y;
         cv.fill_round(R::new(r.cx() - w / 2.0, r.b() - 3.0 * s, w, 2.0 * s), 1.0 * s, t.accent.a(0.9));
     }
     let label = m.app_label(id);
     if names {
         let (txt, cut) = fit(cv, &label, NAME_PX * s, 400, r.w - 4.0 * s);
-        cv.text(&txt, R::new(r.x + 2.0 * s, top + isz + (1.0 * s).round(), r.w - 4.0 * s, nh), NAME_PX * s, 400, Align::Center, t.text);
+        cv.text(&txt, R::new(r.x + 2.0 * s, top + isz + (3.0 * s).round(), r.w - 4.0 * s, nh), NAME_PX * s, 400, Align::Center, t.text);
         if cut {
             out.cut.push((r, hit, label));
         }
@@ -684,7 +703,9 @@ struct Lay {
 pub fn frequent(m: &mut Model, n: usize) -> Vec<String> {
     let have: HashSet<String> = m.apps.iter().map(|a| a.id.clone()).collect();
     let score = crate::usage::scores();
-    let top = crate::usage::top(&score, |k| have.contains(k) && !m.cfg.is_away(k), n);
+    let pins_visible = !m.cfg.start_hidden.iter().any(|k| k == SEC_FAVS);
+    let top = crate::usage::top(&score, |k| have.contains(k) && !m.cfg.is_away(k)
+        && !(pins_visible && m.cfg.st.favs.iter().any(|x| x == k)), n);
     let v = settle(&m.cfg.st.slots, &top, n);
     if v != m.cfg.st.slots {
         m.cfg.st.slots = v.clone();
@@ -692,27 +713,75 @@ pub fn frequent(m: &mut Model, n: usize) -> Vec<String> {
     v
 }
 
+/// Navigation stays in one place while the content scrolls. Keep its entries
+/// after the apps in keyboard order so the first arrow still selects a pin.
+fn tabs(cv: &Canvas, t: &Theme, m: &mut Model, area: R, out: &mut Out, s: f32) {
+    let active = if m.all_wide { 2 } else if m.browse_groups { 1 } else { 0 };
+    let mut x = area.x;
+    for (i, label, icon) in [(0, "Home", 0xE80F), (1, "Groups", 0xE8B7), (2, "All apps", 0xE8A9)] {
+        if i == 1 && m.cfg.start_hidden.iter().any(|k| k == SEC_PINNED) {
+            continue;
+        }
+        let hit = Hit::StartTab(i);
+        let w = (cv.measure(label, 14.0 * s, 600) + 48.0 * s).round();
+        let r = R::new(x, area.y, w, (36.0 * s).round());
+        let on = m.fx.get(&format!("st:tab:{i}"), if i == active { 1.0 } else { 0.0 }, 0.16);
+        let ink = t.text2.mix(t.text, on.max(m.hot(hit)));
+        plate(cv, t, m, r, hit, m.sel_on && m.sel == out.nav.len(), 9.0 * s);
+        cv.glyph(icon, R::new(x + 10.0 * s, r.y, 16.0 * s, r.h), 14.0 * s, ink.mix(t.accent, on));
+        cv.text(label, R::new(x + 34.0 * s, r.y, w - 34.0 * s, r.h), 14.0 * s, 600, Align::Left, ink);
+        if on > 0.001 {
+            let line = (w - 20.0 * s) * on;
+            cv.fill_round(R::new(r.cx() - line * 0.5, r.b(), line, 3.0 * s).snap(), 1.5 * s, t.accent.a(on));
+        }
+        out.hits.push((r, hit));
+        out.nav.push((r, hit, 5));
+        x += w + 8.0 * s;
+    }
+}
+
 /// The home view in the middle part `area`. Gives its hits and where the selection is.
 pub fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, area: R, s: f32) -> (Vec<(R, Hit)>, Option<R>) {
     let edit_k = m.fx.get("st:edit", if m.start_edit { 1.0 } else { 0.0 }, 0.2);
     let mut out = Out { open: running(m), ..Default::default() };
-    let shown = m.cfg.start_shown();
+    let frame = area;
+    let tab_h = if m.start_edit { 0.0 } else { (48.0 * s).round() };
+    let area = R::new(area.x, area.y + tab_h, area.w, (area.h - tab_h).max(0.0));
+    let mut shown = m.cfg.start_shown();
+    if !m.start_edit {
+        if !shown.iter().any(|k| k == SEC_PINNED) {
+            m.browse_groups = false;
+        }
+        shown.retain(|k| !m.all_wide && (k == SEC_PINNED) == m.browse_groups);
+    }
+    let appear = m.fx.get("st:appear", 1.0, 0.16);
+    let transition = appear < 0.999 && cv.push_opacity(area, 0.35 + 0.65 * appear);
     // a section takes the whole width, above the columns: as set, or while it is carried up there
     let carried = m.secdrag.clone().filter(|d| d.moved && d.key != SEC_ALL);
     let is_wide = |m: &Model, k: &str| match &carried {
         Some(d) if d.key == k => d.wide,
         _ => m.cfg.st.wide.iter().any(|x| x == k),
     };
-    let (top, col): (Vec<String>, Vec<String>) = shown.into_iter().partition(|k| is_wide(m, k));
+    let (mut top, mut col): (Vec<String>, Vec<String>) = shown.into_iter().partition(|k| {
+        is_wide(m, k) && (m.start_edit || (!m.all_wide && k != SEC_PINNED && !m.cfg.start_hidden.iter().any(|x| x == SEC_ALL)))
+    });
     m.start_secs.clear();
     m.start_grps.clear();
     m.new_group_r = None;
     // 1. the sections over the whole width
     let mut gt = Geo { right: area, me: boxed(met(m, area.w, s), area.w, edit_k, s), ..Default::default() };
     let (top_glays, top_gh, top_nh) = if top.iter().any(|k| k == SEC_PINNED) { lay_groups(cv, m, &gt.me, s) } else { (vec![], 0.0, 0.0) };
-    let lays = lay_sections(cv, m, &top, &gt.me, edit_k, &top_glays, top_gh + top_nh, s);
-    let band: f32 = lays.iter().map(|l| l.h + (GAP * s).round()).sum::<f32>().min(area.h * 0.6);
-    let band = m.fx.get("st:band", band, 0.24).round();
+    let mut lays = lay_sections(cv, m, &top, &gt.me, edit_k, &top_glays, top_gh + top_nh, s);
+    let mut band: f32 = lays.iter().map(|l| l.h + (GAP * s).round()).sum();
+    if band > area.h * 0.6 && !m.start_edit {
+        // A tall fixed section would clip its last row. Let it scroll instead.
+        top.append(&mut col);
+        col = top;
+        lays.clear();
+        band = 0.0;
+    }
+    band = band.min(area.h * 0.6);
+    let band = if m.all_wide { 0.0 } else { m.fx.get("st:band", band, 0.24).round() };
     gt.right = R::new(area.x, area.y, area.w, band);
     let below = R::new(area.x, area.y + band, area.w, area.h - band);
     // 2. the two columns under them
@@ -773,6 +842,15 @@ pub fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, a
     if dim {
         cv.pop_layer();
     }
+    if !m.start_edit && !m.all_wide && out.nav.is_empty() && g.wide < 0.001 && !m.browse_groups {
+        cv.text("Right-click an app in All apps to pin it here", g.right, 14.0 * s, 400, Align::Center, t.text2);
+    }
+    if transition {
+        cv.pop_layer();
+    }
+    if !m.start_edit && m.open_folder.is_none() {
+        tabs(cv, t, m, frame, &mut out, s);
+    }
     m.start_cols = (g.body, g.right);
     m.start_top = below.y;
     // Alt held: the first nine apps show their number
@@ -804,7 +882,7 @@ pub fn draw_home(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, a
         let v = match nav[m.sel].2 {
             0 => g.body,
             2 => m.fold_r,
-            3 => area,
+            3 | 5 => frame,
             _ => g.right,
         };
         r.y >= v.y - 1.0 && r.b() <= v.b() + 1.0
@@ -877,6 +955,7 @@ fn section_has(m: &Model, key: &str) -> bool {
     match key {
         SEC_FAVS => m.cfg.st.favs.iter().any(|id| m.apps.iter().any(|a| a.id == *id)),
         SEC_FREQ => !crate::usage::scores().is_empty(),
+        SEC_FILES => !m.recent.is_empty(),
         SEC_RECENT => m.new_apps.iter().any(|x| !m.cfg.is_away(&x.0)),
         _ => !m.cfg.groups().is_empty(),
     }
@@ -896,11 +975,23 @@ fn lay_sections(cv: &Canvas, m: &mut Model, keys: &[String], me: &Met, edit_k: f
             SEC_FAVS | SEC_FREQ => {
                 let ids = if key == SEC_FREQ { frequent(m, me.cols) } else { m.cfg.st.favs.iter().filter(|x| have.contains(*x)).cloned().collect() };
                 let rows = ids.len().div_ceil(me.cols) as f32;
-                let body = if ids.is_empty() { (EMPTY_H * s).round() } else { rows * (me.unit + me.gap) - me.gap };
+                let body = if ids.is_empty() {
+                    (EMPTY_H * s).round()
+                } else if key == SEC_FREQ && ids.len() <= recent_cols(me) && m.cfg.st.names {
+                    (REC_H * s).round()
+                } else {
+                    rows * (me.unit + me.gap) - me.gap
+                };
                 (ids, head, body)
             }
-            SEC_RECENT => {
-                let ids: Vec<String> = m.new_apps.iter().filter(|(id, _)| have.contains(id) && !m.cfg.is_away(id)).map(|x| x.0.clone()).take(RECENT_MAX).collect();
+            SEC_RECENT | SEC_FILES => {
+                let ids: Vec<String> = if key == SEC_FILES {
+                    m.recent.iter().take(RECENT_MAX).map(|x| x.lnk.clone()).collect()
+                } else {
+                    m.new_apps.iter().filter(|(id, age)| *age < 7 * 86400 && have.contains(id) && !m.cfg.is_away(id)
+                        && (!m.cfg.st.favs.contains(id) || m.cfg.start_hidden.iter().any(|k| k == SEC_FAVS)))
+                        .map(|x| x.0.clone()).take(RECENT_MAX).collect()
+                };
                 let rows = ids.len().div_ceil(recent_cols(me)) as f32;
                 let body = if ids.is_empty() { (EMPTY_H * s).round() } else { rows * (REC_H * s).round() };
                 (ids, head, body)
@@ -946,11 +1037,23 @@ pub fn scroll_mark(cv: &Canvas, t: &Theme, m: &mut Model, key: &str, r: R, total
 fn draw_right(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g: &Geo, keys: &[String], edit_k: f32, out: &mut Out, s: f32) {
     let col = g.right;
     let gap = (GAP * s).round();
-    let (glays, groups_h, new_h) = lay_groups(cv, m, &g.me, s);
+    let (glays, groups_h, new_h) = if keys.iter().any(|k| k == SEC_PINNED) {
+        lay_groups(cv, m, &g.me, s)
+    } else { (vec![], 0.0, 0.0) };
     let mut lays = lay_sections(cv, m, keys, &g.me, edit_k, &glays, groups_h + new_h, s);
     // hidden sections wait at the top in edit mode (shown again with a click)
     let hidden = m.cfg.start_hidden.clone();
-    let hid_h = if hidden.is_empty() { 0.0 } else { ((HEAD + 38.0) * s * edit_k).round() };
+    let mut row_w = 0.0;
+    let mut rows = 1;
+    for key in &hidden {
+        let w = (cv.measure(&sec_title(key), 12.5 * s, 500) + 40.0 * s).round();
+        if row_w > 0.0 && row_w + w > col.w {
+            rows += 1;
+            row_w = 0.0;
+        }
+        row_w += w + 8.0 * s;
+    }
+    let hid_h = if hidden.is_empty() { 0.0 } else { ((HEAD + 2.0 + rows as f32 * 36.0) * s * edit_k).round() };
     let lead = if hid_h > 0.0 { (hid_h + gap * edit_k).round() } else { 0.0 };
     // a section carried by its handle: the others open a gap where it would land
     let carried = m.secdrag.clone().filter(|d| d.moved && d.key != SEC_ALL && !d.wide);
@@ -1073,7 +1176,7 @@ fn draw_section(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g:
             sec_hits.push((gr, Hit::SecGrip(si)));
         }
         let tx = hr.x + 2.0 * s + (26.0 * s * ek).round();
-        heading(cv, t, R::new(tx, hr.y, hr.w * 0.6, hr.h), &sec_title(&key), s);
+        cv.text(&sec_title(&key), R::new(tx + 6.0 * s, hr.y, hr.w * 0.6, hr.h), 15.0 * s, 600, Align::Left, t.text);
         if ek > 0.001 {
             let b = (22.0 * s).round();
             let xr = R::new(hr.r() - b, hr.cy() - b / 2.0, b, b).snap();
@@ -1102,12 +1205,13 @@ fn draw_section(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g:
                 let msg = match key.as_str() {
                     SEC_FREQ => "Apps you open often show here",
                     SEC_RECENT => "Apps you install show here",
+                    SEC_FILES => "Recent files appear here",
                     _ => "Right-click an app to pin it here",
                 };
                 cv.text(msg, r, 12.0 * s, 400, Align::Center, t.text3);
             }
         }
-        SEC_RECENT => {
+        _ if key == SEC_RECENT || key == SEC_FILES || (key == SEC_FREQ && l.ids.len() <= recent_cols(&me) && m.cfg.st.names) => {
             let n = recent_cols(&me);
             let cw = (grid_w + me.gap) / n as f32;
             let rh = (REC_H * s).round();
@@ -1117,7 +1221,7 @@ fn draw_section(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g:
                 let rx1 = (x0 + (j % n) as f32 * cw + cw - me.gap).round().min(lim);
                 let ry0 = (by + (j / n) as f32 * rh).round();
                 let r = R::new(rx0, ry0, (rx1 - rx0).max(0.0), (rh - 2.0 * s).round());
-                let hit = Hit::Tile(si, j);
+                let hit = if key == SEC_FILES { Hit::Recent(j) } else { Hit::Tile(si, j) };
                 let sel = !lifted && m.sel_on && out.nav.len() == m.sel;
                 if !lifted {
                     out.nav.push((r, hit, nav_c));
@@ -1129,14 +1233,45 @@ fn draw_section(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, g:
                 let d = (1.5 * s * m.down(hit)).round();
                 let isz = (28.0 * s).round();
                 let ir = R::new(r.x + (8.0 * s).round(), (r.cy() - isz / 2.0).round(), isz, isz).inset(d, d);
-                app_icon(cv, t, m, icons, id, ir, true, s);
-                let tx = r.x + (46.0 * s).round();
+                let (label, detail) = if key == SEC_FILES {
+                    let rc = &m.recent[j];
+                    let path = if rc.target.is_empty() { &rc.lnk } else { &rc.target };
+                    let icon = format!("file:{path}");
+                    let detail = rc.folder.clone();
+                    let name = rc.name.clone();
+                    icon_or_letter(cv, t, m, icons, &icon, &name, ir, s);
+                    (name, detail)
+                } else if key == SEC_FREQ {
+                    app_icon(cv, t, m, icons, id, ir, true, s);
+                    (m.app_label(id), String::new())
+                } else {
+                    app_icon(cv, t, m, icons, id, ir, true, s);
+                    let age = m.new_apps.iter().find(|x| &x.0 == id).map(|x| x.1).unwrap_or(0);
+                    (m.app_label(id), installed_ago(age))
+                };
+                let tx = r.x + (48.0 * s).round();
                 let tw = r.r() - tx - 8.0 * s;
-                let label = m.app_label(id);
-                let (txt, cut) = fit(cv, &label, 13.0 * s, 500, tw);
-                let age = m.new_apps.iter().find(|x| &x.0 == id).map(|x| x.1).unwrap_or(0);
-                cv.text(&txt, R::new(tx, r.y + 3.0 * s, tw, 19.0 * s), 13.0 * s, 500, Align::Left, t.text);
-                cv.text(&installed_ago(age), R::new(tx, r.y + 21.0 * s, tw, 17.0 * s), 11.5 * s, 400, Align::Left, t.text2);
+                let cut = cv.measure(&label, 13.0 * s, 500) > tw;
+                let label_y = if key == SEC_FREQ { r.cy() - 9.5 * s } else { r.y + 5.0 * s };
+                cv.text(&label, R::new(tx, label_y.round(), tw, 19.0 * s), 13.0 * s, 500, Align::Left, t.text);
+                let mut sub = R::new(tx, r.y + 24.0 * s, tw, 17.0 * s);
+                if key == SEC_FILES {
+                    // Keep the age in its own LTR run beside a Persian folder.
+                    let age = &m.recent[j].age;
+                    let age_w = cv.measure(age, 12.0 * s, 400).ceil() + 2.0 * s;
+                    let folder_w = cv.measure(&detail, 12.0 * s, 400).ceil().min((tw - age_w - 18.0 * s).max(0.0));
+                    let mut ax = tx;
+                    if folder_w > 1.0 {
+                        sub.w = folder_w;
+                        let dot = tx + folder_w + 8.0 * s;
+                        cv.circle(dot, sub.cy(), s, t.text3, true, 0.0);
+                        ax = dot + 8.0 * s;
+                    } else {
+                        sub.w = 0.0;
+                    }
+                    cv.text(age, R::new(ax, sub.y, age_w, sub.h), 12.0 * s, 400, Align::Left, t.text2);
+                }
+                cv.text(&detail, sub, 12.0 * s, 400, Align::Left, t.text2);
                 if cut {
                     out.cut.push((r, hit, label));
                 }
@@ -1737,7 +1872,8 @@ mod tests {
     fn the_grid_follows_the_choices() {
         let mut m = Model::new(Config::default());
         let a = met(&m, 640.0, 1.0);
-        assert_eq!(a.cols, 8);
+        assert_eq!((a.cols, a.icon), (5, 44.0));
+        assert_eq!(met(&m, PAGE_W - 40.0, 1.0).cols, 6);
         assert_eq!(a.card, 2.0 * a.unit + a.gap, "two single apps are as high as a card");
         m.cfg.st.icon = 2;
         m.cfg.st.dense = 2;
@@ -1760,6 +1896,7 @@ mod tests {
                 for cols_opt in [0u8, 4, 8, 12] {
                     let mut m = Model::new(Config::default());
                     m.start_edit = true;
+                    m.cfg.show_section(SEC_ALL);
                     m.cfg.st.icon = icon;
                     m.cfg.st.cols = cols_opt;
                     for pw in (560..=1900).step_by(37) {

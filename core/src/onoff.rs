@@ -1,6 +1,7 @@
 //! The one-click on/off switch (Sajjad, 2026-11-28: «با یه کلیک باید بتونه اینو وصل و قطع کنه», in Settings).
-//! On = the bar runs and starts with Windows (HKCU Run value). Off = the bar quits (the Windows taskbar comes back)
-//! and the Run value goes, so it stays off after a restart. The installer writes the same Run value.
+//! On = the bar runs and starts with Windows (a sign-in task, see logon.rs; the HKCU Run value where no task can be
+//! made). Off = the bar quits (the Windows taskbar comes back) and both go, so it stays off after a restart. The
+//! installer writes the Run value; the bar turns it into the task at its first start (`upgrade_autostart`).
 use crate::util::*;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::*;
@@ -33,12 +34,44 @@ pub fn find_bar(run_name: &str) -> Option<windows::Win32::Foundation::HWND> {
 
 /// The command line Windows runs at sign-in, or None.
 pub fn autostart(name: &str) -> Option<String> {
+    crate::logon::get(name).or_else(|| run_value(name))
+}
+
+fn run_value(name: &str) -> Option<String> {
     crate::settings::reg_string(HKEY_CURRENT_USER, RUN_KEY, name)
 }
 
-/// Some(command) writes the Run value, clears any stale StartupApproved disable flag, and removes Windows 11's
-/// 15-30 s HKCU\Run startup delay (`Explorer\Serialize`) so the bar starts immediately at sign-in; None removes Run.
+/// Some(command): the sign-in task, or the Run value when Windows does not let us make one; never both. None: both go.
 pub fn set_autostart(name: &str, cmd: Option<&str>) -> Res<()> {
+    match cmd {
+        Some(c) => match crate::logon::set(name, c) {
+            Ok(()) => set_run_value(name, None),
+            Err(e) => {
+                crate::taskbar::log(&format!("autostart: no sign-in task ({e}); the Run key instead"));
+                set_run_value(name, Some(c))
+            }
+        },
+        None => {
+            let (a, b) = (crate::logon::remove(name), set_run_value(name, None));
+            a.and(b)
+        }
+    }
+}
+
+/// A Run value of an older version or of the installer becomes the sign-in task. One that was switched off in Task
+/// Manager stays as it is: that was the user's word.
+pub fn upgrade_autostart(name: &str) {
+    let Some(cmd) = run_value(name) else { return };
+    if !crate::settings::run_approved(name) {
+        return;
+    }
+    let r = set_autostart(name, Some(&cmd));
+    crate::taskbar::log(&format!("autostart: from the Run key to a sign-in task: {}", if crate::logon::get(name).is_some() { "done".into() } else { format!("not possible ({r:?})") }));
+}
+
+/// Some(command) writes the Run value, clears any stale StartupApproved disable flag, and removes Windows 11's
+/// 15-30 s HKCU\Run startup delay (`Explorer\Serialize`); None removes the value.
+fn set_run_value(name: &str, cmd: Option<&str>) -> Res<()> {
     let (k, n) = (wide(RUN_KEY), wide(name));
     let r = unsafe {
         match cmd {
@@ -87,11 +120,22 @@ mod tests {
     #[test]
     fn run_value_round_trip() {
         let name = format!("RtbTestRun{}", std::process::id());
-        set_autostart(&name, Some(r#""C:\x.exe" --a"#)).unwrap();
-        assert_eq!(autostart(&name).as_deref(), Some(r#""C:\x.exe" --a"#));
+        let cmd = r#""C:\x.exe" --a"#;
+        set_autostart(&name, Some(cmd)).unwrap();
+        assert_eq!(autostart(&name).as_deref(), Some(cmd));
+        // one way only, or two copies would start
+        assert!(crate::logon::get(&name).is_some() != run_value(&name).is_some());
         set_autostart(&name, None).unwrap();
         assert_eq!(autostart(&name), None);
         set_autostart(&name, None).unwrap();
+        // what the installer writes becomes the task
+        set_run_value(&name, Some(cmd)).unwrap();
+        upgrade_autostart(&name);
+        assert_eq!(autostart(&name).as_deref(), Some(cmd));
+        let as_task = crate::logon::get(&name).is_some() && run_value(&name).is_none();
+        set_autostart(&name, None).unwrap();
+        assert_eq!(autostart(&name), None);
+        assert!(as_task, "Windows refused a sign-in task without administrator rights");
     }
 }
 

@@ -254,10 +254,11 @@ fn start_page(m: &Model) -> Vec<Group> {
         Group {
             name: Some("Sections"),
             rows: vec![
-                seg(0xE8FD, "All apps", 63, &["Left", "Right", "Off"], if hid(SEC_ALL) { 2 } else { c.start_all_right as usize }),
+                seg(0xE8FD, "All apps column", 63, &["Left", "Right", "Off"], if hid(SEC_ALL) { 2 } else { c.start_all_right as usize }),
                 Row::Switch(g::PIN, "Pinned", !hid(SEC_FAVS), Hit::SetOpt(66, 0), "st660"),
                 Row::Switch(0xE735, "Frequent", !hid(SEC_FREQ), Hit::SetOpt(66, 1), "st661"),
                 Row::Switch(0xE896, "Recently added", !hid(SEC_RECENT), Hit::SetOpt(66, 2), "st662"),
+                Row::Switch(g::DOC, "Recent files", !hid(SEC_FILES), Hit::SetOpt(66, 4), "st664"),
                 Row::Switch(0xF168, "Groups", !hid(SEC_PINNED), Hit::SetOpt(66, 3), "st663"),
             ],
         },

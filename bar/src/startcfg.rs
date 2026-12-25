@@ -14,8 +14,8 @@ pub const LOOK: [&str; 4] = ["files", "settings", "windows", "ai"];
 /// folder and group colours (0 none)
 pub const COLOURS: [u32; 8] = [0x3E8EF7, 0x19A7A0, 0x3FA65A, 0xE0A21B, 0xE8743B, 0xE05260, 0xD65FA8, 0x8B6CF0];
 /// the page's size at 100 %, and how far it goes
-pub const PAGE_W: f32 = 900.0;
-pub const PAGE_H: f32 = 812.0;
+pub const PAGE_W: f32 = 744.0;
+pub const PAGE_H: f32 = 736.0;
 pub const PAGE_MIN: (f32, f32) = (560.0, 420.0);
 pub const PAGE_MAX: (f32, f32) = (1900.0, 1300.0);
 
@@ -133,14 +133,14 @@ impl StartOpts {
 
     /// Icon size in a cell, and the room density adds under and over it (100 % pixels).
     pub fn icon_px(&self) -> f32 {
-        [26.0, 32.0, 40.0][self.icon.min(2) as usize]
+        [32.0, 44.0, 48.0][self.icon.min(2) as usize]
     }
     pub fn air(&self) -> f32 {
-        [0.0, 2.0, 7.0][self.dense.min(2) as usize]
+        [0.0, 4.0, 9.0][self.dense.min(2) as usize]
     }
     /// A cell's least width: the icon size and density ask for it.
     pub fn cell_min(&self) -> f32 {
-        let base: f32 = if self.names { [64.0, 72.0, 82.0][self.icon.min(2) as usize] } else { self.icon_px() + 16.0 };
+        let base: f32 = if self.names { [78.0, 104.0, 118.0][self.icon.min(2) as usize] } else { self.icon_px() + 24.0 };
         base + self.air() * 1.4
     }
 }
@@ -166,6 +166,13 @@ const MAKERS: [&str; 5] = ["Microsoft ", "Google ", "Adobe ", "Autodesk ", "JetB
 /// A shorter name for a narrow cell: without its maker, version in brackets, architecture. None: nothing to leave out.
 pub fn short_name(name: &str) -> Option<String> {
     let mut n = name.trim().to_string();
+    // Common display names only when a full label would be ellipsized.
+    match n.as_str() {
+        "Visual Studio Code" => return Some("VS Code".into()),
+        "Internet Download Manager" => return Some("IDM".into()),
+        "Windows PowerShell" => return Some("PowerShell".into()),
+        _ => {}
+    }
     if let Some(i) = n.find(" (").filter(|i| *i > 2) {
         n.truncate(i);
     }

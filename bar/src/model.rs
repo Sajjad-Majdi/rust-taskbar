@@ -82,6 +82,7 @@ pub struct Config {
     /// column at the right
     pub start_order: Vec<String>,
     pub start_hidden: Vec<String>,
+    pub home_initialized: bool,
     pub start_all_right: bool,
     /// the way back to DWM's own acrylic (blur over the whole window rectangle, square corners): only set by
     /// hand in bar.json ("old_glass": true) should the backdrop visual ever fail on a PC
@@ -177,9 +178,9 @@ impl Config {
     }
 }
 
-/// Frequent and Recently added start hidden (Sajjad 2026-12-01): the user shows them from the pencil's edit mode.
+/// The alphabetical list is one click away, with an optional permanent column.
 pub fn default_hidden() -> Vec<String> {
-    vec![SEC_FREQ.to_string(), SEC_RECENT.to_string()]
+    vec![SEC_ALL.to_string()]
 }
 
 /// A folder's size as a file keeps it. Files from before 0.4.20 know only small, medium (2 x 2) and large (3 x 3): a
@@ -202,7 +203,7 @@ fn size_from_json(f: &Value, old_file: bool) -> Option<(String, u8)> {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_groups: None, start_folders: vec![], folder_size: HashMap::new(), start_sorted: 0, start_order: vec![], start_hidden: default_hidden(), start_all_right: false, old_glass: false, quick_order: vec![], tray_pins: vec![], show_desktop: true, auto_hide: false, full_top: false, never_combine: false, icon_size: 1, isl_pos: [None; 3], st: StartOpts::default(), more: Default::default() }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, launcher_center: true, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], start_groups: None, start_folders: vec![], folder_size: HashMap::new(), start_sorted: 0, start_order: vec![], start_hidden: default_hidden(), home_initialized: false, start_all_right: false, old_glass: false, quick_order: vec![], tray_pins: vec![], show_desktop: true, auto_hide: false, full_top: false, never_combine: false, icon_size: 1, isl_pos: [None; 3], st: StartOpts::default(), more: Default::default() }
     }
 }
 
@@ -305,6 +306,7 @@ impl Config {
             // area cannot be hidden; old section keys (folders) are dropped by start_sections
             start_order: strs(&v["start_layout"]["order"]),
             start_hidden: if v["start_layout"]["hidden"].is_array() { strs(&v["start_layout"]["hidden"]).into_iter().filter(|k| (k != SEC_PINNED || v["start_look"].is_object()) && !k.starts_with(FOLDER)).collect() } else { default_hidden() },
+            home_initialized: v["start_layout"]["home_initialized"].as_bool().unwrap_or(false),
             start_all_right: v["start_layout"]["all"].as_str() == Some("right"),
             st: StartOpts::from_json(&v["start_look"]),
             old_glass: v["old_glass"].as_bool().unwrap_or(false),
@@ -397,7 +399,7 @@ impl Config {
             }).collect::<Vec<_>>(),
             "start_sorted": self.start_sorted,
             "start_look": self.st.to_json(),
-            "start_layout": {"order": self.start_order, "hidden": self.start_hidden, "all": if self.start_all_right { "right" } else { "left" }},
+            "start_layout": {"home_initialized": self.home_initialized, "order": self.start_order, "hidden": self.start_hidden, "all": if self.start_all_right { "right" } else { "left" }},
         });
         let mut v = v;
         if let Some(g) = &self.start_groups {
@@ -988,6 +990,45 @@ impl Config {
         moved.len()
     }
 
+    /// Seed an empty home once. Never refill after the user unpins an app.
+    /// Folders, aliases, hidden apps, explicit pins and their order are independent.
+    pub fn init_home(&mut self, apps: &[App]) -> bool {
+        if self.home_initialized || apps.is_empty() {
+            return false;
+        }
+        self.home_initialized = true;
+        if self.start_hidden == [SEC_FREQ, SEC_RECENT] && !self.start_all_right && !self.st.opens_all && self.st.favs.is_empty() {
+            self.start_hidden = default_hidden();
+        }
+        if !self.st.favs.is_empty() || self.start_hidden.iter().any(|k| k == SEC_FAVS) {
+            return true;
+        }
+        let mut pins: Vec<String> = vec![];
+        let mut names = std::collections::HashSet::new();
+        let mut add = |a: &App| {
+            if pins.len() < 12 && !self.is_away(&a.id) && names.insert(a.name.to_lowercase()) {
+                pins.push(a.id.clone());
+            }
+        };
+        for id in &self.pins {
+            if let Some(a) = apps.iter().find(|a| a.id == *id || (!a.path.is_empty() && id.strip_prefix("path:").is_some_and(|p| p.eq_ignore_ascii_case(&a.path)))) {
+                add(a);
+            }
+        }
+        for name in ["Google Chrome", "Telegram", "ChatGPT", "Claude", "Visual Studio Code", "Terminal", "Android Studio", "File Explorer", "Notepad", "Calculator", "Settings", "Paint", "Photos", "Microsoft Edge", "Windows Terminal", "Microsoft Store", "Clock", "Snipping Tool"] {
+            if let Some(a) = apps.iter().find(|a| a.name.eq_ignore_ascii_case(name)) {
+                add(a);
+            }
+        }
+        for (_, ids) in &self.start_folders {
+            if let Some(a) = ids.iter().find_map(|id| apps.iter().find(|a| a.id == *id)) {
+                add(a);
+            }
+        }
+        self.st.favs = pins;
+        true
+    }
+
     /// The Start page's first layout (a new profile, `start_groups` None): the default groups with the installed apps
     /// in their topic folders. A layout the user made, even an empty one, is never replaced. True when it was set.
     pub fn start_defaults(&mut self, apps: &[App]) -> bool {
@@ -1033,6 +1074,7 @@ impl Config {
 pub const SEC_ALL: &str = "all";
 pub const SEC_FREQ: &str = "frequent";
 pub const SEC_RECENT: &str = "recent";
+pub const SEC_FILES: &str = "files";
 pub const SEC_PINNED: &str = "pinned";
 /// the apps the user pinned himself (0.4.20)
 pub const SEC_FAVS: &str = "favs";
@@ -1043,6 +1085,7 @@ pub fn sec_title(key: &str) -> String {
         SEC_ALL => "All apps".into(),
         SEC_FREQ => "Frequent".into(),
         SEC_RECENT => "Recently added".into(),
+        SEC_FILES => "Recent files".into(),
         SEC_PINNED => "Groups".into(),
         SEC_FAVS => "Pinned".into(),
         k => k.to_string(),
@@ -1053,7 +1096,7 @@ impl Config {
     /// The right column's sections in the user's order (any it does not know yet slot in after the one before it in
     /// the default order: Frequent, Recently added, the groups).
     pub fn start_sections(&self) -> Vec<String> {
-        let all: Vec<String> = vec![SEC_FAVS.into(), SEC_FREQ.into(), SEC_RECENT.into(), SEC_PINNED.into()];
+        let all: Vec<String> = vec![SEC_FAVS.into(), SEC_FREQ.into(), SEC_RECENT.into(), SEC_FILES.into(), SEC_PINNED.into()];
         let mut out: Vec<String> = vec![];
         for k in &self.start_order {
             if all.contains(k) && !out.contains(k) {
@@ -2186,6 +2229,8 @@ pub struct Model {
     pub bar_i: usize,
     /// the island window being drawn (bar coordinates): only what lies in it is drawn
     pub draw_only: Option<crate::gfx::R>,
+    /// only this piece of the bar is drawn (motion.rs: the compositor moves the pieces)
+    pub part: Option<crate::ui::Part>,
     /// the search whose file results are still wanted
     pub search_gen: u64,
     /// the open apps that are not pinned, in the order the user dragged them to (dock keys)
@@ -2213,6 +2258,7 @@ pub struct Model {
     pub toast: Option<(String, std::time::Instant, bool)>,
     /// All apps over the whole page
     pub all_wide: bool,
+    pub browse_groups: bool,
     /// the page pulled by its edge: which sides (left -1 / right 1, top -1), the press, the size then
     pub rsz: Option<(i8, i8, (f32, f32), (f32, f32))>,
     /// a folder's right edge pulled: its name, where the press was, its cells then, a cell's width
@@ -2323,6 +2369,7 @@ impl Model {
             page_on: None,
             bar_i: 0,
             draw_only: None,
+            part: None,
             thumbs_sync: false,
             win_badges: HashMap::new(),
             live_icons: HashMap::new(),
@@ -2339,6 +2386,7 @@ impl Model {
             steps: Steps::default(),
             toast: None,
             all_wide: false,
+            browse_groups: false,
             rsz: None,
             fsz: None,
             look_of: None,
@@ -2489,6 +2537,11 @@ impl Model {
     /// Best icon key for a dock item: prefers a live dynamic window icon (e.g. Windscribe connected checkmark)
     /// when one of its open windows overrides its static class icon, otherwise the static app/exe/hwnd icon.
     pub fn dock_icon_key(&self, d: &DockItem) -> String {
+        // A separate overlay already contains the live state. Keep the
+        // shell artwork underneath it even when the app sets a tiny WM_SETICON.
+        if self.dock_badge(d).is_some_and(|b| b.overlay_icon != 0 || b.overlay_rgba.is_some()) {
+            return d.icon.clone();
+        }
         for &hw in &d.windows {
             if let Some(&hicon) = self.live_icons.get(&hw) {
                 if hicon != 0 {
@@ -2504,7 +2557,8 @@ impl Model {
         let mut best: Option<&rtbcore::tray::WinBadge> = None;
         for &hw in &d.windows {
             if let Some(wb) = self.win_badges.get(&hw) {
-                if best.is_none() || (wb.overlay_icon != 0 && best.is_some_and(|b| b.overlay_icon == 0)) || (wb.progress_state != 0 && best.is_some_and(|b| b.progress_state == 0)) {
+                let rank = |b: &rtbcore::tray::WinBadge| (b.overlay_icon != 0 || b.overlay_rgba.is_some(), b.progress_state != 0);
+                if best.is_none_or(|b| rank(wb) > rank(b)) {
                     best = Some(wb);
                 }
             }
@@ -2540,7 +2594,7 @@ impl Model {
             let h = rest.split(':').next().and_then(|s| s.parse::<isize>().ok()).unwrap_or(0);
             icons::icon_from_hicon(h, size)
         } else if let Some(h) = key.strip_prefix("hwnd:").and_then(|h| h.parse::<isize>().ok()) {
-            icons::window_icon(windows::Win32::Foundation::HWND(h as *mut _)).and_then(|i| icons::hicon_to_image(i, size))
+            icons::window_icon(windows::Win32::Foundation::HWND(h as *mut _)).and_then(|i| icons::native_icon(i, size))
         } else if let Some(p) = key.strip_prefix("file:") {
             icons::file_icon(p, size)
         } else if let Some(p) = key.strip_prefix("pic:") {
@@ -2958,7 +3012,7 @@ mod tests {
         assert_eq!(c.groups()[2].1, ["folder:Files & Utilities", "folder:Other"]);
         assert_eq!(c.folder_apps("Other"), [r"C:\x\RustTaskManager.exe"]);
         assert!(!c.on_start("com.sajjad.kargah"));
-        assert!(c.start_hidden.contains(&SEC_FREQ.to_string()) && c.start_hidden.contains(&SEC_RECENT.to_string()));
+        assert_eq!(c.start_hidden, [SEC_ALL]);
         assert_eq!(c.start_sorted, SORT_V);
         // a layout the user made is never replaced
         assert!(!c.start_defaults(&apps));
@@ -3001,8 +3055,8 @@ mod tests {
         assert_eq!(c.folder_apps("Mine"), ["com.sajjad.kargah", "Microsoft.VisualStudioCode"]);
         assert_eq!(c.groups()[c.place_of("folder:Mine").unwrap().0].0, MY_GROUP);
         assert!(c.groups().iter().any(|g| g.0 == "Work") && c.groups().iter().any(|g| g.0 == "Internet") && c.groups().iter().any(|g| g.0 == "System"));
-        // Frequent and Recently added start hidden; once only
-        assert!(c.start_hidden.contains(&SEC_FREQ.to_string()));
+        // The optional All apps column starts hidden.
+        assert!(c.start_hidden.contains(&SEC_ALL.to_string()));
         assert!(!c.migrate_start(&apps));
         let again = Config::from_json(&c.to_json());
         assert_eq!(again.start_sorted, SORT_V);
@@ -3142,21 +3196,50 @@ mod tests {
     #[test]
     fn sections_and_layout() {
         let mut c = Config::default();
-        assert_eq!(c.start_sections(), [SEC_FAVS, SEC_FREQ, SEC_RECENT, SEC_PINNED]);
-        assert_eq!(c.start_shown(), [SEC_FAVS, SEC_PINNED]);
-        c.show_section(SEC_FREQ);
+        let home = [SEC_FAVS, SEC_FREQ, SEC_RECENT, SEC_FILES, SEC_PINNED];
+        assert_eq!(c.start_shown(), home);
         c.hide_section(SEC_PINNED);
-        assert_eq!(c.start_shown(), [SEC_FAVS, SEC_FREQ], "the groups may go too");
-        assert_eq!(Config::from_json(&c.to_json()).start_shown(), [SEC_FAVS, SEC_FREQ]);
+        c.hide_section(SEC_FILES);
+        assert_eq!(Config::from_json(&c.to_json()).start_shown(), [SEC_FAVS, SEC_FREQ, SEC_RECENT]);
         c.show_section(SEC_PINNED);
         c.move_section(SEC_FREQ, 2);
-        assert_eq!(c.start_shown(), [SEC_FAVS, SEC_PINNED, SEC_FREQ]);
-        // old section keys (0.4.16 folder sections) drop out
+        assert_eq!(c.start_shown(), [SEC_FAVS, SEC_RECENT, SEC_FREQ, SEC_PINNED]);
         let l = Config::from_json(&json!({"start_layout": {"order": ["folder:AI", "recent", "pinned"], "hidden": ["folder:AI", "pinned"]}}));
-        assert_eq!(l.start_sections(), [SEC_FAVS, SEC_FREQ, SEC_RECENT, SEC_PINNED]);
+        assert_eq!(l.start_sections(), home);
         assert!(l.start_hidden.is_empty());
         c.reset_layout();
-        assert_eq!(c.start_shown(), [SEC_FAVS, SEC_PINNED]);
+        assert_eq!(c.start_shown(), home);
+    }
+
+    #[test]
+    fn home_upgrade_is_once_and_does_not_replace_user_pins() {
+        let mut c = Config::from_json(&json!({"start_layout":{"hidden":["frequent","recent"]},"pins":["m","c"]}));
+        let apps = vec![App { id: "c".into(), name: "Calculator".into(), ..Default::default() },
+                        App { id: "m".into(), name: "Mine".into(), ..Default::default() }];
+        assert!(!c.init_home(&[]));
+        assert!(c.init_home(&apps));
+        assert_eq!(c.st.favs, ["m","c"]);
+        assert_eq!(c.start_hidden, [SEC_ALL]);
+        c.st.favs.clear();
+        let mut again = Config::from_json(&c.to_json());
+        assert!(!again.init_home(&apps));
+        assert!(again.st.favs.is_empty());
+        let mut custom = Config::from_json(&json!({"start_look":{"pinned":["m"]}}));
+        custom.init_home(&apps);
+        assert_eq!(custom.st.favs, ["m"]);
+    }
+
+    #[test]
+    fn separate_overlay_keeps_the_base_artwork() {
+        let mut m = Model::new(Config::default());
+        let d = DockItem { icon: "app:msg".into(), windows: vec![1, 2], ..Default::default() };
+        m.live_icons.insert(1, 5);
+        assert_eq!(m.dock_icon_key(&d), "liveicon:5");
+        m.win_badges.insert(1, rtbcore::tray::WinBadge { overlay_icon: 8, ..Default::default() });
+        m.win_badges.insert(2, rtbcore::tray::WinBadge { progress_state: 1, ..Default::default() });
+        assert_eq!(m.dock_icon_key(&d), "app:msg");
+        m.win_badges.remove(&1);
+        assert_eq!(m.dock_icon_key(&d), "liveicon:5");
     }
 
     #[test]

@@ -133,7 +133,7 @@ Section "${APPNAME}"
   CreateDirectory "$INSTDIR\data"
 !endif
 
-  ; starts with Windows (immediately at sign-in without Windows 11's 15-30 s HKCU\Run delay)
+  ; starts with Windows; the bar turns this into a sign-in task at its first start (faster than the Run key)
   WriteRegStr HKCU "${RUNKEY}" "${RUNNAME}" '"$INSTDIR\RustTaskbar.exe" ${ARGS}'
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${RUNNAME}"
 !ifndef TEST
@@ -194,6 +194,9 @@ Section "Uninstall"
   Pop $0
   Sleep 300
   nsExec::Exec '"$INSTDIR\rtb.exe" ${RESTOREARGS}'
+  Pop $0
+  ; the sign-in task the bar made from the Run value, then the value itself
+  nsExec::Exec '"$INSTDIR\rtb.exe" autostart off --run-name ${RUNNAME}'
   Pop $0
   DeleteRegValue HKCU "${RUNKEY}" "${RUNNAME}"
   Delete /REBOOTOK "$INSTDIR\RustTaskbar.exe"

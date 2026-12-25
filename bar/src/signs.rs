@@ -72,7 +72,7 @@ pub fn draw(cv: &Canvas, t: &Theme, m: &mut Model, k: u8, r: R, s: f32) {
         PRINT => (0xE749, t.text),
         _ => (0xE777, t.warn),
     };
-    cv.glyph(gl, r, 13.0 * s, c.a(c.3 * a));
+    cv.glyph_px(gl, r, 16.0 * s, c.a(c.3 * a));
 }
 
 /// The unread number: a round accent mark, as tall as the clock's first line.

@@ -4,6 +4,8 @@
 //! Every window is drawn by Direct2D into a DirectComposition swap chain (premultiplied alpha). One window per
 //! island and per page: clicks between them go to the windows below. The glass blur behind is a backdrop visual
 //! clipped to the glass's own rounded shape (gfx::Backdrop); our tint, sheen and light edge are drawn on top.
+//! On Windows 11 the bar's parts are pictures of their own that the compositor moves (motion.rs); the painting for
+//! every frame here is the way without it.
 //! On Windows 10 the blur is DWM's acrylic (SetWindowCompositionAttribute) over the whole window rectangle, with
 //! a rounded window region.
 use crate::gfx::*;
@@ -28,6 +30,9 @@ use windows::core::PCWSTR;
 /// real drag and drop on the apps island (a child module: it works on the bar's own state)
 #[path = "dnd.rs"]
 mod dnd;
+/// the bar's motion, moved by Windows' compositor (a child module as well)
+#[path = "motion.rs"]
+mod motion;
 
 const WM_STATUS: u32 = WM_APP + 10;
 const WM_APPS: u32 = WM_APP + 11;
@@ -75,6 +80,8 @@ static PIN_PICK: Mutex<Option<String>> = Mutex::new(None);
 static NEW_APPS: Mutex<Option<Vec<(String, u64)>>> = Mutex::new(None);
 /// AI search answered (or a sign-in window closed: Settings repaints)
 const WM_AISEARCH: u32 = WM_APP + 31;
+/// the tray host asks where an icon is (`ask_tray_rect`)
+const WM_TRAY_RECT: u32 = WM_APP + 34;
 /// async jump list loaded for the open dock right-click menu
 const WM_JUMPLIST: u32 = WM_APP + 32;
 /// months of occasions a worker read: ((year, month), its events or never fetched)
@@ -346,6 +353,39 @@ static ANIM_ON: AtomicBool = AtomicBool::new(false);
 static FRAME_PENDING: AtomicBool = AtomicBool::new(false);
 static FRAME_CLOCK: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 
+/// The compositor's clock. dcomp.dll has it from Windows 11 on only, and an import of it would keep the whole
+/// exe from starting on Windows 10: it is looked up while the program runs.
+type CompositorClock = unsafe extern "system" fn(count: u32, handles: *const windows::Win32::Foundation::HANDLE, timeout_ms: u32) -> u32;
+
+fn compositor_clock() -> Option<CompositorClock> {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    static CLOCK: std::sync::OnceLock<Option<CompositorClock>> = std::sync::OnceLock::new();
+    *CLOCK.get_or_init(|| unsafe {
+        let dll = LoadLibraryW(windows::core::w!("dcomp.dll")).ok()?;
+        let f = GetProcAddress(dll, windows::core::s!("DCompositionWaitForCompositorClock"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, CompositorClock>(f))
+    })
+}
+
+/// Waits for the next frame of the screen: the compositor's clock, or DWM's flush where there is none (Windows 10)
+/// or it fails (`clock` is emptied then). A wait that fails or comes back at once (display off, no composition)
+/// is followed by a short sleep, so the thread never spins.
+fn wait_frame(clock: &mut Option<CompositorClock>) {
+    let t0 = std::time::Instant::now();
+    // WAIT_OBJECT_0 (0): the compositor began a frame; WAIT_TIMEOUT after 25 ms: no compositor frame (a hidden
+    // desktop draws none), so motion still runs at 40 frames a second there
+    if let Some(wait) = *clock
+        && unsafe { wait(0, std::ptr::null(), 25) } == u32::MAX
+    {
+        *clock = None;
+    }
+    // older Windows: DWM's own flush, or a plain 8 ms when that does not wait either
+    let flush_failed = clock.is_none() && unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err();
+    if flush_failed || t0.elapsed().as_micros() < 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+}
+
 /// Motion frames come from the compositor's own clock (60, 120 or 144 Hz, whatever the screen shows), one per
 /// frame, on a thread of their own: the UI thread never waits for it, and a hidden desktop only slows the clock
 /// (the wait ends after 25 ms). A 15 ms timer was not in step with the screen and every mouse move restarted it,
@@ -356,29 +396,13 @@ fn start_anim() {
     }
     let th = FRAME_CLOCK.get_or_init(|| {
         std::thread::spawn(|| {
-            use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
-            let mut clock_ok = true;
+            let mut clock = compositor_clock();
             loop {
                 if !ANIM_ON.load(Ordering::SeqCst) {
                     std::thread::park();
                     continue;
                 }
-                let t0 = std::time::Instant::now();
-                if clock_ok {
-                    // WAIT_OBJECT_0 (0): the compositor began a frame; WAIT_TIMEOUT after 25 ms: no compositor frame
-                    // (a hidden desktop draws none), so motion still runs at 40 frames a second there
-                    let r = unsafe { DCompositionWaitForCompositorClock(None, 25) };
-                    if r == u32::MAX {
-                        clock_ok = false;
-                    }
-                }
-                if !clock_ok {
-                    // older Windows: DWM's own flush, or a plain 8 ms when that does not wait either
-                    let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
-                }
-                if t0.elapsed().as_micros() < 1000 {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
-                }
+                wait_frame(&mut clock);
                 let main_h = MAIN_HWND.load(Ordering::SeqCst);
                 if main_h != 0 && ANIM_ON.load(Ordering::SeqCst) && !FRAME_PENDING.swap(true, Ordering::SeqCst) {
                     let main = HWND(main_h as *mut _);
@@ -542,6 +566,9 @@ struct Bar {
     /// whether it still has to go under the islands
     fill: Option<isize>,
     fill_new: bool,
+    /// its pieces, moved by the compositor (motion.rs); `paints`: that failed here, it paints itself
+    stage: Option<Box<motion::Stage>>,
+    paints: bool,
 }
 
 struct Panel {
@@ -573,6 +600,17 @@ struct Panel {
     out: Option<std::time::Instant>,
     /// the bar button the page came out of (it grows out of it and goes back into it)
     from: Option<Hit>,
+}
+
+/// The button of bar `i` whose page is open: it shows the mark an app in front has.
+fn page_on(panel: Option<&Panel>, view: StartView, i: usize) -> Option<Hit> {
+    match panel.filter(|p| p.bar == i).map(|p| p.kind) {
+        Some(PanelKind::Start) if view == StartView::Search => Some(Hit::Search),
+        Some(PanelKind::Start) => Some(Hit::Start),
+        Some(PanelKind::Launcher) => Some(Hit::Search),
+        Some(PanelKind::DockOverflow) => Some(Hit::DockOverflow),
+        _ => None,
+    }
 }
 
 /// How long a page takes to come out of its button, and to go back into it (Sajjad 2026-11-28: everything that comes
@@ -690,6 +728,10 @@ struct App {
     tray_dbl: bool,
     /// bar island HWND currently holding keyboard focus (WS_EX_NOACTIVATE temporarily cleared)
     focus_hwnd: isize,
+    /// `taskbar::shell_came` the bar has answered already
+    shell_seen: u32,
+    /// the list of apps came empty: ask again at the next tick
+    apps_again: bool,
 }
 
 thread_local! {
@@ -968,6 +1010,8 @@ impl App {
     fn destroy_bars(&mut self) {
         winlist::clear_min_rects();
         for b in self.bars.drain(..) {
+            // the pictures let go of the windows first
+            drop(b.stage);
             for w in [b.magwin, b.shade].into_iter().flatten() {
                 destroy_surface(w.surf);
             }
@@ -1006,7 +1050,7 @@ impl App {
             } else {
                 (mon.rect.bottom - strip, strip)
             };
-            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold, maxed, moving: false, fill: None, fill_new: false });
+            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold, maxed, moving: false, fill: None, fill_new: false, stage: None, paints: false });
         }
         self.last_rebuild = Some(std::time::Instant::now());
         self.reserve_strip();
@@ -1137,6 +1181,9 @@ impl App {
         // tests: how long each bar frame takes (RTB_SELFTEST / RTB_TRACE_FRAMES)
         let t0 = std::time::Instant::now();
         self.paint_bar_now(i);
+        if motion::tracing().is_some() {
+            motion::trace(if self.staged(i) { "stage" } else { "paint" }, t0);
+        }
         if trace_frames() {
             if let Ok(mut v) = PAINT_MS.lock() {
                 v.push(t0.elapsed().as_secs_f32() * 1000.0);
@@ -1148,6 +1195,10 @@ impl App {
         let t = bar_theme(&self.m);
         let multi = self.bars.len() > 1;
         self.m.bar_i = i;
+        let staged = self.staged(i);
+        if !staged {
+            self.stage_leave(i, false);
+        }
         let Some(b) = self.bars.get_mut(i) else { return };
         let s = b.mon.scale();
         // one bar per monitor: more than one bar means more than one screen (no monitor walk on every frame)
@@ -1173,6 +1224,9 @@ impl App {
             fold: b.fold.map(|f| ease_val(&f, FOLD_S).0),
         };
         let lay = layout_bar(&self.meas, &self.m, &b.dock, w, h, s, &mo);
+        if staged {
+            return self.stage_bar(i, lay, moved);
+        }
         // motion: the hover plate glides between tiles in 120 ms
         self.m.hover_glide = match b.glide {
             Some((from, to, t0)) => {
@@ -1282,13 +1336,7 @@ impl App {
             cv.offset(-win.x, -win.y);
             // this island only: the window may be wider than it, and every other island has its own window
             cv.clip(pill);
-            self.m.page_on = match self.panel.as_ref().filter(|p| p.bar == i).map(|p| p.kind) {
-                Some(PanelKind::Start) if self.m.start_view == StartView::Search => Some(Hit::Search),
-                Some(PanelKind::Start) => Some(Hit::Start),
-                Some(PanelKind::Launcher) => Some(Hit::Search),
-                Some(PanelKind::DockOverflow) => Some(Hit::DockOverflow),
-                _ => None,
-            };
+            self.m.page_on = page_on(self.panel.as_ref(), self.m.start_view, i);
             self.m.draw_only = Some(pill);
             draw_bar(cv, &t_glass, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s, None, b.hover);
             self.m.draw_only = None;
@@ -1519,6 +1567,15 @@ impl App {
                 }
             }
         }
+        if lost {
+            self.device_lost = true;
+        }
+        self.bar_painted(i, lay, moved);
+    }
+
+    /// What follows once bar `i` shows `lay` (`moved`: its tiles are others than before).
+    fn bar_painted(&mut self, i: usize, lay: BarLayout, moved: bool) {
+        let b = &mut self.bars[i];
         // where each window's button is on the screen: Windows minimizes the window into it and brings it back out
         // of it (the tile's resting place, also while its island is away)
         let mut mins = vec![];
@@ -1531,9 +1588,6 @@ impl App {
         }
         winlist::set_min_rects(b.mon.handle, mins);
         b.lay = lay;
-        if lost {
-            self.device_lost = true;
-        }
         // a tile's menu or preview belongs to that app: when the tiles moved under it, it closes (its index now
         // points at another app, and "Close window" would close the wrong one)
         // tiles began to slide in this frame: the motion timer paints the rest
@@ -1722,13 +1776,18 @@ impl App {
             m.start_edit = false;
             m.sel_on = false;
             m.all_wide = m.cfg.st.opens_all;
+            m.browse_groups = false;
+            m.fx.forget_all("st:tab:");
+            m.fx.forget("st:all");
+            m.fx.forget("st:appear");
+            m.fx.forget_all("sy:");
             m.toast = None;
             m.look_of = None;
             m.alt_on = false;
             m.rsz = None;
             m.fsz = None;
             // the page opens in its state: nothing of the last visit still glides
-            m.fx.snap("st:wide", if m.all_wide { 1.0 } else { 0.0 });
+            m.fx.snap("st:wide", 0.0);
             for k in ["st:search", "fp:k", "toast", "look", "st:alt", "st:edit", "st:let", "fn:k"] {
                 m.fx.snap(k, 0.0);
             }
@@ -1823,7 +1882,8 @@ impl App {
     /// (opening All apps used to stall while ~30 icons were read one by one).
     fn prefetch_icons(&self) {
         // the Start page's pins and the bar's first: the first Start page then opens without waiting for icons
-        let mut ids: Vec<String> = start_pins(&self.m).into_iter().map(|(id, _)| id).filter(|id| !id.starts_with(FOLDER)).collect();
+        let mut ids = self.m.cfg.st.favs.clone();
+        ids.extend(start_pins(&self.m).into_iter().map(|(id, _)| id).filter(|id| !id.starts_with(FOLDER)));
         ids.extend(self.m.cfg.pins.iter().cloned());
         for a in &self.m.apps {
             ids.push(a.id.clone());
@@ -2453,10 +2513,23 @@ impl App {
         self.paint_all();
     }
 
+    /// Explorer came after the bar (sign-in) or started again: what it could not give before is asked for again.
+    fn shell_check(&mut self) {
+        let n = taskbar::shell_came();
+        if n == self.shell_seen && !self.apps_again {
+            return;
+        }
+        self.shell_seen = n;
+        self.apps_again = false;
+        self.m.icons.retain(|_, v| v.is_some());
+        load_apps(self.apps_slot.clone());
+    }
+
     fn tick(&mut self) {
         if self.device_lost {
             self.rebuild_device();
         }
+        self.shell_check();
         // a window of an admin app that hid or closed sends us nothing: look again every second (cheap)
         winlist::resync();
         if self.kind() == Some(PanelKind::Quick) && matches!(self.m.qpage, QPage::Wifi | QPage::Sound | QPage::A11y) && self.m.qbusy.is_none() {
@@ -2514,9 +2587,15 @@ impl App {
             return;
         }
         let open: Vec<String> = self.m.windows.iter().map(|w| w.hwnd.to_string()).collect();
-        // keys: "size|hwnd:handle", "size|liveicon:handle...", "size|overlay:..."
+        // Live keys hold HICONs, not HWNDs. Evicting active icons here caused
+        // a periodic switch between the shell and window images.
+        let live: std::collections::HashSet<_> = self.m.live_icons.values().copied().collect();
         let gone = |k: &str| {
-            k.contains("|overlay:") || ["|hwnd:", "|liveicon:"].iter().any(|p| k.split(p).nth(1).is_some_and(|r| !open.contains(&r.split(':').next().unwrap_or("").to_string())))
+            if let Some((_, h)) = k.split_once("|liveicon:") {
+                return !h.parse::<isize>().is_ok_and(|id| live.contains(&id));
+            }
+            k.contains("|overlay:") || k.split_once("|hwnd:").is_some_and(|(_, h)| !open.iter().any(|x| x == h))
+                || k.strip_prefix("overlay_rgba:").is_some_and(|h| !open.iter().any(|x| h.split(':').next() == Some(x)))
         };
         self.m.icons.retain(|k, _| !gone(k));
         for i in self.bars.iter_mut().flat_map(|b| b.isl.iter_mut()) {
@@ -2570,6 +2649,7 @@ impl App {
     /// of its pages is open, or an app is carried over the bar; one that does not hide comes out. T_FOLD runs
     /// while an island that hides is out.
     fn fold_check(&mut self) {
+        self.stage_catch_up();
         let mut pt = POINT { x: i32::MIN / 2, y: i32::MIN / 2 };
         unsafe {
             if GetCursorPos(&mut pt).is_err() {
@@ -4026,6 +4106,10 @@ impl App {
         self.commit_rename();
         self.m.open_folder = None;
         self.m.start_edit = on;
+        self.m.sec_scroll = 0.0;
+        self.m.sec_target = 0.0;
+        self.m.sel_on = false;
+        self.m.fx.forget_all("sy:");
         self.m.all_wide = !on && self.m.cfg.st.opens_all;
         self.m.look_of = None;
         self.m.secdrag = None;
@@ -4383,6 +4467,23 @@ impl App {
             }
             Hit::EditReset => {
                 self.set_option(65, 0);
+            }
+            Hit::StartTab(tab) => {
+                self.commit_rename();
+                let m = &mut self.m;
+                m.browse_groups = tab == 1;
+                m.all_wide = tab == 2;
+                m.letters = false;
+                m.sel_on = false;
+                m.sel = 0;
+                m.all_target = 0.0;
+                m.all_scroll = 0.0;
+                m.sec_target = 0.0;
+                m.sec_scroll = 0.0;
+                m.fx.forget_all("sy:");
+                m.fx.forget("st:band");
+                m.fx.snap("st:appear", 0.0);
+                start_anim();
             }
             Hit::ListWide => {
                 self.m.all_wide = !self.m.all_wide;
@@ -5855,7 +5956,7 @@ impl App {
                 "Hidden apps show again"
             }
             66 => {
-                if let Some(k) = [SEC_FAVS, SEC_FREQ, SEC_RECENT, SEC_PINNED].get(v as usize) {
+                if let Some(k) = [SEC_FAVS, SEC_FREQ, SEC_RECENT, SEC_PINNED, SEC_FILES].get(v as usize) {
                     if self.m.cfg.start_hidden.iter().any(|x| x == k) {
                         self.m.cfg.show_section(k);
                     } else {
@@ -5935,7 +6036,8 @@ impl App {
             let b = &self.bars[i];
             moving |= b.glide.is_some();
             if b.moving {
-                let running = ease_val(&b.mag, MAG_S).1 || b.fold.iter().any(|f| ease_val(f, FOLD_S).1) || pop;
+                // (moved by the compositor: only the language pop goes frame by frame)
+                let running = (b.stage.is_none() && ease_val(&b.mag, MAG_S).1) || (b.stage.is_none() && b.fold.iter().any(|f| ease_val(f, FOLD_S).1)) || pop;
                 self.bars[i].moving = running;
                 moving |= running;
             }
@@ -6535,6 +6637,19 @@ impl App {
     }
 }
 
+/// Where an icon of the tray is on the screen, asked from the tray host's thread: the question and the answer lie in
+/// a slot (never a pointer: a slow bar gives up after 200 ms, and its late answer must not write anywhere).
+type TrayRectAsk = (isize, u32, Option<windows::core::GUID>);
+static TRAY_RECT: Mutex<(Option<TrayRectAsk>, Option<(i32, i32, i32, i32)>)> = Mutex::new((None, None));
+
+fn ask_tray_rect(owner: isize, uid: u32, guid: Option<windows::core::GUID>) -> Option<(i32, i32, i32, i32)> {
+    *TRAY_RECT.lock().ok()? = (Some((owner, uid, guid)), None);
+    let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+    let mut r = 0usize;
+    unsafe { SendMessageTimeoutW(h, WM_TRAY_RECT, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 200, Some(&mut r)) };
+    TRAY_RECT.lock().ok()?.1.take()
+}
+
 /// After a wrong-layout fix the keyboard of the launcher switches to English (plan).
 fn switch_to_english() {
     let (_, en) = layout::installed();
@@ -6855,6 +6970,10 @@ unsafe extern "system" fn mag_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 }
 
 unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // the pointer meets things where the compositor has them by now
+    if (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&m) {
+        with_app(|a| a.stage_catch_up());
+    }
     let handled = match m {
         WM_KILLFOCUS => with_app(|a| {
             if a.m.bar_focus.is_some() {
@@ -7185,7 +7304,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         a.reveal(i, k);
                     }
                 }
-                if repaint && hit == a.bars[i].hover {
+                if repaint && !a.stage_follow(i) && hit == a.bars[i].hover {
                     a.bars[i].moving = true;
                     start_anim();
                 }
@@ -7250,8 +7369,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     }
                 }
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
-                unsafe {
-                    let _ = TrackMouseEvent(&mut tme);
+                // (a test's pointer is not really there: Windows would say at once that it left)
+                if motion::tracing().is_none() {
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
                 }
             }
         })
@@ -7743,6 +7865,21 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_TIMER if wp.0 == T_LANG => with_app(|a| a.refresh_lang()).is_some(),
         WM_TIMER if wp.0 == T_FOLD => with_app(|a| a.fold_check()).is_some(),
         WM_TIMER if wp.0 == T_FILL => with_app(|a| a.fill_sync()).is_some(),
+        // at sign-in Explorer may still be coming: a second window of its taskbar's class must not be there before
+        // its own, it could take us for a running shell. A minute without Explorer: there is none
+        WM_TIMER if wp.0 == T_ANNOUNCE && !tray::running() => {
+            static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            if taskbar::explorer_here() || SINCE.get_or_init(std::time::Instant::now).elapsed().as_secs() >= 60 {
+                start_tray(true);
+                // no host could be made: do not ask again
+                if !tray::running() {
+                    unsafe {
+                        let _ = KillTimer(Some(h), T_ANNOUNCE);
+                    }
+                }
+            }
+            true
+        }
         WM_TIMER if wp.0 == T_ANNOUNCE => {
             unsafe {
                 let _ = KillTimer(Some(h), T_ANNOUNCE);
@@ -7820,6 +7957,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             FRAME_PENDING.store(false, Ordering::SeqCst);
             r
         }
+        WM_TIMER if wp.0 == motion::T_MOTION => with_app(|a| a.stage_settle()).is_some(),
         WM_TIMER if wp.0 == T_PREVIEW => with_app(|a| {
             unsafe {
                 let _ = KillTimer(Some(h), T_PREVIEW);
@@ -8069,6 +8207,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         .is_some(),
         WM_APPS => with_app(|a| {
             if let Some(v) = a.apps_slot.lock().ok().and_then(|mut s| s.take()) {
+                // no answer yet (before Explorer): the pins and folders of the settings wait for the real list
+                if v.is_empty() {
+                    a.apps_again = true;
+                    return;
+                }
                 // the default pins come once (an empty list at logon is no answer yet); later lists never replace
                 // what the user pinned meanwhile
                 if !a.m.cfg.pins_set && !v.is_empty() {
@@ -8083,6 +8226,9 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 // an older profile: Sort into folders runs once by itself (the default groups, finer topics)
                 if a.m.cfg.migrate_start(&v) {
                     taskbar::log("start: the pinned apps were put into their groups and folders once");
+                    a.m.cfg.save();
+                }
+                if a.m.cfg.init_home(&v) {
                     a.m.cfg.save();
                 }
                 a.m.apps = v;
@@ -8292,6 +8438,16 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             a.paint_all();
         })
         .is_some(),
+        WM_TRAY_RECT => {
+            let q = TRAY_RECT.lock().ok().and_then(|g| g.0);
+            if let Some((owner, uid, guid)) = q {
+                let r = with_app(|a| a.tray_icon_screen_rect(owner, uid, guid)).flatten();
+                if let Ok(mut g) = TRAY_RECT.lock() {
+                    g.1 = r;
+                }
+            }
+            true
+        }
         WM_TRAY => {
             TRAY_PENDING.store(false, Ordering::SeqCst);
             with_app(|a| {
@@ -8590,7 +8746,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 match (kind, hit) {
                     (PanelKind::Launcher, Some(Hit::Result(i) | Hit::Recent(i))) => a.m.sel = i,
                     (PanelKind::Start, Some(Hit::Result(i))) => a.m.sel = i,
-                    (PanelKind::Start, Some(hh @ (Hit::Tile(..) | Hit::AllApp(_) | Hit::GItem(..) | Hit::GSub(..) | Hit::GMore(..) | Hit::FApp(_)))) => {
+                    (PanelKind::Start, Some(hh @ (Hit::Recent(_) | Hit::StartTab(_) | Hit::Tile(..) | Hit::AllApp(_) | Hit::GItem(..) | Hit::GSub(..) | Hit::GMore(..) | Hit::FApp(_)))) => {
                         // the arrows go on from the pointer; the plate shows only for keys
                         if let Some(k) = a.m.start_nav.iter().position(|(_, x, _)| *x == hh) {
                             a.m.sel = k;
@@ -9277,8 +9433,11 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     } else if home && a.m.letters {
                         a.m.letters = false;
                     } else if home && a.m.all_wide && !a.m.cfg.st.opens_all {
-                        a.m.all_wide = false;
-                        start_anim();
+                        a.panel_click(Hit::StartTab(0), 0.0);
+                        return;
+                    } else if home && a.m.browse_groups && !a.m.start_edit {
+                        a.panel_click(Hit::StartTab(0), 0.0);
+                        return;
                     } else if home && a.m.start_edit {
                         a.set_edit(false);
                         return;
@@ -9342,7 +9501,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                             parts.push(x.2);
                         }
                     }
-                    parts.sort_by_key(|c| [3u8, 1, 0, 2, 4].iter().position(|x| x == c));
+                    parts.sort_by_key(|c| [3u8, 1, 0, 2, 5, 4].iter().position(|x| x == c));
                     let n = parts.len().max(1);
                     let now = a.m.start_nav.get(a.m.sel).filter(|_| a.m.sel_on).and_then(|x| parts.iter().position(|c| *c == x.2));
                     let to = match now {
@@ -9392,6 +9551,37 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+
+/// The tray icons of other apps, on a thread of their own.
+fn start_tray(real: bool) {
+    let r = tray::start_thread(real, || {
+        if !TRAY_PENDING.swap(true, Ordering::SeqCst) {
+            let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_TRAY, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+    if let Err(e) = r {
+        taskbar::log(&format!("tray host: {e}"));
+    }
+    tray::set_rect_provider(ask_tray_rect);
+}
+
+/// The list of apps, read on a worker.
+fn load_apps(slot: Arc<Mutex<Option<Vec<apps::App>>>>) {
+    std::thread::spawn(move || {
+        let _c = util::Com::init();
+        let v = apps::list().unwrap_or_default();
+        if let Ok(mut s) = slot.lock() {
+            *s = Some(v);
+        }
+        let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_APPS, WPARAM(0), LPARAM(0));
+        }
+    });
+}
 
 pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bool, standalone: bool, launch: (Vec<String>, String)) -> Result<(), String> {
     taskbar::log(&format!("starting {} ({})", env!("CARGO_PKG_VERSION"), if standalone { "settings only" } else { "bar" }));
@@ -9626,7 +9816,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
             }
         });
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, jump_tx, jump_slot, jump_seq: 0, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_run: None, drag_tray: None, overflow_tip: crate::trayui::OverflowTip::default(), drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some(), show_desk: crate::showdesk::ShowDesktop::default(), secs_on: false, tray_dbl: false, focus_hwnd: 0 };
+    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), recent_slot, files_tx, files_slot, ai_slot: Arc::new(Mutex::new(None)), device_lost: false, apps_at: Some(std::time::Instant::now()), setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, jump_tx, jump_slot, jump_seq: 0, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_run: None, drag_tray: None, overflow_tip: crate::trayui::OverflowTip::default(), drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), no_layout_fix: false, tray_on: target.is_some(), show_desk: crate::showdesk::ShowDesktop::default(), secs_on: false, tray_dbl: false, focus_hwnd: 0, shell_seen: taskbar::shell_came(), apps_again: false };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
@@ -9638,23 +9828,22 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     let mut need_announce = false;
     if let Some(t) = &target {
         let real = t.is_real();
-        let _ = tray::start(real, move || {
-            if !TRAY_PENDING.swap(true, Ordering::SeqCst) {
-                post(WM_TRAY);
-            }
-        });
-        tray::set_rect_provider(|owner, uid, guid| with_app(|a| a.tray_icon_screen_rect(owner, uid, guid)).flatten());
+        if !real || taskbar::explorer_here() {
+            start_tray(real);
+        }
         need_announce = real;
+    }
+    // an older version's (or the installer's) Run value becomes the quicker sign-in task
+    if target.as_ref().is_some_and(|t| t.is_real()) {
+        let name = run_name.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            rtbcore::onoff::upgrade_autostart(&name);
+        });
     }
     // apps (about 250 ms) and status on workers
     {
-        let slot = apps_slot.clone();
-        std::thread::spawn(move || {
-            let _c = util::Com::init();
-            let v = apps::list().unwrap_or_default();
-            *slot.lock().unwrap() = Some(v);
-            post(WM_APPS);
-        });
+        load_apps(apps_slot.clone());
         let slot = status_slot.clone();
         let stop2 = stop.clone();
         let real_bar = target.as_ref().is_some_and(|t| t.is_real());
@@ -9837,9 +10026,14 @@ static ST_SNAP: Mutex<Option<StSnap>> = Mutex::new(None);
 fn selftest_steps() -> Vec<Step> {
     use Step::*;
     vec![
-        // the Start page (0.4.17): named groups of folders (three sizes) and apps, All apps beside them
+        // The home tabs, then groups with the optional All apps column enabled.
         Open(PanelKind::Start),
         Check("start open"),
+        Click(|h| matches!(h, Hit::StartTab(2))),
+        Check("all apps from home"),
+        Click(|h| matches!(h, Hit::StartTab(0))),
+        Click(|h| matches!(h, Hit::StartTab(1))),
+        Check("groups from home"),
         // folders scrolled under the footer never take its buttons' clicks (Sajjad 2026-12-01)
         Overlays,
         WheelAt(|h| matches!(h, Hit::GItem(..)), -120),
@@ -10004,6 +10198,7 @@ fn selftest_steps() -> Vec<Step> {
         Check("wrong layout"),
         Key(VK_ESCAPE),
         Check("start home after esc"),
+        Click(|h| matches!(h, Hit::StartTab(1))),
         // a group renamed by a click on its title (a real text box: typed over the selected name, Enter keeps it)
         WheelAt(|h| matches!(h, Hit::GTitle(_)), -4800),
         Snap,
@@ -10033,19 +10228,19 @@ fn selftest_steps() -> Vec<Step> {
         Expect("done again", |b, a| st_size(b, a) == Some(0)),
         Click(|h| matches!(h, Hit::EditBtn)),
         // all apps over the page and back
+        Click(|h| matches!(h, Hit::StartTab(1))),
         Click(|h| matches!(h, Hit::ListWide)),
         Check("all apps over the page"),
         Click(|h| matches!(h, Hit::ListWide)),
         WheelAt(|h| matches!(h, Hit::GTitle(_)), -4800),
-        // edit mode: Frequent and Recently added (hidden at first) shown and hidden, All apps to the other side,
-        // reset
+        // Hide a visible section and restore it, then move the permanent list.
         Click(|h| matches!(h, Hit::EditBtn)),
         Check("edit mode"),
         Snap,
-        Click(|h| matches!(h, Hit::SecShow(0))),
-        Expect("frequent shown", |b, a| a.2.iter().any(|k| k == SEC_FREQ) && !b.2.iter().any(|k| k == SEC_FREQ)),
         Click(|h| st_hide(h, SEC_FREQ)),
-        Expect("frequent hidden again", |_, a| !a.2.iter().any(|k| k == SEC_FREQ)),
+        Expect("frequent hidden", |b, a| b.2.iter().any(|k| k == SEC_FREQ) && !a.2.iter().any(|k| k == SEC_FREQ)),
+        Click(|h| matches!(h, Hit::SecShow(0))),
+        Expect("frequent shown again", |_, a| a.2.iter().any(|k| k == SEC_FREQ)),
         Press(|h| matches!(h, Hit::SecGrip(crate::startlay::ALL_SEC))),
         DragTo(|h| matches!(h, Hit::EditBtn), 0),
         DragTo(|h| matches!(h, Hit::EditBtn), 10),
@@ -10053,9 +10248,10 @@ fn selftest_steps() -> Vec<Step> {
         Release,
         Check("all apps at the right"),
         Click(|h| matches!(h, Hit::EditReset)),
-        Expect("layout reset", |_, a| a.2.iter().all(|k| k == SEC_PINNED || k == SEC_FAVS)),
+        Expect("layout reset", |_, a| a.2 == [SEC_FAVS, SEC_FREQ, SEC_RECENT, SEC_FILES, SEC_PINNED]),
         Click(|h| matches!(h, Hit::EditBtn)),
         Check("edit mode off"),
+        Click(|h| matches!(h, Hit::StartTab(1))),
         // drags (the right column at its end: the last group and the room below it show). The items make room as
         // the pointer moves; where it lands is read on the items at rest
         WheelAt(|h| matches!(h, Hit::GTitle(_)), -4800),
@@ -10126,7 +10322,11 @@ fn selftest_steps() -> Vec<Step> {
         DragRest(|g| g.last().map(|x| (x.gi, 0)), -40),
         Release,
         Expect("out of the folder", |b, a| st_placed(b, a, false)),
-        // 8. from All apps onto a group: pinned there
+        // 8. Restore the side column after Reset, then drag from All apps onto a group.
+        Click(|h| matches!(h, Hit::EditBtn)),
+        Click(|h| matches!(h, Hit::SecShow(0))),
+        Click(|h| matches!(h, Hit::EditBtn)),
+        WheelAt(|h| matches!(h, Hit::GTitle(_)), -4800),
         Snap,
         Press(|h| matches!(h, Hit::AllApp(_))),
         DragTo(|h| matches!(h, Hit::AllApp(_)), 30),
@@ -10413,7 +10613,12 @@ impl App {
         let post = |h: HWND, msg: u32, wp: usize, lp: isize| unsafe {
             let _ = PostMessageW(Some(h), msg, WPARAM(wp), LPARAM(lp));
         };
-        let at = |hits: &[(R, Hit)], rect: R, f: fn(&Hit) -> bool| hits.iter().find(|(_, h)| f(h)).map(|(r, _)| ((r.cx() - rect.x) as i32, (r.cy() - rect.y) as i32));
+        let at = |hits: &[(R, Hit)], rect: R, f: fn(&Hit) -> bool| hits.iter().find(|(_, h)| f(h)).map(|(r, hit)| {
+            // The centre of an expanded card belongs to an app. Target the folder heading.
+            let header = matches!(hit, Hit::GItem(..)) && hits.iter().any(|(child, h)| matches!(h, Hit::GSub(..)) && child.has(r.cx(), r.cy()));
+            let y = if header { r.y + 10.0 } else { r.cy() };
+            ((r.cx() - rect.x) as i32, (y - rect.y) as i32)
+        });
         let lp = |x: i32, y: i32| ((y as isize & 0xFFFF) << 16) | (x as isize & 0xFFFF);
         let what = match st {
             Step::Open(k) => {
@@ -10423,6 +10628,10 @@ impl App {
             Step::Loose => {
                 // apps not on Start yet are pinned (they land in the last group); short of four, the smallest folder
                 // of the last group is ungrouped
+                // Automatic cards may have no small folder for this test.
+                if let Some(name) = self.m.cfg.groups().last().and_then(|g| g.1.iter().find_map(|x| x.strip_prefix(FOLDER))).map(str::to_owned) {
+                    self.m.cfg.set_fsize(&name, 0);
+                }
                 let free: Vec<String> = self.m.apps.iter().filter(|a| !self.m.cfg.on_start(&a.id) && !a.path.is_empty()).take(4).map(|a| a.id.clone()).collect();
                 for id in &free {
                     self.m.cfg.pin_start(id);
@@ -10551,7 +10760,7 @@ impl App {
                             }
                         }
                     }
-                    let is_content = |h: &Hit| matches!(h, Hit::GItem(..) | Hit::GSub(..) | Hit::GMore(..) | Hit::GTitle(_) | Hit::AllApp(_) | Hit::Tile(..) | Hit::Letter(_));
+                    let is_content = |h: &Hit| matches!(h, Hit::Recent(_) | Hit::StartTab(_) | Hit::GItem(..) | Hit::GSub(..) | Hit::GMore(..) | Hit::GTitle(_) | Hit::AllApp(_) | Hit::Tile(..) | Hit::Letter(_));
                     let foot_top = over.iter().filter(|(_, h)| matches!(h, Hit::Foot(_))).map(|(r, _)| r.y).fold(f32::MAX, f32::min);
                     let field_b = over.iter().filter(|(_, h)| *h == Hit::StartField).map(|(r, _)| r.b()).fold(0.0, f32::max);
                     let content: Vec<&(R, Hit)> = p.hits.iter().filter(|(_, h)| is_content(h)).collect();
@@ -10711,5 +10920,65 @@ mod island_tests {
         // the settings page shows a new choice on the bar at once: it keeps nothing out
         assert_eq!(page_island(PanelKind::Settings), None);
         assert_eq!(page_island(PanelKind::Tip(Hit::Clock)), None);
+    }
+}
+
+/// The frame wait without the compositor's clock (Windows 10). No window, nothing on the screen.
+#[cfg(test)]
+mod frame_clock_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{FILETIME, HANDLE};
+
+    /// Processor time this thread has used.
+    fn cpu() -> Duration {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let (mut made, mut ended, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        unsafe { GetThreadTimes(GetCurrentThread(), &mut made, &mut ended, &mut kernel, &mut user) }.unwrap();
+        let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        Duration::from_nanos((t(kernel) + t(user)) * 100)
+    }
+
+    unsafe extern "system" fn at_once(_: u32, _: *const HANDLE, _: u32) -> u32 {
+        0
+    }
+
+    unsafe extern "system" fn broken(_: u32, _: *const HANDLE, _: u32) -> u32 {
+        u32::MAX
+    }
+
+    #[test]
+    fn a_missing_compositor_clock_waits_and_never_spins() {
+        let mut clock = None; // as on Windows 10
+        let (t0, c0) = (Instant::now(), cpu());
+        for _ in 0..60 {
+            wait_frame(&mut clock);
+        }
+        let (took, used) = (t0.elapsed(), cpu() - c0);
+        println!("60 waits without the compositor clock: {took:?}, processor time {used:?}");
+        // at 360 Hz a frame lasts 2.8 ms: 60 of them take 167 ms
+        assert!(took >= Duration::from_millis(120), "does not wait: {took:?}");
+        assert!(took < Duration::from_secs(3), "waits too long: {took:?}");
+        assert!(used < took / 2, "spins: {used:?} of {took:?}");
+    }
+
+    #[test]
+    fn a_clock_that_answers_at_once_or_fails_does_not_spin() {
+        let mut clock: Option<CompositorClock> = Some(at_once);
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            wait_frame(&mut clock);
+        }
+        assert!(t0.elapsed() >= Duration::from_millis(80) && clock.is_some());
+        clock = Some(broken);
+        wait_frame(&mut clock);
+        assert!(clock.is_none(), "a failed clock is given up");
+    }
+
+    /// The lookup finds the function where Windows has it (this build PC: Windows 11).
+    #[test]
+    fn windows_11_has_the_compositor_clock() {
+        let clock = compositor_clock().expect("DCompositionWaitForCompositorClock");
+        assert_ne!(unsafe { clock(0, std::ptr::null(), 25) }, u32::MAX);
     }
 }

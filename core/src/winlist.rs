@@ -288,6 +288,8 @@ struct Tracker {
     cb: Box<dyn FnMut(&Change)>,
     shell_msg: u32,
     hooks: Vec<HWINEVENTHOOK>,
+    /// place changes of the front window's thread only: (its thread, the hook)
+    places: Option<(u32, HWINEVENTHOOK)>,
     shell_wnd: HWND,
     /// changes that came while the callback ran, in order
     queue: VecDeque<Change>,
@@ -455,6 +457,7 @@ unsafe extern "system" fn win_event(_hk: HWINEVENTHOOK, ev: u32, h: HWND, id_obj
             }
         }
         EVENT_SYSTEM_FOREGROUND => {
+            follow_places(h);
             recheck(h);
             set_attention(h.0 as isize, false);
             emit(Change::Foreground(h.0 as isize));
@@ -464,6 +467,38 @@ unsafe extern "system" fn win_event(_hk: HWINEVENTHOOK, ev: u32, h: HWND, id_obj
             recheck_pos(h);
         }
         _ => recheck(h),
+    }
+}
+
+/// Windows reports a place change for everything that moves on the whole screen, the pointer and carets included, and
+/// each one woke the bar's thread. A window is maximized, or dragged to another screen, while it is in front: only
+/// its thread is listened to (`resync` catches the rest within a second).
+fn follow_places(h: HWND) {
+    let th = unsafe { GetWindowThreadProcessId(h, None) };
+    let old = TRACKER.with(|t| {
+        let mut b = t.borrow_mut();
+        let t = b.as_mut()?;
+        if t.places.is_some_and(|p| p.0 == th) {
+            return None;
+        }
+        Some(t.places.take())
+    });
+    let Some(old) = old else { return };
+    unsafe {
+        if let Some((_, hk)) = old {
+            let _ = UnhookWinEvent(hk);
+        }
+        if th == 0 {
+            return;
+        }
+        let hk = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(win_event), 0, th, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        if !hk.is_invalid() {
+            TRACKER.with(|t| {
+                if let Some(t) = t.borrow_mut().as_mut() {
+                    t.places = Some((th, hk));
+                }
+            });
+        }
     }
 }
 
@@ -693,12 +728,12 @@ pub fn start(cb: impl FnMut(&Change) + 'static) -> Res<()> {
         RegisterClassW(&wc);
         let shell_wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls, cls, WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?;
         let shell_msg = RegisterWindowMessageW(windows::core::w!("SHELLHOOK"));
-        TRACKER.with(|t| *t.borrow_mut() = Some(Tracker { wins: HashMap::new(), next_seq: 0, cb: Box::new(cb), shell_msg, hooks: vec![], shell_wnd, queue: VecDeque::new(), busy: false, calm: HashMap::new() }));
+        TRACKER.with(|t| *t.borrow_mut() = Some(Tracker { wins: HashMap::new(), next_seq: 0, cb: Box::new(cb), shell_msg, hooks: vec![], places: None, shell_wnd, queue: VecDeque::new(), busy: false, calm: HashMap::new() }));
         let _ = RegisterShellHookWindow(shell_wnd);
         SHELL_WND.store(shell_wnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let mut hooks = vec![];
-        for (a, b) in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND), (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE), (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE), (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED)] {
+        for (a, b) in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND), (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE), (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE), (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND), (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED)] {
             let hk = SetWinEventHook(a, b, None, Some(win_event), 0, 0, flags);
             if !hk.is_invalid() {
                 hooks.push(hk);
@@ -709,6 +744,7 @@ pub fn start(cb: impl FnMut(&Change) + 'static) -> Res<()> {
                 t.hooks = hooks;
             }
         });
+        follow_places(GetForegroundWindow());
     }
     // the windows open now (bottom of Z order first gets the lowest seq: roughly opening order)
     let mut now = snapshot();
@@ -722,7 +758,7 @@ pub fn start(cb: impl FnMut(&Change) + 'static) -> Res<()> {
 pub fn stop() {
     if let Some(t) = TRACKER.with(|t| t.borrow_mut().take()) {
         unsafe {
-            for h in t.hooks {
+            for h in t.hooks.into_iter().chain(t.places.map(|p| p.1)) {
                 let _ = UnhookWinEvent(h);
             }
             let _ = DeregisterShellHookWindow(t.shell_wnd);

@@ -1,6 +1,6 @@
 [package]
 name = "rustbar"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "Rust Taskbar: the bar, the launcher and the quick panel (Win32 + Direct2D + DirectComposition)"
 
@@ -24,6 +24,6 @@ windows = { version = "0.61", features = [
   "Win32_Graphics_DirectWrite", "Win32_Globalization", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D",
   "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_Imaging",
   # the blurred backdrop inside a rounded shape (Windows.UI.Composition host backdrop brush)
-  "Foundation", "Foundation_Numerics", "System", "UI_Composition", "UI_Composition_Desktop", "UI_ViewManagement",
+  "Foundation", "Foundation_Numerics", "Graphics", "Graphics_DirectX", "System", "UI_Composition", "UI_Composition_Desktop", "UI_ViewManagement",
   "Win32_System_WinRT", "Win32_System_WinRT_Composition", "Win32_System_Power",
 ] }

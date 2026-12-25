@@ -177,6 +177,27 @@ pub struct Canvas<'a> {
     widths: RefCell<HashMap<(String, u32, u32), f32>>,
     /// the icon shadow effect, made once (it was made again for every icon in every frame)
     shadow: RefCell<Option<ID2D1Effect>>,
+    /// while this is on nothing is drawn: every call only adds to the sum of what would be drawn
+    rec: RefCell<Option<Record>>,
+}
+
+/// What a piece of a picture is made of: the sum of its drawing calls, their places counted from the piece's own
+/// corner. The same sum means the same picture, wherever the piece lies: it need not be painted again.
+pub struct Record {
+    from: (f32, f32),
+    pub sum: u64,
+    /// the pictures drawn: held as long as the sum counts (a new one at the same address would look like the old)
+    pub keep: Vec<ID2D1Bitmap>,
+}
+
+impl Record {
+    fn add(&mut self, v: u64) {
+        self.sum = (self.sum.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn num(&mut self, v: f32) {
+        // finer than any eye; a not-a-number counts as one value
+        self.add((v * 256.0).round() as i64 as u64);
+    }
 }
 
 /// Round dots along a line (the dotted outlines).
@@ -207,8 +228,55 @@ impl<'a> Canvas<'a> {
                 }
             }
             let brush = dc.CreateSolidColorBrush(&C(0.0, 0.0, 0.0, 1.0).d2(), None)?;
-            Ok(Canvas { dev, dc, brush, formats: RefCell::new(HashMap::new()), widths: RefCell::new(HashMap::new()), shadow: RefCell::new(None) })
+            Ok(Canvas { dev, dc, brush, formats: RefCell::new(HashMap::new()), widths: RefCell::new(HashMap::new()), shadow: RefCell::new(None), rec: RefCell::new(None) })
         }
+    }
+
+    /// From here on nothing is drawn, only summed up (see `Record`), until `record_end`. `x`, `y`: the piece's corner.
+    pub fn record(&self, x: f32, y: f32) {
+        *self.rec.borrow_mut() = Some(Record { from: (x, y), sum: 0, keep: vec![] });
+    }
+
+    pub fn record_end(&self) -> Option<Record> {
+        self.rec.borrow_mut().take()
+    }
+
+    /// Every drawing call comes by here first. True: it is only being summed up, nothing may be drawn. `op` is the
+    /// call's own number, `r` its place, `n` its other sizes.
+    fn rec(&self, op: u64, r: R, n: &[f32], c: &[C], s: &str) -> bool {
+        let mut g = self.rec.borrow_mut();
+        let Some(x) = g.as_mut() else { return false };
+        x.add(op);
+        let from = x.from;
+        // no place at all (the end of a clip) stays out: it would only count where the piece lies
+        if r != R::default() {
+            for v in [r.x - from.0, r.y - from.1, r.w, r.h] {
+                x.num(v);
+            }
+        }
+        for v in n {
+            x.num(*v);
+        }
+        for c in c {
+            for v in [c.0, c.1, c.2, c.3] {
+                x.add((v * 255.0).round() as i64 as u64);
+            }
+        }
+        for b in s.bytes() {
+            x.add(b as u64);
+        }
+        true
+    }
+
+    fn rec_bmp(&self, op: u64, bmp: &ID2D1Bitmap, r: R, n: &[f32]) -> bool {
+        if !self.rec(op, r, n, &[], "") {
+            return false;
+        }
+        if let Some(x) = self.rec.borrow_mut().as_mut() {
+            x.add(bmp.as_raw() as usize as u64);
+            x.keep.push(bmp.clone());
+        }
+        true
     }
 
     fn b(&self, c: C) -> &ID2D1SolidColorBrush {
@@ -230,6 +298,7 @@ impl<'a> Canvas<'a> {
 
     /// Move what follows by (dx, dy) on top of the current offset; give the returned value to `set_transform` after.
     pub fn push_shift(&self, dx: f32, dy: f32) -> Matrix3x2 {
+        self.rec(49, R::default(), &[dx, dy], &[], "");
         let mut old = Matrix3x2::default();
         unsafe {
             self.dc.GetTransform(&mut old);
@@ -241,6 +310,7 @@ impl<'a> Canvas<'a> {
     /// What is drawn at (fx, fy) and beside it goes to (x, y), `kx` / `ky` times as big (a card that grows out of a
     /// tile takes its content along); give the returned value to `set_transform` after.
     pub fn push_scale(&self, x: f32, y: f32, kx: f32, ky: f32, fx: f32, fy: f32) -> Matrix3x2 {
+        self.rec(50, R::new(x, y, 0.0, 0.0), &[kx, ky, fx, fy], &[], "");
         let mut old = Matrix3x2::default();
         let m = Matrix3x2 { M11: kx, M12: 0.0, M21: 0.0, M22: ky, M31: x - fx * kx, M32: y - fy * ky };
         unsafe {
@@ -276,12 +346,18 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill(&self, r: R, c: C) {
+        if self.rec(1, r, &[], &[c], "") {
+            return;
+        }
         if c.3 > 0.0 {
             unsafe { self.dc.FillRectangle(&r.d2(), self.b(c)) };
         }
     }
 
     pub fn fill_round(&self, r: R, rad: f32, c: C) {
+        if self.rec(2, r, &[rad], &[c], "") {
+            return;
+        }
         if c.3 <= 0.0 || r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
@@ -290,6 +366,9 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn stroke_round(&self, r: R, rad: f32, c: C, w: f32) {
+        if self.rec(3, r, &[rad, w], &[c], "") {
+            return;
+        }
         if c.3 <= 0.0 {
             return;
         }
@@ -300,6 +379,9 @@ impl<'a> Canvas<'a> {
 
     /// A dotted rounded outline (round dots `w` wide, two widths apart): a place where something is, but hidden.
     pub fn stroke_round_dots(&self, r: R, rad: f32, c: C, w: f32) {
+        if self.rec(4, r, &[rad, w], &[c], "") {
+            return;
+        }
         if c.3 <= 0.0 || r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
@@ -314,6 +396,9 @@ impl<'a> Canvas<'a> {
     /// An eye `w` wide: open (a filled pupil) or dotted (a hollow pupil, the outline in dots: hidden until
     /// pointed at).
     pub fn eye(&self, cx: f32, cy: f32, w: f32, c: C, sw: f32, dotted: bool) {
+        if self.rec(5, R::new(cx, cy, w, sw), &[dotted as u8 as f32], &[c], "") {
+            return;
+        }
         unsafe {
             let Ok(path) = self.dev.d2.CreatePathGeometry() else { return };
             let Ok(sink) = path.Open() else { return };
@@ -345,6 +430,10 @@ impl<'a> Canvas<'a> {
 
     /// Multi-stop vertical gradient fill of a rounded rect (gives physical convex top sheen + grounded bottom depth).
     pub fn fill_round_vgrad_stops(&self, r: R, rad: f32, stops: &[(f32, C)]) {
+        if self.rec(40, r, &[rad], &stops.iter().map(|x| x.1).collect::<Vec<_>>(), "") {
+            self.rec(41, R::default(), &stops.iter().map(|x| x.0).collect::<Vec<_>>(), &[], "");
+            return;
+        }
         if r.w <= 0.0 || r.h <= 0.0 || stops.len() < 2 {
             return;
         }
@@ -360,6 +449,9 @@ impl<'a> Canvas<'a> {
 
     /// A soft round light: `c` in the middle fading to nothing at the ellipse's edge (the AI page's aurora).
     pub fn glow(&self, cx: f32, cy: f32, rx: f32, ry: f32, c: C) {
+        if self.rec(6, R::new(cx, cy, rx, ry), &[], &[c], "") {
+            return;
+        }
         if c.3 <= 0.0 || rx <= 0.0 || ry <= 0.0 {
             return;
         }
@@ -378,6 +470,10 @@ impl<'a> Canvas<'a> {
 
     /// Fill `r` with a straight gradient from `p0` to `p1` through `stops` (position 0..1, colour): a band of light.
     pub fn fill_band(&self, r: R, p0: (f32, f32), p1: (f32, f32), stops: &[(f32, C)]) {
+        if self.rec(44, r, &[p0.0, p0.1, p1.0, p1.1], &stops.iter().map(|x| x.1).collect::<Vec<_>>(), "") {
+            self.rec(45, R::default(), &stops.iter().map(|x| x.0).collect::<Vec<_>>(), &[], "");
+            return;
+        }
         unsafe {
             let st: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: c.d2() }).collect();
             let Ok(coll) = self.dc.CreateGradientStopCollection(&st, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT) else { return };
@@ -394,6 +490,10 @@ impl<'a> Canvas<'a> {
 
     /// Multi-stop vertical gradient rounded outline (for physical top-lit specular bevels and dark undercuts).
     pub fn stroke_round_vgrad_stops(&self, r: R, rad: f32, stops: &[(f32, C)], w: f32) {
+        if self.rec(42, r, &[rad, w], &stops.iter().map(|x| x.1).collect::<Vec<_>>(), "") {
+            self.rec(43, R::default(), &stops.iter().map(|x| x.0).collect::<Vec<_>>(), &[], "");
+            return;
+        }
         if r.w <= 0.0 || r.h <= 0.0 || stops.len() < 2 {
             return;
         }
@@ -440,6 +540,9 @@ impl<'a> Canvas<'a> {
     /// The shadow of a rounded shape, drawn only outside it: under see-through glass nothing of it shows (a shadow
     /// drawn under the glass made a dark middle and a light rim, Sajjad 2026-11-28).
     pub fn shadow_outside(&self, r: R, rad: f32, dy: f32, spread: f32, alpha: f32) {
+        if self.rec(10, r, &[rad, dy, spread, alpha], &[], "") {
+            return;
+        }
         // no shadow asked for (a live window draws its glass only; the shade window draws the shadows)
         if alpha <= 0.0 {
             return;
@@ -471,10 +574,16 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, c: C, w: f32) {
+        if self.rec(7, R::new(x0, y0, x1 - x0, y1 - y0), &[w], &[c], "") {
+            return;
+        }
         unsafe { self.dc.DrawLine(Vector2 { X: x0, Y: y0 }, Vector2 { X: x1, Y: y1 }, self.b(c), w, None) };
     }
 
     pub fn circle(&self, cx: f32, cy: f32, r: f32, c: C, fill: bool, w: f32) {
+        if self.rec(8, R::new(cx, cy, r, w), &[fill as u8 as f32], &[c], "") {
+            return;
+        }
         let e = D2D1_ELLIPSE { point: Vector2 { X: cx, Y: cy }, radiusX: r, radiusY: r };
         unsafe {
             if fill {
@@ -487,6 +596,9 @@ impl<'a> Canvas<'a> {
 
     /// An arc ring from angle 0 (top) clockwise to `t` (0..1) of the circle.
     pub fn ring(&self, cx: f32, cy: f32, r: f32, t: f32, c: C, w: f32) {
+        if self.rec(9, R::new(cx, cy, r, w), &[t], &[c], "") {
+            return;
+        }
         let t = t.clamp(0.0, 1.0);
         if t >= 0.999 {
             self.circle(cx, cy, r, c, false, w);
@@ -515,6 +627,12 @@ impl<'a> Canvas<'a> {
 
     /// Polyline (meter graph).
     pub fn polyline(&self, pts: &[(f32, f32)], c: C, w: f32) {
+        if self.rec(46, R::default(), &[w], &[c], "") {
+            for p in pts {
+                self.rec(47, R::new(p.0, p.1, 0.0, 0.0), &[], &[], "");
+            }
+            return;
+        }
         if pts.len() < 2 {
             return;
         }
@@ -532,6 +650,9 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn clip_round(&self, r: R, rad: f32) -> bool {
+        if self.rec(11, r, &[rad], &[], "") {
+            return true;
+        }
         unsafe {
             let Ok(g) = self.dev.d2.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r.d2(), radiusX: rad, radiusY: rad }) else { return false };
             let mut params = D2D1_LAYER_PARAMETERS {
@@ -553,6 +674,9 @@ impl<'a> Canvas<'a> {
 
     /// Draw what follows at `opacity` (fade in); undo with pop_layer.
     pub fn push_opacity(&self, r: R, opacity: f32) -> bool {
+        if self.rec(12, r, &[opacity], &[], "") {
+            return true;
+        }
         unsafe {
             let params = D2D1_LAYER_PARAMETERS {
                 contentBounds: r.d2(),
@@ -572,6 +696,9 @@ impl<'a> Canvas<'a> {
     /// Draw what follows only in `r`, melting away over `top` pixels at its upper edge and `bottom` at its lower one
     /// (a scrolled list that goes on); undo with pop_layer. False: nothing to undo.
     pub fn push_fade(&self, r: R, top: f32, bottom: f32) -> bool {
+        if self.rec(13, r, &[top, bottom], &[], "") {
+            return true;
+        }
         if r.w <= 0.0 || r.h <= 0.0 {
             return false;
         }
@@ -603,14 +730,23 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn pop_layer(&self) {
+        if self.rec(14, R::default(), &[], &[], "") {
+            return;
+        }
         unsafe { self.dc.PopLayer() };
     }
 
     pub fn clip(&self, r: R) {
+        if self.rec(15, r, &[], &[], "") {
+            return;
+        }
         unsafe { self.dc.PushAxisAlignedClip(&r.d2(), D2D1_ANTIALIAS_MODE_ALIASED) };
     }
 
     pub fn unclip(&self) {
+        if self.rec(16, R::default(), &[], &[], "") {
+            return;
+        }
         unsafe { self.dc.PopAxisAlignedClip() };
     }
 
@@ -669,6 +805,9 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn text_font(&self, s: &str, r: R, font: Font, size: f32, weight: u32, align: Align, c: C, rtl: bool) {
+        if self.rec(17, r, &[font as u8 as f32, size, weight as f32, align as u8 as f32, rtl as u8 as f32], &[c], s) {
+            return;
+        }
         let Some(f) = self.format(font, size, weight, align, rtl) else { return };
         let w: Vec<u16> = s.encode_utf16().collect();
         // a little room above and below so Persian dots and descenders are never cut
@@ -678,6 +817,9 @@ impl<'a> Canvas<'a> {
 
     /// Text that may wrap to `lines` lines inside `r` (from its top), centred; the last line ends with an ellipsis.
     pub fn text_wrap(&self, s: &str, r: R, size: f32, weight: u32, c: C, lines: u32) {
+        if self.rec(18, r, &[size, weight as f32, lines as f32], &[c], s) {
+            return;
+        }
         if s.is_empty() || r.w <= 1.0 {
             return;
         }
@@ -697,6 +839,9 @@ impl<'a> Canvas<'a> {
     /// Like `text_wrap`, with its own alignment (Persian lists: right).
     #[allow(clippy::too_many_arguments)]
     pub fn text_wrap_at(&self, s: &str, r: R, size: f32, weight: u32, c: C, lines: u32, align: Align) {
+        if self.rec(19, r, &[size, weight as f32, lines as f32, align as u8 as f32], &[c], s) {
+            return;
+        }
         if s.is_empty() || r.w <= 1.0 {
             return;
         }
@@ -769,6 +914,9 @@ impl<'a> Canvas<'a> {
     /// An editable line drawn from `x` inside `clip` (centred on its height): the selection `sel` behind it.
     #[allow(clippy::too_many_arguments)]
     pub fn field_text(&self, s: &str, x: f32, clip: R, size: f32, weight: u32, c: C, sel: (usize, usize), sel_c: C) {
+        if self.rec(20, clip, &[x, size, weight as f32, sel.0 as f32, sel.1 as f32], &[c, sel_c], s) {
+            return;
+        }
         if s.is_empty() {
             return;
         }
@@ -822,6 +970,9 @@ impl<'a> Canvas<'a> {
 
     /// Text with some characters coloured (search matches), left aligned.
     pub fn text_marked(&self, s: &str, r: R, size: f32, weight: u32, c: C, mark: C, marked: &[usize]) {
+        if self.rec(48, r, &marked.iter().map(|i| *i as f32).chain([size, weight as f32]).collect::<Vec<_>>(), &[c, mark], s) {
+            return;
+        }
         let rtl = is_rtl_text(s);
         let font = if rtl { Font::Fa } else { Font::Ui };
         let Some(f) = self.format(font, size, weight, Align::Left, rtl) else { return };
@@ -851,10 +1002,20 @@ impl<'a> Canvas<'a> {
 
     /// A Segoe Fluent Icons glyph centred in `r`.
     pub fn glyph(&self, code: u32, r: R, size: f32, c: C) {
+        if self.rec(21, r, &[code as f32, size], &[c], "") {
+            return;
+        }
         let s: String = char::from_u32(code).map(|c| c.to_string()).unwrap_or_default();
         let Some(f) = self.format(Font::Icon, size, 400, Align::Center, false) else { return };
         let w: Vec<u16> = s.encode_utf16().collect();
         unsafe { self.dc.DrawText(&w, &f, &r.d2(), self.b(c), D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL) };
+    }
+
+    /// A glyph of the bar at rest, in the middle of `r`: whole size, whole place. Segoe Fluent Icons is drawn for 16,
+    /// 20 and 24 pixels; at 14 or on half a pixel its thin lines spread over two rows and look blurred.
+    pub fn glyph_px(&self, code: u32, r: R, size: f32, c: C) {
+        let q = size.round();
+        self.glyph(code, R::new((r.cx() - q / 2.0).round(), (r.cy() - q / 2.0).round(), q, q), q, c);
     }
 
     /// A straight-alpha BGRA image as a premultiplied D2D bitmap.
@@ -874,6 +1035,9 @@ impl<'a> Canvas<'a> {
     /// Draw a bitmap into `r`, snapped to whole pixels: 1:1 when the sizes match (crisp icons), else a
     /// high-quality resample (the shell often hands back a bigger icon than asked for).
     pub fn bitmap(&self, bmp: &ID2D1Bitmap, r: R, opacity: f32) {
+        if self.rec_bmp(51, bmp, r, &[opacity]) {
+            return;
+        }
         let r = r.snap();
         unsafe {
             let px = bmp.GetPixelSize();
@@ -885,6 +1049,9 @@ impl<'a> Canvas<'a> {
 
     /// The soft shadow of an icon's own shape (its alpha), `dy` below it: the bar's app icons sit on the glass.
     pub fn bitmap_shadow(&self, bmp: &ID2D1Bitmap, r: R, blur: f32, dy: f32, alpha: f32) {
+        if self.rec_bmp(52, bmp, r, &[blur, dy, alpha]) {
+            return;
+        }
         let r = r.snap();
         unsafe {
             let cached = self.shadow.borrow().clone();
@@ -918,6 +1085,9 @@ impl<'a> Canvas<'a> {
 
     /// Cover `r` with the bitmap (crop to fill, like CSS background-size: cover).
     pub fn bitmap_cover(&self, bmp: &ID2D1Bitmap, r: R) {
+        if self.rec_bmp(53, bmp, r, &[]) {
+            return;
+        }
         unsafe {
             let s = bmp.GetSize();
             let k = (r.w / s.width).max(r.h / s.height);
@@ -1017,7 +1187,7 @@ thread_local! {
 
 /// The thread's compositor (made once, or again after device loss). It needs a dispatcher queue on its thread;
 /// the message loop feeds it.
-fn compositor() -> windows::core::Result<Compositor> {
+pub fn compositor() -> windows::core::Result<Compositor> {
     COMP.with(|c| {
         let mut slot = c.borrow_mut();
         if let Some(existing) = slot.as_ref().and_then(|x| x.comp.as_ref()) {
@@ -1061,10 +1231,10 @@ pub struct Backdrop {
     hwnd: HWND,
     comp: Compositor,
     target: DesktopWindowTarget,
-    root: ContainerVisual,
-    vis: SpriteVisual,
+    pub root: ContainerVisual,
+    pub vis: SpriteVisual,
     brush: CompositionBackdropBrush,
-    clip: RectangleClip,
+    pub clip: RectangleClip,
     last: Option<(R, f32, f32)>,
 }
 

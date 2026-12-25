@@ -204,6 +204,7 @@ pub enum Hit {
     GEdge(usize, usize),
     PageEdge(i8, i8),
     ListWide,
+    StartTab(u8),
     ToastUndo,
     EUndo,
     ERedo,
@@ -294,6 +295,50 @@ pub enum Hit {
     ThumbClose(usize),
 }
 
+/// A piece of the bar that is painted alone. What moves is moved by the compositor, piece by piece (motion.rs); the
+/// glass, its shadow and the hover plate are made there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    /// the line of an island that slid away
+    Handle(usize),
+    /// everything of an item that is no app tile
+    Item(Hit),
+    /// the line after Start and Search (0), after the pinned apps (1)
+    Line(usize),
+    /// dock item i: what is as wide as its tile / what stays as it is while the tile grows / its icon / the badge on
+    /// it / the whole labeled tile
+    Plate(usize),
+    Marks(usize),
+    Icon(usize),
+    Badge(usize),
+    Labeled(usize),
+    /// the app carried along the bar, and the mark where a carried app lands
+    Carry,
+    Drop,
+    Act(usize),
+    /// the keyboard's focus ring
+    Focus,
+}
+
+impl Part {
+    /// The dock item it belongs to.
+    fn dock(self) -> Option<usize> {
+        match self {
+            Part::Plate(i) | Part::Marks(i) | Part::Icon(i) | Part::Badge(i) | Part::Labeled(i) => Some(i),
+            _ => None,
+        }
+    }
+    /// The island it lies on (activities and the focus ring: none).
+    fn island(self) -> Option<usize> {
+        match self {
+            Part::Handle(k) => Some(k),
+            Part::Item(h) => hit_island(&h),
+            Part::Act(_) | Part::Focus => None,
+            _ => Some(APPS),
+        }
+    }
+}
+
 /// Where everything on one monitor's bar is.
 #[derive(Clone, Debug, Default)]
 pub struct BarLayout {
@@ -331,6 +376,9 @@ pub struct BarLayout {
     pub overflow_start: Option<usize>,
     /// the icon's size as a part of its tile (the icon sizes in Settings; 0: the usual one)
     pub icon_k: f32,
+    /// how far each island goes when it slides away, and the handle it leaves at its wall
+    pub far: [(f32, f32); 3],
+    pub wall: [R; 3],
 }
 
 impl BarLayout {
@@ -339,7 +387,7 @@ impl BarLayout {
         self.tile * if self.icon_k > 0.0 { self.icon_k } else { ICON / TILE }
     }
     /// The part of `r` on this monitor (an island sliding away goes over the edge).
-    fn on_screen(&self, r: R) -> R {
+    pub fn on_screen(&self, r: R) -> R {
         if self.bounds.0 <= 0.0 || r.w <= 0.0 {
             return r;
         }
@@ -762,35 +810,39 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
 
     // each island slides into its own screen edge: the left one to the left, the apps island down, the status
     // island to the right. Away, a thin handle at that edge stays; the pointer there brings the island back
-    let away = |k: usize| 1.0 - fold[k];
-    let apps_dy = if top_bar { -(away(APPS) * (ih + 2.0 * s)).round() } else { (away(APPS) * (h - y + 2.0 * s)).round() };
-    let mut shift = [(-(away(LEFT) * (ws_open.r() + 2.0 * s)).round(), 0.0), (0.0, apps_dy), ((away(STATUS) * (w - open.x + 2.0 * s)).round(), 0.0)];
+    let mut far = [(-(ws_open.r() + 2.0 * s), 0.0), (0.0, if top_bar { -(ih + 2.0 * s) } else { h - y + 2.0 * s }), (w - open.x + 2.0 * s, 0.0)];
     // an island the user put at another edge goes away into that edge, and its handle stays there
     let hb = (HANDLE_B * s).round();
     let mut own_handle = [None; 3];
     for (k, at) in [(LEFT, ws_open), (APPS, lay.apps_rest), (STATUS, open)] {
         let Some((ed, _)) = moved(k) else { continue };
-        let a = away(k);
-        (shift[k], own_handle[k]) = match ed {
-            Edge::Bottom => ((0.0, (a * (h - at.y + 2.0 * s)).round()), Some(R::new(at.x, h - hb, at.w, hb))),
-            Edge::Top => ((0.0, -(a * (at.b() + 2.0 * s)).round()), Some(R::new(at.x, 0.0, at.w, hb))),
-            Edge::Left => ((-(a * (at.r() + 2.0 * s)).round(), 0.0), Some(R::new(0.0, at.y, hw, at.h))),
-            Edge::Right => (((a * (w - at.x + 2.0 * s)).round(), 0.0), Some(R::new(w - hw, at.y, hw, at.h))),
+        (far[k], own_handle[k]) = match ed {
+            Edge::Bottom => ((0.0, h - at.y + 2.0 * s), Some(R::new(at.x, h - hb, at.w, hb))),
+            Edge::Top => ((0.0, -(at.b() + 2.0 * s)), Some(R::new(at.x, 0.0, at.w, hb))),
+            Edge::Left => ((-(at.r() + 2.0 * s), 0.0), Some(R::new(0.0, at.y, hw, at.h))),
+            Edge::Right => ((w - at.x + 2.0 * s, 0.0), Some(R::new(w - hw, at.y, hw, at.h))),
         };
     }
+    let shift = [LEFT, APPS, STATUS].map(|k| (((1.0 - fold[k]) * far[k].0).round(), ((1.0 - fold[k]) * far[k].1).round()));
+    lay.far = far;
+    lay.wall = [
+        own_handle[LEFT].unwrap_or(R::new(0.0, y, hw, if top_bar { ih } else { h - y })),
+        own_handle[APPS].unwrap_or(R::new(lay.apps_rest.x, if top_bar { 0.0 } else { h - hb }, lay.apps_rest.w, hb)),
+        own_handle[STATUS].unwrap_or(R::new(w - hw, sy, hw, if top_bar { ih } else { h - sy })),
+    ];
     lay.handle = [m.cfg.left < 2 && fold[LEFT] < FOLDED, fold[APPS] < FOLDED, fold[STATUS] < FOLDED];
     let mv = |r: R, k: usize| R::new(r.x + shift[k].0, r.y + shift[k].1, r.w, r.h);
     // the left island (gone once it slid away after None was chosen)
     lay.ws_isl = if left.is_none() || (m.cfg.left == 2 && fold[LEFT] < FOLDED) {
         R::default()
     } else if lay.handle[LEFT] {
-        own_handle[LEFT].unwrap_or(R::new(0.0, y, hw, if top_bar { ih } else { h - y }))
+        lay.wall[LEFT]
     } else {
         mv(ws_open, LEFT)
     };
     // the apps island
     if lay.handle[APPS] {
-        lay.apps_isl = own_handle[APPS].unwrap_or(R::new(lay.apps_rest.x, if top_bar { 0.0 } else { h - hb }, lay.apps_rest.w, hb));
+        lay.apps_isl = lay.wall[APPS];
         lay.apps_rest = lay.apps_isl;
         lay.lead_divider_x = None;
         lay.divider_x = None;
@@ -801,7 +853,7 @@ pub fn layout_bar(cv: &Canvas, m: &Model, dock: &[DockItem], w: f32, h: f32, s: 
     }
     // the status island; away, a new keyboard language shows in a small island for a moment: it grows from
     // the corner, stays, and goes back into the handle (Sajjad 2026-11-28)
-    let handle = own_handle[STATUS].unwrap_or(R::new(w - hw, sy, hw, if top_bar { ih } else { h - sy }));
+    let handle = lay.wall[STATUS];
     let pk = lang_pop_k(m);
     lay.status_isl = if lay.handle[STATUS] && pk > 0.0 {
         lay.handle[STATUS] = false;
@@ -978,13 +1030,13 @@ pub fn activity_label(a: &rtbcore::progress::Activity) -> String {
 
 /// An app icon of `px` in its tile `r` on an island at `edge`: in the middle, 2 px away from the wall (the open
 /// marks sit at the wall side).
-fn icon_rect(r: R, edge: Edge, px: f32, s: f32) -> R {
+pub(crate) fn icon_rect(r: R, edge: Edge, px: f32, s: f32) -> R {
     let (ox, oy) = edge.out();
-    R::new(r.cx() - px / 2.0 + ox * 2.0 * s, r.cy() - px / 2.0 + oy * 2.0 * s, px, px)
+    R::new(r.cx() - px / 2.0 + ox * 2.0 * s, r.cy() - px / 2.0 + oy * 2.0 * s, px, px).snap()
 }
 
 /// A pinned folder's icon: smaller and higher, room for its name below.
-fn folder_icon(ir: R, s: f32) -> R {
+pub(crate) fn folder_icon(ir: R, s: f32) -> R {
     let k = 0.78;
     let w = (ir.w * k).round();
     R::new((ir.cx() - w / 2.0).round(), (ir.y - 3.0 * s).round(), w, w)
@@ -1011,6 +1063,8 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     for (r, h) in &lay.hits {
         let Hit::Dock(i) = *h else { continue };
         let Some(d) = dock.get(i) else { continue };
+        let on = |p: Part| m.part.is_none_or(|x| x == p);
+        let (on_icon, on_badge) = (on(Part::Icon(i)), on(Part::Badge(i)));
         let sc = lay.mag.get(i).copied().unwrap_or(1.0);
         let size = (icon_px * sc).round();
         // the icon at rest: 2 px off the tile's middle away from the wall (the open marks are at the wall)
@@ -1018,7 +1072,9 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         // a pinned folder: smaller, its name under it; it grows from where it is at rest
         let ir = if d.folder {
             let f = folder_icon(rest, s);
-            folder_label(cv, t, &d.name, *r, f, s);
+            if m.part.is_none() {
+                folder_label(cv, t, &d.name, *r, f, s);
+            }
             grown(f, (size * 0.78).round())
         } else {
             grown(rest, size)
@@ -1029,6 +1085,7 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         let live_key = m.dock_icon_key(d);
         let bmp = icons.get(cv, m, &live_key, req_px).or_else(|| if live_key != d.icon { icons.get(cv, m, &d.icon, req_px) } else { None });
         match bmp {
+            _ if !on_icon => {}
             Some(b) => {
                 cv.bitmap_shadow(&b, ir, 1.6 * s * (ir.w / (ICON * s)).max(1.0), 1.5 * s * (ir.w / (ICON * s)).max(1.0), if t.dark { 0.55 } else { 0.32 });
                 cv.bitmap(&b, ir, 1.0);
@@ -1038,7 +1095,7 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 cv.text(&d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), ir, 13.0 * s * sc, 600, Align::Center, t.text);
             }
         }
-        if let Some(wb) = m.dock_badge(d).cloned() {
+        if let Some(wb) = m.dock_badge(d).filter(|_| on_badge).cloned() {
             draw_overlay_badge(cv, t, m, icons, &wb, ir, s * sc.min(1.3));
         }
     }
@@ -1082,12 +1139,56 @@ pub fn attention_alpha(m: &mut Model) -> f32 {
     0.20 + 0.18 * (0.5 - 0.5 * (std::f32::consts::TAU * e / CALL_PERIOD).cos())
 }
 
+/// Telegram supplies a tiny raster badge and a native window title with a
+/// count. Only use an unambiguous numeric title on the matching executable.
+/// Never infer counts from chat names, tray hints or another window.
+pub(crate) fn telegram_count(w: &rtbcore::winlist::WinInfo) -> Option<u32> {
+    let exe = std::path::Path::new(&w.exe).file_name()?.to_str()?;
+    if !exe.eq_ignore_ascii_case("Telegram.exe") {
+        return None;
+    }
+    let digits = w.title.trim().strip_prefix("Telegram (")?.strip_suffix(')')?;
+    if !digits.bytes().all(|x| x.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+fn count_text(n: u32) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1000..=99999 => format!("{}K", n / 1000),
+        100000..=999999 => "99K+".into(),
+        _ => "1M+".into(),
+    }
+}
+
 /// Draw an ITaskbarList3 overlay icon badge in the lower-right corner of `ir`.
 pub(crate) fn draw_overlay_badge(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, wb: &rtbcore::tray::WinBadge, ir: R, s: f32) {
     if wb.overlay_icon == 0 && wb.overlay_rgba.is_none() {
         return;
     }
-    let bsz = (14.0 * s).round().clamp(11.0, (ir.w * 0.52).max(11.0));
+    // Only replace a real red unread overlay. Muted badges and unknown
+    // artwork remain as delivered by the app. DirectWrite draws at final DPI.
+    if let Some(n) = m.windows.iter().find(|w| w.hwnd == wb.hwnd).and_then(telegram_count) {
+        let red = wb.overlay_rgba.as_ref().is_some_and(|img| img.px.chunks_exact(4).any(|p| {
+            p[3] >= 200 && p[2] > 160 && p[1] < 120 && p[0] < 140
+        }));
+        if red {
+            let text = count_text(n);
+            let size = (10.5 * s).round().min(ir.w * 0.40).max(8.0);
+            let h = (size * 1.35).round();
+            let w = (cv.measure(&text, size, 700) + 5.0 * s).ceil().max(h);
+            let r = R::new(ir.r() + 5.0 * s - w, ir.b() + 3.0 * s - h, w, h).snap();
+            cv.fill_round(r.inset(-s, -s), h / 2.0 + s, t.solid.a(0.92));
+            cv.fill_round(r, h / 2.0, C::hex(0xD42636));
+            cv.text(&text, r, size, 700, Align::Center, C::hex(0xFFFFFF));
+            return;
+        }
+    }
+    // Most overlays are 16px artwork. Preserve that grid at 100% and
+    // give the count more room on a magnified tile without covering the logo.
+    let bsz = (16.0 * s).round().clamp(12.0, (ir.w * 0.60).round().max(12.0));
     let br = R::new((ir.r() - bsz + 2.0 * s).round(), (ir.b() - bsz + 2.0 * s).round(), bsz, bsz);
     if let Some(img) = wb.overlay_rgba.as_ref() {
         let k = format!("overlay_rgba:{}:{}", wb.hwnd, wb.overlay_rev);
@@ -1139,7 +1240,7 @@ pub(crate) fn draw_dock_progress(cv: &Canvas, t: &Theme, wb: &rtbcore::tray::Win
 /// An island's glass; in the full bar a flat band: no corners, no shadow, no side edges (the islands meet
 /// there), only the sculpted top highlight and subtle depth shading.
 #[allow(clippy::too_many_arguments)]
-fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32, s: f32, backdrop: Option<&ID2D1Image>, blur: bool) {
+pub(crate) fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32, s: f32, backdrop: Option<&ID2D1Image>, blur: bool) {
     if !lay.flat {
         glass(cv, t, r, rad, s, backdrop, false, blur);
         return;
@@ -1312,10 +1413,11 @@ impl IconCache {
 }
 
 fn start_logo(cv: &Canvas, t: &Theme, c: R, s: f32) {
-    let q = 10.5 * s;
-    let gap = 2.5 * s;
-    let x0 = c.cx() - q - gap / 2.0;
-    let y0 = c.cy() - q - gap / 2.0;
+    // whole pixels: on halves all four edges are grey
+    let q = (10.5 * s).round();
+    let gap = (2.0 * s).round();
+    let x0 = (c.cx() - q - gap / 2.0).round();
+    let y0 = (c.cy() - q - gap / 2.0).round();
     let alphas = [1.0, 0.75, 0.75, 0.55];
     for i in 0..4 {
         let (dx, dy) = ((i % 2) as f32, (i / 2) as f32);
@@ -1359,16 +1461,20 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     let hov = |h: Hit| hover == Some(h);
     // each island's window draws only its own island (all three were drawn, clipped, into every window)
     let only = m.draw_only;
+    // one piece alone (motion.rs)
+    let part = m.part;
+    let on = |p: Part| part.is_none_or(|x| x == p);
+    let on_isl = |k: usize| part.is_none_or(|x| x.island() == Some(k));
     let want = |r: R| only.is_none_or(|c| c.x < r.r() + 40.0 * s && r.x - 40.0 * s < c.r() && c.y < r.b() + 40.0 * s && r.y - 40.0 * s < c.b());
-    let (left_on, apps_on, status_on) = (want(lay.ws_isl), want(lay.apps_isl), want(lay.status_isl));
+    let (left_on, apps_on, status_on) = (want(lay.ws_isl) && on_isl(LEFT), want(lay.apps_isl) && on_isl(APPS), want(lay.status_isl) && on_isl(STATUS));
     if left_on {
     // the left island (workspaces or desktops)
     if lay.handle[LEFT] {
         handle_line(cv, t, lay, LEFT, s);
-    } else if lay.ws_isl.w > 0.0 {
+    } else if lay.ws_isl.w > 0.0 && part.is_none() {
         bar_glass(cv, t, lay, lay.ws_isl, rad, s, backdrop, blur);
     }
-    for (r, h) in &lay.hits {
+    for (r, h) in lay.hits.iter().filter(|x| on(Part::Item(x.1))) {
         match *h {
             Hit::Desk(i) => {
                 let cur = i == m.vdesk_cur;
@@ -1411,16 +1517,16 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     if apps_on {
     // the centre island: Start, the search icon, then the apps (away: its handle at the bottom edge)
     let apps_out = !lay.handle[APPS];
-    if apps_out {
-        bar_glass(cv, t, lay, lay.apps_isl, rad, s, backdrop, blur);
-    } else {
+    if !apps_out {
         handle_line(cv, t, lay, APPS, s);
+    } else if part.is_none() {
+        bar_glass(cv, t, lay, lay.apps_isl, rad, s, backdrop, blur);
     }
     // motion: the hover plate glides from tile to tile
-    if let Some(gr) = m.hover_glide.filter(|_| apps_out) {
+    if let Some(gr) = m.hover_glide.filter(|_| apps_out && part.is_none()) {
         cv.fill_round(gr, 13.0 * s, t.hover);
     }
-    for (r, h) in &lay.hits {
+    for (r, h) in lay.hits.iter().filter(|x| on(Part::Item(x.1))) {
         match h {
             Hit::Start | Hit::Search => {
                 // its page open: the plate and the accent pill an app in front has (fading in and out)
@@ -1435,7 +1541,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 if *h == Hit::Start {
                     start_logo(cv, t, *r, s);
                 } else {
-                    cv.glyph(g::SEARCH, *r, 17.0 * s * (lay.tile / (TILE * s)), t.text);
+                    cv.glyph_px(g::SEARCH, *r, 20.0 * s * (lay.tile / (TILE * s)), t.text);
                 }
             }
             Hit::DockOverflow => {
@@ -1448,7 +1554,8 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     }
     let av = lay.edge[APPS].vertical();
     let ai = lay.apps_isl;
-    for d in [lay.lead_divider_x, lay.divider_x].into_iter().flatten() {
+    for (n, d) in [lay.lead_divider_x, lay.divider_x].into_iter().enumerate() {
+        let Some(d) = d.filter(|_| on(Part::Line(n))) else { continue };
         if av {
             cv.line(ai.x + 14.0 * s, d, ai.r() - 14.0 * s, d, t.line, 1.0);
         } else {
@@ -1459,12 +1566,17 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     let carried = m.ddrag.clone();
     for (r0, h) in &lay.hits {
         let Hit::Dock(i) = *h else { continue };
+        if part.is_some_and(|p| p.dock() != Some(i)) {
+            continue;
+        }
         let d = &dock[i];
         // tiles slide to a new place (a drag, a window that opened or closed); the magnifier moves them itself
         let key = format!("dk:{}:{}", m.bar_i, d.key);
         // (eased relative to the island: an island that glides carries its tiles at once; along it, upright too)
         let (p0, base) = if av { (r0.y, ai.y) } else { (r0.x, ai.x) };
-        let p = if lay.mag_on {
+        let p = if part.is_some() {
+            p0
+        } else if lay.mag_on {
             m.fxb.snap(&key, p0 - base);
             p0
         } else {
@@ -1481,32 +1593,36 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             crate::baropts::draw_labeled_tile(cv, t, m, icons, d, *r, lay.edge[APPS], icon_px, s, hov(*h));
             continue;
         }
-        if d.active {
+        let plate = on(Part::Plate(i));
+        if d.active && plate {
             cv.fill_round(*r, 13.0 * s, t.accent_soft.a(t.accent_soft.3 * 0.8));
-        } else if hov(*h) && m.hover_glide.is_none() {
+        } else if !d.active && hov(*h) && m.hover_glide.is_none() && part.is_none() {
             cv.fill_round(*r, 13.0 * s, t.hover);
         }
-        if d.attention {
+        if d.attention && plate {
             cv.fill_round(*r, 13.0 * s, t.warn.a(attention_alpha(m)));
         }
-        if m.dnd_hover_dock == Some((m.bar_i, i)) {
+        if plate && m.dnd_hover_dock == Some((m.bar_i, i)) {
             cv.fill_round(*r, 13.0 * s, t.accent.a(0.18));
             cv.stroke_round(*r, 13.0 * s, t.accent.a(0.85), 1.5 * s);
         }
         let badge = m.dock_badge(d).cloned();
-        if let Some(wb) = &badge {
+        if let Some(wb) = badge.as_ref().filter(|_| plate) {
             draw_dock_progress(cv, t, wb, *r, s);
         }
         let ir = icon_rect(*r, lay.edge[APPS], icon_px as f32, s);
         // a pinned folder: a smaller icon with its name under it
         let ir = if d.folder { folder_icon(ir, s) } else { ir };
-        if d.folder {
+        let marks = on(Part::Marks(i));
+        if d.folder && marks {
             folder_label(cv, t, &d.name, *r, ir, s);
         }
         if !lay.mag_on {
+            let (on_icon, on_badge) = (on(Part::Icon(i)), on(Part::Badge(i)));
             let live_key = m.dock_icon_key(d);
             let bmp = icons.get(cv, m, &live_key, icon_px).or_else(|| if live_key != d.icon { icons.get(cv, m, &d.icon, icon_px) } else { None });
             match bmp {
+                _ if !on_icon => {}
                 Some(b) => {
                     // a soft shadow of the icon's own shape lifts it off the glass
                     cv.bitmap_shadow(&b, ir, 1.6 * s, 1.5 * s, if t.dark { 0.55 } else { 0.32 });
@@ -1517,12 +1633,12 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                     cv.text(&d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), ir, 13.0 * s, 600, Align::Center, t.text);
                 }
             }
-            if let Some(wb) = &badge {
+            if let Some(wb) = badge.as_ref().filter(|_| on_badge) {
                 draw_overlay_badge(cv, t, m, icons, wb, ir, s);
             }
         }
         // marks at the wall side: dim dot = open, accent pill = in front, warm = asks for attention
-        if !d.windows.is_empty() {
+        if !d.windows.is_empty() && marks {
             let ed = lay.edge[APPS];
             let (mw, c) = if d.active { (16.0 * s, t.accent) } else if d.attention { (16.0 * s, t.warn) } else { (5.0 * s, t.text3) };
             cv.fill_round(wall_mark(*r, ed, 0.0, mw, 3.0 * s, 4.0 * s), 1.5 * s, c);
@@ -1534,7 +1650,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     }
     // the carried app: lifted under the pointer; above the bar it fades and shows a minus (dropped there it unpins)
     // (not while a real drag carries it outside the bar: dnd.rs marks that with a pointer x that is no number)
-    if let Some((id, px, off)) = carried.filter(|c| c.1.is_finite()) {
+    if let Some((id, px, off)) = carried.filter(|c| c.1.is_finite() && on(Part::Carry)) {
         let found = lay.hits.iter().find_map(|(r, h)| match h {
             Hit::Dock(i) => dock.get(*i).filter(|d| d.app_id.as_deref() == Some(id.as_str()) || (!d.pinned && d.key == id)).map(|d| (*r, d.clone())),
             _ => None,
@@ -1563,9 +1679,9 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         }
     }
     // a Start page app over the bar: a mark where it lands
-    if let Some(x) = m.dock_drop.filter(|_| apps_out) {
+    if let Some(x) = m.dock_drop.filter(|_| apps_out && on(Part::Drop)) {
         let base = if av { ai.y } else { ai.x };
-        let mx = base + m.fxb.get(&format!("dockdrop:{}", m.bar_i), x - base, 0.12);
+        let mx = if part.is_some() { x } else { base + m.fxb.get(&format!("dockdrop:{}", m.bar_i), x - base, 0.12) };
         let h = lay.tile * 0.62;
         let mark = if av { R::new(ai.cx() - h / 2.0, mx - 1.5 * s, h, 3.0 * s) } else { R::new(mx - 1.5 * s, ai.cy() - h / 2.0, 3.0 * s, h) };
         cv.fill_round(mark, 1.5 * s, t.accent);
@@ -1573,7 +1689,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
     }
     // activities
     for (i, r) in lay.acts.iter().enumerate() {
-        if !want(*r) {
+        if !want(*r) || !on(Part::Act(i)) {
             continue;
         }
         let a = &m.activities[i];
@@ -1613,7 +1729,9 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         handle_line(cv, t, lay, STATUS, s);
         return;
     }
-    bar_glass(cv, t, lay, si, rad.min(si.w / 2.0), s, backdrop, blur);
+    if part.is_none() {
+        bar_glass(cv, t, lay, si, rad.min(si.w / 2.0), s, backdrop, blur);
+    }
     if lay.edge[STATUS].vertical() {
         draw_status_upright(cv, t, m, icons, lay, s, hover);
         draw_bar_focus(cv, t, m, lay, s);
@@ -1626,7 +1744,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             cv.line(x, si.y + 15.0 * s, x, si.b() - 15.0 * s, t.line, 1.0)
         }
     };
-    for (r, h) in &lay.hits {
+    for (r, h) in lay.hits.iter().filter(|x| on(Part::Item(x.1))) {
         let r = *r;
         if matches!(h, Hit::Tray | Hit::TrayPinned(_) | Hit::Sign(_) | Hit::Notifs | Hit::Meter | Hit::Lang | Hit::Quick | Hit::Clock) && hov(*h) {
             cv.fill_round(r, 12.0 * s, t.hover);
@@ -1641,12 +1759,12 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             } else if hov(*h) {
                 cv.fill_round(r, 12.0 * s, t.hover);
             }
-            cv.glyph(g::SETTINGS, r, 14.0 * s, t.text);
+            cv.glyph_px(g::SETTINGS, r, 16.0 * s, t.text);
             continue;
         }
         match h {
             Hit::Tray => {
-                cv.glyph(g::CHEVRON_UP, r, 11.0 * s, t.text2);
+                cv.glyph_px(g::CHEVRON_UP, r, 12.0 * s, t.text2);
                 if tray_end(m) == *h {
                     sep(r.r() + 3.5 * s);
                 }
@@ -1670,8 +1788,8 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 let mut x = r.x + 8.0 * s;
                 let mt = &m.meter;
                 if m.cfg.meter {
-                    cv.text(&format!("↓ {}", rtbcore::meter::rate(mt.down)), R::new(x, r.cy() - 15.0 * s, NET_W * s, 15.0 * s), 11.0 * s, 500, Align::Left, t.text);
-                    cv.text(&format!("↑ {}", rtbcore::meter::rate(mt.up)), R::new(x, r.cy(), NET_W * s, 15.0 * s), 11.0 * s, 500, Align::Left, t.text2);
+                    cv.text(&format!("↓ {}", rtbcore::meter::rate(mt.down)), R::new(x, r.cy() - 15.0 * s, NET_W * s, 15.0 * s), 12.0 * s, 500, Align::Left, t.text);
+                    cv.text(&format!("↑ {}", rtbcore::meter::rate(mt.up)), R::new(x, r.cy(), NET_W * s, 15.0 * s), 12.0 * s, 500, Align::Left, t.text.a(0.82));
                     x += NET_W * s;
                 }
                 // each stat: its name, its value and a short bar, so nothing on the bar is a guess
@@ -1680,9 +1798,9 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                         continue;
                     }
                     let cw = STAT_W * s;
-                    cv.text(name, R::new(x, r.cy() - 15.0 * s, cw, 12.0 * s), 9.0 * s, 600, Align::Left, t.text3);
+                    cv.text(name, R::new(x, r.cy() - 15.0 * s, cw, 12.0 * s), 10.0 * s, 600, Align::Left, t.text2);
                     let val = v.map(|v| format!("{:.0}%", v)).unwrap_or_else(|| "–".into());
-                    cv.text(&val, R::new(x, r.cy() - 3.0 * s, cw, 13.0 * s), 11.0 * s, 600, Align::Left, t.text);
+                    cv.text(&val, R::new(x, r.cy() - 3.0 * s, cw, 13.0 * s), 12.0 * s, 600, Align::Left, t.text);
                     let rb = R::new(x, r.cy() + 11.0 * s, cw - 8.0 * s, 3.0 * s);
                     cv.fill_round(rb, 1.5 * s, t.track);
                     cv.fill_round(R::new(rb.x, rb.y, rb.w * (v.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0), rb.h), 1.5 * s, c);
@@ -1733,22 +1851,22 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                     // the icon everywhere but the shield's corner (a gap of 1 px round it)
                     let cut = (sx - 1.0 * s, sy - 1.0 * s);
                     cv.clip(R::new(gb.x - 4.0 * s, gb.y - 4.0 * s, cut.0 - (gb.x - 4.0 * s), gb.h + 8.0 * s));
-                    cv.glyph(net, gb, 14.0 * s, net_c);
+                    cv.glyph_px(net, gb, 16.0 * s, net_c);
                     cv.unclip();
                     cv.clip(R::new(cut.0, gb.y - 4.0 * s, gb.r() + 8.0 * s - cut.0, cut.1 - (gb.y - 4.0 * s)));
-                    cv.glyph(net, gb, 14.0 * s, net_c);
+                    cv.glyph_px(net, gb, 16.0 * s, net_c);
                     cv.unclip();
                     cv.glyph(g::SHIELD, R::new(sx, sy, sh, sh), sh * 0.95, net_c.a(vk));
                 } else {
-                    cv.glyph(net, gb, 14.0 * s, net_c);
+                    cv.glyph_px(net, gb, 16.0 * s, net_c);
                 }
                 x += 28.0 * s;
                 let vg = if st.muted { g::MUTE } else { g::VOL[((st.volume as usize) * 4 / 101).min(3)] };
-                cv.glyph(vg, gbox(x), 14.0 * s, t.text);
+                cv.glyph_px(vg, gbox(x), 16.0 * s, t.text);
                 x += 28.0 * s;
                 if st.battery.present {
                     battery_shape(cv, t, x, cy, s, st.battery.percent, st.battery.charging);
-                    cv.text(&format!("{}%", st.battery.percent), R::new(x + 25.0 * s, cy - 9.0 * s, 34.0 * s, 18.0 * s), 11.5 * s, 500, Align::Left, t.text);
+                    cv.text(&format!("{}%", st.battery.percent), R::new(x + 25.0 * s, cy - 9.0 * s, 34.0 * s, 18.0 * s), 12.0 * s, 500, Align::Left, t.text);
                 }
                 sep(r.r() + 3.5 * s);
             }
@@ -1759,7 +1877,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
                 let right_pad = 10.0 * s + if dnd_on { 20.0 * s } else { 0.0 };
                 cv.text_mixed(&l1, R::new(r.x, r.cy() - 16.0 * s, r.w - right_pad, 16.0 * s), 13.0 * s, 600, Align::Right, t.text);
                 // second line: the Persian date, 1405/09/07
-                cv.text_mixed(&l2, R::new(r.x, r.cy() + 1.0 * s, r.w - right_pad, 15.0 * s), 11.5 * s, 400, Align::Right, t.text2);
+                cv.text_mixed(&l2, R::new(r.x, r.cy() + 1.0 * s, r.w - right_pad, 15.0 * s), 12.0 * s, 500, Align::Right, t.text.a(0.82));
                 if dk > 0.01 {
                     cv.glyph(0xE708, R::new(r.r() - 24.0 * s, r.cy() - 8.0 * s, 16.0 * s, 16.0 * s), 12.0 * s, t.accent.a(dk));
                 }
@@ -1778,7 +1896,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
 
 fn draw_bar_focus(cv: &Canvas, t: &Theme, m: &mut Model, lay: &BarLayout, s: f32) {
     let Some((bi, fh)) = m.bar_focus else { return };
-    if bi != m.bar_i {
+    if bi != m.bar_i || m.part.is_some_and(|p| p != Part::Focus) {
         return;
     }
     let Some((r, _)) = lay.hits.iter().find(|(_, hh)| *hh == fh) else { return };
@@ -1809,7 +1927,7 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
     let sep = |y: f32| cv.line(si.x + 15.0 * s, y, si.r() - 15.0 * s, y, t.line, 1.0);
     for (r, h) in &lay.hits {
         let r = *r;
-        if hit_island(h) != Some(STATUS) {
+        if hit_island(h) != Some(STATUS) || m.part.is_some_and(|p| p != Part::Item(*h)) {
             continue;
         }
         let gap_after = r.b() + 2.5 * s;
@@ -1828,11 +1946,11 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
                 } else {
                     plate(hov(*h));
                 }
-                cv.glyph(g::SETTINGS, r, 14.0 * s, t.text);
+                cv.glyph_px(g::SETTINGS, r, 16.0 * s, t.text);
             }
             Hit::Tray => {
                 plate(hov(*h));
-                cv.glyph(g::CHEVRON_UP, r, 11.0 * s, t.text2);
+                cv.glyph_px(g::CHEVRON_UP, r, 12.0 * s, t.text2);
                 if tray_end(m) == *h {
                     sep(gap_after);
                 }
@@ -1862,7 +1980,7 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
                 let mt = &m.meter;
                 let mut y = r.y;
                 if m.cfg.meter {
-                    let line = |dy: f32, txt: String, c: C| cv.text(&txt, R::new(r.x, y + dy, r.w, 14.0 * s), 9.5 * s, 600, Align::Center, c);
+                    let line = |dy: f32, txt: String, c: C| cv.text(&txt, R::new(r.x, y + dy, r.w, 14.0 * s), 10.0 * s, 600, Align::Center, c);
                     line(2.0 * s, format!("↓{}", rate_short(mt.down)), t.text);
                     line(16.0 * s, format!("↑{}", rate_short(mt.up)), t.text2);
                     y += 32.0 * s;
@@ -1872,8 +1990,8 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
                         continue;
                     }
                     let val = v.map(|v| format!("{:.0}%", v)).unwrap_or_else(|| "–".into());
-                    cv.text(name, R::new(r.x, y + 1.0 * s, r.w, 11.0 * s), 8.5 * s, 600, Align::Center, t.text3);
-                    cv.text(&val, R::new(r.x, y + 11.0 * s, r.w, 13.0 * s), 10.5 * s, 600, Align::Center, t.text);
+                    cv.text(name, R::new(r.x, y + 1.0 * s, r.w, 11.0 * s), 9.0 * s, 600, Align::Center, t.text2);
+                    cv.text(&val, R::new(r.x, y + 11.0 * s, r.w, 13.0 * s), 11.0 * s, 600, Align::Center, t.text);
                     let rb = R::new(r.cx() - 13.0 * s, y + 26.0 * s, 26.0 * s, 3.0 * s);
                     cv.fill_round(rb, 1.5 * s, t.track);
                     cv.fill_round(R::new(rb.x, rb.y, rb.w * (v.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0), rb.h), 1.5 * s, c);
@@ -1897,7 +2015,7 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
                 let row = |k: f32| R::new(r.cx() - 8.0 * s, r.y + 3.0 * s + k * 26.0 * s + 3.0 * s, 16.0 * s, 20.0 * s);
                 let net = if !st.wifi_ssid.is_empty() { g::WIFI[((st.wifi_signal as usize) * 4 / 101).min(3)] } else if st.online { g::ETHERNET } else { g::GLOBE };
                 let net_c = if st.online || !st.wifi_ssid.is_empty() { t.text } else { t.text3 };
-                cv.glyph(net, row(0.0), 14.0 * s, net_c);
+                cv.glyph_px(net, row(0.0), 16.0 * s, net_c);
                 // a VPN or the proxy: the small shield at the network icon's corner
                 if st.proxy_on || st.vpns.iter().any(|v| v.connected) || st.ras_vpns.iter().any(|v| v.connected) {
                     let gb = row(0.0);
@@ -1905,11 +2023,11 @@ fn draw_status_upright(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCa
                     cv.glyph(g::SHIELD, R::new((gb.r() + 4.0 * s - sh).round(), (gb.b() - 1.0 * s - sh).round(), sh, sh), sh * 0.95, net_c);
                 }
                 let vg = if st.muted { g::MUTE } else { g::VOL[((st.volume as usize) * 4 / 101).min(3)] };
-                cv.glyph(vg, row(1.0), 14.0 * s, t.text);
+                cv.glyph_px(vg, row(1.0), 16.0 * s, t.text);
                 if st.battery.present {
                     let by = r.y + 3.0 * s + 2.0 * 26.0 * s + 3.0 * s;
                     battery_shape(cv, t, r.cx() - 11.0 * s, by + 5.0 * s, s, st.battery.percent, st.battery.charging);
-                    cv.text(&format!("{}%", st.battery.percent), R::new(r.x, by + 12.0 * s, r.w, 13.0 * s), 9.5 * s, 500, Align::Center, t.text2);
+                    cv.text(&format!("{}%", st.battery.percent), R::new(r.x, by + 12.0 * s, r.w, 13.0 * s), 10.0 * s, 500, Align::Center, t.text2);
                 }
                 sep(gap_after);
             }
@@ -3337,6 +3455,20 @@ pub const THUMB_H: f32 = 132.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unread_count_requires_a_numeric_telegram_title() {
+        let mut w = rtbcore::winlist::WinInfo { exe: r"C:\Apps\Telegram.exe".into(), title: "Telegram (45670)".into(), ..Default::default() };
+        assert_eq!(count_text(telegram_count(&w).unwrap()), "45K");
+        assert_eq!(count_text(5), "5");
+        for title in ["Telegram", "Telegram (0)", "Chat (42)", "Telegram (45) - Channel", "Telegram (+6)"] {
+            w.title = title.into();
+            assert_eq!(telegram_count(&w), None);
+        }
+        w.exe = "Other.exe".into();
+        w.title = "Telegram (123)".into();
+        assert_eq!(telegram_count(&w), None);
+    }
+
     #[test]
     fn magnifier_never_outgrows_its_window() {
         // any pointer place, any gap between the tile groups: the island's ends stay inside mag_reach

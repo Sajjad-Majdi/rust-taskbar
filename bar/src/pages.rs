@@ -292,7 +292,7 @@ fn ctx_card(cv: &Canvas, t: &Theme, m: &Model, c: &Ctx, page: R, s: f32, k: f32)
 /// The Start page's own look: the bar's, or what the user chose for this page alone.
 pub fn start_theme(m: &Model) -> Theme {
     let st = &m.cfg.st;
-    Theme::new(m.dark(), st.accent.unwrap_or(m.accent()), st.tint.unwrap_or(m.cfg.strength), st.transp.unwrap_or(m.cfg.transp))
+    Theme::new(m.dark(), st.accent.unwrap_or(m.accent()), st.tint.unwrap_or(m.cfg.strength), st_transp(m))
 }
 /// Does the page show Windows' blur behind it?
 pub fn start_blur(m: &Model) -> bool {
@@ -302,7 +302,8 @@ pub fn start_blur(m: &Model) -> bool {
     }
 }
 pub fn st_transp(m: &Model) -> u8 {
-    m.cfg.st.transp.unwrap_or(m.cfg.transp)
+    // Allow an explicit override. Otherwise keep the backdrop fully blurred.
+    m.cfg.st.transp.unwrap_or(m.cfg.transp.min(20))
 }
 
 /// The Start page's size: the user's (or PAGE_W x PAGE_H), or what the screen has beside its island (a smaller screen
@@ -363,7 +364,7 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     let ix = px + pad;
     let iw = pw - 2.0 * pad;
     let foot_h = (54.0 * s).round();
-    let field_h = (42.0 * s).round();
+    let field_h = (46.0 * s).round();
     // 1. the search field (at the top, or right over the footer): it has the keyboard from the start
     let low = m.fx.get("st:low", if m.cfg.st.field_low { 1.0 } else { 0.0 }, 0.26);
     let gap = (14.0 * s).round();
@@ -371,7 +372,7 @@ pub fn draw_start(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
     let y_low = panel.b() - foot_h - (12.0 * s).round() - field_h;
     let field = R::new(ix, (y_top + (y_low - y_top) * low).round(), iw, field_h);
     let searching = m.start_view == StartView::Search;
-    draw_field(cv, t, m, field, 12.0 * s, 14.0 * s, 14.0 * s, "Search apps, files and settings", searching, &mut hits, s);
+    draw_field(cv, t, m, field, 14.0 * s, 15.0 * s, 16.0 * s, "Search apps, files and settings", searching, &mut hits, s);
     // 2. the middle part: the home, or the search results in its place (they cross-fade, a few pixels apart)
     let top = (y_top + (1.0 - low) * (field_h + gap)).round();
     let bottom = (panel.b() - foot_h - (8.0 * s).round() - low * (field_h + (18.0 * s).round())).round();
