@@ -623,6 +623,7 @@ impl Menu {
             List::All => &mut self.s.all.bars[0],
             List::Det => &mut self.s.all.bars[1],
             List::Rec => &mut self.s.rec.bar,
+            List::Set => &mut self.s.set.bar,
             List::Res => &mut self.s.res.bar,
         }
     }

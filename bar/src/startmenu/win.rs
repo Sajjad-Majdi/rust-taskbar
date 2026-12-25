@@ -69,6 +69,9 @@ fn host() -> Option<Host> {
     HOST.with(|h| h.borrow().clone())
 }
 
+pub fn view() -> Option<HWND> {
+    host().map(|h| h.view)
+}
 /// Works on the menu; what it asks for outside of itself is done after it has let go.
 pub fn with(f: impl FnOnce(&mut Menu)) {
     let out = MENU.with(|m| {
@@ -114,13 +117,18 @@ fn outside(o: Out) {
         match o {
             Out::Act(a) => {
                 // something else is opened now: that comes in front, not the window from before
-                if !matches!(a, Act::Favs(_) | Act::AllCats(_) | Act::MoveCat { .. } | Act::UnmoveCat { .. } | Act::DropRecent(_) | Act::KeepRecent(_) | Act::Switch { .. } | Act::Slider { .. }) {
+                if !matches!(a, Act::Favs(_) | Act::AllCats(_) | Act::MoveCat { .. } | Act::UnmoveCat { .. } | Act::DropRecent(_) | Act::KeepRecent(_) | Act::Switch { .. } | Act::Slider { .. } | Act::Facts | Act::IconSize(_) | Act::Split(_)) {
                     BEFORE.set(0);
                 }
                 (h.act)(a)
             }
             Out::Files(n, t) => (h.files)(n, &t),
-            Out::Tell(t) => (h.tell)(t),
+            Out::Tell(t) => {
+                if t == Tell::Settings {
+                    BEFORE.set(0);
+                }
+                (h.tell)(t)
+            }
             Out::Show => {
                 let Some(p) = read(|m| m.place) else { return };
                 let r = p.mon;

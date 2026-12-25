@@ -80,6 +80,7 @@ pub enum List {
     Det,
     Rec,
     Res,
+    Set,
 }
 
 /// One thing on the screen: where (in the panel, scrolled), in which list, and to which groups it belongs: `g` the
@@ -497,7 +498,13 @@ impl Menu {
                     let z = self.cx.z;
                     let cx = self.cx.clone();
                     let (lo, hi) = self.sides();
-                    self.tip.show(&cx, &why, z.w / 2.0, z.h - z.ft - z.p(8.0), lo, hi);
+                    // on the settings page it stands at what was refused
+                    let at = match &act {
+                        Act::Switch { id, .. } | Act::Slider { id, .. } if self.view == View::Set => self.item(&Key::Set(*id)).map(|i| (i.r.cx(), i.r.y - z.p(6.0))),
+                        _ => None,
+                    };
+                    let (x, y) = at.unwrap_or((z.w / 2.0, z.h - z.ft - z.p(8.0)));
+                    self.tip.show(&cx, &why, x, y, lo, hi);
                     self.later(3.0, |m| {
                         let cx = m.cx.clone();
                         m.tip.hide(&cx)
@@ -540,9 +547,7 @@ impl Menu {
         if self.steps >= 4 {
             let _ = self.s.rec.fill(&cx, &self.recent);
         }
-        if let Some(n) = self.s.set.rows.iter_mut().find(|r| r.id == SIZE).and_then(|r| r.knob.as_mut()) {
-            n.set(&cx, self.size_set.ctl, 200.0);
-        }
+        self.s.set.put(&cx, SIZE, self.size_set.ctl, &d);
     }
     /// The person chose a size: what is under the pointer stays in view, a small label says it, the file keeps it.
     pub fn set_icons(&mut self, step: u32) {
@@ -560,7 +565,10 @@ impl Menu {
             Arc::make_mut(&mut self.data).icon = step;
             self.out.push(Out::Act(Act::IconSize(step)));
         }
-        self.say_size();
+        // (its own line on the settings page says it)
+        if self.view != View::Set {
+            self.say_size();
+        }
     }
     /// `by` steps larger or smaller.
     pub fn size_by(&mut self, by: i32) {
@@ -1029,6 +1037,10 @@ impl Menu {
         if to {
             self.set_cur(None, By::None);
         }
+        if v == View::Set && to {
+            self.s.set.list.to(&cx.k, 0.0, How::Now);
+            self.out.push(Out::Act(Act::Facts));
+        }
         if v == View::Rec {
             let _ = self.s.rec.fill(&cx, &self.recent);
             self.s.rec.list.to(&cx.k, 0.0, How::Now);
@@ -1202,6 +1214,7 @@ impl Menu {
             List::All => (&self.s.all.list, page(z.bw)),
             List::Det => (&self.s.all.det, page(z.bw)),
             List::Rec => (&self.s.rec.list, page(z.bw)),
+            List::Set => (&self.s.set.list, page(z.bw)),
             List::Res => (&self.s.res.list, R::new(z.bx, z.by, z.bw, z.bh)),
         }
     }
@@ -1212,6 +1225,7 @@ impl Menu {
             List::All => &mut self.s.all.list,
             List::Det => &mut self.s.all.det,
             List::Rec => &mut self.s.rec.list,
+            List::Set => &mut self.s.set.list,
             List::Res => &mut self.s.res.list,
         }
     }
@@ -1230,7 +1244,7 @@ impl Menu {
             },
             View::Rec => List::Rec,
             View::Res => List::Res,
-            View::Set => return None,
+            View::Set => List::Set,
         })
     }
 
@@ -1342,8 +1356,11 @@ impl Menu {
             }
             View::Set => {
                 add(Key::Back, btn(&s.set.back), None, 14, 0, 10);
-                for r in &s.set.rows {
-                    add(Key::Set(r.id), R::new(z.bx + r.x, z.by + r.y, r.w, r.h), None, 15, 8, 6);
+                let (ox, oy) = off(List::Set);
+                for (id, r, stop) in s.set.places() {
+                    // (the light glides inside the tiles, inside the lines and inside the cells)
+                    let g = [15, 20, 20, 20, 20, 21, 22][stop as usize];
+                    add(Key::Set(id), R::new(ox + r.x, oy + r.y, r.w, r.h), Some(List::Set), g, 8, 1 + stop);
                 }
             }
             View::Res => {
@@ -1438,6 +1455,7 @@ impl Menu {
                 List::All => &p.all.list,
                 List::Det => &p.all.det,
                 List::Rec => &p.rec.list,
+                List::Set => &p.set.list,
                 List::Res => &p.res.list,
             };
             (s, w.y, w.b())
@@ -1505,6 +1523,7 @@ impl Menu {
     fn touch(&mut self, k: &Key, on: bool) {
         let cx = self.cx.clone();
         let w = cx.z.bw;
+        let keys = self.by == By::Keys;
         let s = &mut self.s;
         match k {
             Key::Tile(t) => {
@@ -1556,9 +1575,7 @@ impl Menu {
                 }
             }
             Key::Set(id) => {
-                if let Some(n) = s.set.rows.iter_mut().find(|x| x.id == *id).and_then(|r| r.knob.as_mut()) {
-                    n.hover(&cx, on);
-                }
+                s.set.touch(&cx, id, on, keys);
             }
             Key::Res(r) => {
                 if let Some(r) = s.res.rows.iter_mut().find(|x| x.key == *r) {
@@ -1615,12 +1632,7 @@ impl Menu {
             Key::App(id) => s.all.rows.iter_mut().filter(|x| x.id == *id).for_each(|r| r.press(&cx, on)),
             Key::Det(id) => s.all.drows.iter_mut().filter(|x| x.id == *id).for_each(|r| r.press(&cx, on)),
             Key::Set(id) => {
-                if let Some(r) = s.set.rows.iter_mut().find(|x| x.id == *id) {
-                    r.root.go(&cx.k, P::S, if on { 0.955 } else { 1.0 }, if on { PRESS } else { LETGO });
-                    if let Some(n) = &mut r.knob {
-                        n.press(&cx, on);
-                    }
-                }
+                s.set.press(&cx, id, on);
             }
             Key::Res(r) => s.res.rows.iter_mut().filter(|x| x.key == *r).for_each(|r| r.press(&cx, on)),
             Key::AllBtn => s.foot.allb.press(&cx, on),
@@ -1687,6 +1699,7 @@ impl Menu {
             Key::App(id) => s.all.rows.iter().find(|x| x.id == *id).filter(|r| r.name.cut).map(|r| r.full().to_string()),
             Key::Det(id) => s.all.drows.iter().find(|x| x.id == *id).filter(|r| r.name.cut).map(|r| r.full().to_string()),
             Key::Res(r) => s.res.rows.iter().find(|x| x.key == *r).filter(|r| r.cut()).map(|r| r.full.clone()),
+            Key::Set(id) => s.set.cut(id),
             _ => None,
         }
     }
@@ -1969,9 +1982,7 @@ impl Menu {
             s.ctl = c;
         }
         let cx = self.cx.clone();
-        if let Some(n) = self.s.set.rows.iter_mut().find(|r| r.id == id).and_then(|r| r.knob.as_mut()) {
-            n.set(&cx, c, 200.0);
-        }
+        self.s.set.put(&cx, id, c, &self.data);
         let key = format!("s:{id}");
         if let Some(n) = self.s.res.rows.iter_mut().find(|r| r.key == key).and_then(|r| r.knob.as_mut()) {
             n.set(&cx, c, 200.0);
@@ -1983,6 +1994,10 @@ impl Menu {
             Ctl::Switch(on) => {
                 self.put_set(id, Ctl::Switch(!on));
                 self.out.push(Out::Act(Act::Switch { id, on: !on }));
+            }
+            Ctl::Page if id == rtbcore::startmenu::sets::BAR => {
+                self.close();
+                self.out.push(Out::Tell(Tell::Settings));
             }
             Ctl::Page => {
                 self.out.push(Out::Act(Act::Page(id)));
@@ -2016,8 +2031,13 @@ impl Menu {
     /// The slider a thing holds, and where it stands in the panel.
     pub fn slider_of(&self, k: &Key) -> Option<(&'static str, R)> {
         let i = self.item(k)?;
+        if let Key::Set(id) = k {
+            matches!(self.set_of(id)?.ctl, Ctl::Slider(_)).then_some(())?;
+            let (_, w) = self.list(List::Set);
+            let t = self.s.set.track(id)?;
+            return Some((*id, R::new(w.x + t.x, i.r.y, t.w, t.h)));
+        }
         let (id, end) = match k {
-            Key::Set(id) => (*id, self.cx.z.p(14.0)),
             Key::Res(r) => (self.set_of(r.strip_prefix("s:")?)?.id, self.cx.z.p(16.0)),
             _ => return None,
         };
@@ -2029,7 +2049,10 @@ impl Menu {
     pub fn slider_look(&mut self, k: &Key, hot: u8) {
         let cx = self.cx.clone();
         let n = match k {
-            Key::Set(id) => self.s.set.rows.iter_mut().find(|r| r.id == *id).and_then(|r| r.knob.as_mut()),
+            Key::Set(id) => {
+                self.s.set.heat(&cx, id, hot);
+                None
+            }
             Key::Res(key) => self.s.res.rows.iter_mut().find(|r| r.key == *key).and_then(|r| r.knob.as_mut()),
             _ => None,
         };

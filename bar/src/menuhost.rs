@@ -140,6 +140,12 @@ pub(super) fn said() {
                     });
                 }
             }
+            Msg::Tell(Tell::Settings) => {
+                with_app(|a| {
+                    let i = a.menu_on.unwrap_or(0);
+                    a.open_panel(PanelKind::Settings, i)
+                });
+            }
             Msg::Tell(Tell::Launched(id)) => {
                 let at = with_app(|a| a.tile_on_screen(&id)).flatten();
                 menu::fly_to(at);

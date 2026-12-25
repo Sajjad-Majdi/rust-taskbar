@@ -13,6 +13,7 @@ pub mod find;
 pub mod installs;
 pub mod known;
 pub mod migrate;
+pub mod pc;
 pub mod recent;
 pub mod reg;
 pub mod sets;
@@ -128,6 +129,16 @@ pub fn icon_step(v: u64) -> u32 {
     ICONS.into_iter().min_by_key(|s| (*s as u64).abs_diff(v)).unwrap_or(ICON)
 }
 
+/// What the settings page says under a name ("122 GB free of 451 GB").
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fact {
+    pub line: String,
+    /// how much is full, 0.0..=1.0 (the disk)
+    pub part: Option<f32>,
+    /// a tiny picture (the wallpaper): width, height, BGRA
+    pub pic: Option<Arc<(u32, u32, Vec<u8>)>>,
+}
+
 /// Everything the menu shows, finished. Cheap to clone (`Arc` it).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
@@ -138,8 +149,10 @@ pub struct Snapshot {
     pub favs: Vec<Fav>,
     /// newest first, favourite apps left out unless they are new
     pub recent: Vec<Recent>,
-    /// the settings page's 14 first, then the ones only search finds
+    /// every setting search finds; which of them stand on the settings page says `sets`
     pub sets: Vec<Set>,
+    /// what the PC says about some of them now (not in it: not known yet, or nothing true to say)
+    pub facts: std::collections::HashMap<&'static str, Fact>,
     /// All apps opens with the categories (the last choice)
     pub all_cats: bool,
     /// how wide Recent stands beside the favourites, in units of the page (0: as it is made)
@@ -171,6 +184,8 @@ pub enum Act {
     KeepRecent(Recent),
     Switch { id: &'static str, on: bool },
     Slider { id: &'static str, v: f32 },
+    /// the settings page opens: what it says is read again
+    Facts,
     /// open its page of Windows Settings
     Page(&'static str),
     Power(&'static str),

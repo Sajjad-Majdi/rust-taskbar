@@ -161,6 +161,7 @@
 ["defs","Default apps","go","browser open with"],
 ["disk","Storage","go","space disk clean"],
 ["upd","Windows Update","go","restart version"],
+["bar","Taskbar settings","go","start bar islands icons"],
 ["all","All settings","go","control system"],
 ["clock","Date and time","go","timezone calendar"],
 ["user","Your account","go","sign in password picture"],
