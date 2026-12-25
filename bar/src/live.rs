@@ -508,6 +508,8 @@ const BAR_CLASS: &str = "RustTaskbarBar";
 const PANEL_CLASS: &str = "RustTaskbarPanel";
 /// the magnifier: a window above the apps island that only shows the grown icons (the pointer passes through)
 const MAG_CLASS: &str = "RustTaskbarMag";
+/// the islands' shadows: one window per bar under them
+const SHADE_CLASS: &str = "RustTaskbarShade";
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 /// How the bar was started (its own arguments, without --settings) and its Run value name: the on/off switch
@@ -599,6 +601,8 @@ struct Bar {
     mag_x: f32,
     mag: (f32, f32, std::time::Instant),
     magwin: Option<Island>,
+    /// the islands' shadow window
+    shade: Option<Island>,
     /// each island's slide (LEFT, APPS, STATUS): 1 out .. 0 away at its screen edge; from, to, start
     fold: [(f32, f32, std::time::Instant); 3],
     /// a maximized app is on this monitor (Full screen: its islands go away; Reserve space: the strip under them
@@ -738,8 +742,9 @@ struct App {
     drag_pin: Option<(usize, String, f32, bool)>,
     /// an unpinned running app being reordered along the bar: (bar, dock key, start along, moved yet)
     drag_run: Option<(usize, String, f32, bool)>,
-    /// a pinned tray icon being dragged to reorder (on the bar or inside the tray popup's pin mode)
+    /// a tray icon being carried along the bar, off it, or out of the popup onto it; its picture under the pointer
     drag_tray: Option<crate::trayui::TrayDrag>,
+    tray_ghost: crate::trayui::Ghost,
     /// floating glass tooltip for hovered icons inside the tray overflow popup
     overflow_tip: crate::trayui::OverflowTip,
     /// an island carried by the pointer: (bar, island, where the press was, the press inside the island, moved)
@@ -819,9 +824,9 @@ fn create_window(class: &str, ex: WINDOW_EX_STYLE, x: i32, y: i32, w: i32, h: i3
     unsafe {
         let inst = GetModuleHandleW(None).ok()?;
         let cls = rtbcore::util::wide(class);
-        // the magnifier window only shows a picture. WS_EX_TRANSPARENT alone does not let a click through
+        // the shadow and magnifier windows only show a picture. WS_EX_TRANSPARENT alone does not let a click through
         // to another program: that takes a layered window too (which shows once its alpha is set)
-        let through = class == MAG_CLASS;
+        let through = class == MAG_CLASS || class == SHADE_CLASS;
         let ex = if through { ex | WS_EX_LAYERED } else { ex };
         let hw = CreateWindowExW(ex | WS_EX_NOREDIRECTIONBITMAP, PCWSTR(cls.as_ptr()), PCWSTR(cls.as_ptr()), WS_POPUP, x, y, w, h, None, None, Some(inst.into()), None).ok()?;
         if through {
@@ -1058,7 +1063,7 @@ impl App {
         for b in self.bars.drain(..) {
             // the pictures let go of the windows first
             drop(b.stage);
-            if let Some(w) = b.magwin {
+            for w in [b.magwin, b.shade].into_iter().flatten() {
                 destroy_surface(w.surf);
             }
             if let Some(f) = b.fill {
@@ -1096,7 +1101,7 @@ impl App {
             } else {
                 (mon.rect.bottom - strip, strip)
             };
-            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, fold, maxed, under, moving: false, fill: None, fill_new: false, stage: None, paints: false });
+            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, fold, maxed, under, moving: false, fill: None, fill_new: false, stage: None, paints: false });
         }
         self.last_rebuild = Some(std::time::Instant::now());
         self.reserve_strip();
@@ -1191,8 +1196,8 @@ impl App {
                         let r = b.mon.rect;
                         unsafe {
                             let _ = SetWindowPos(h, Some(HWND_TOPMOST), r.left, r.bottom - px, r.right - r.left, px, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                            // under the islands
-                            for w in b.isl.iter().map(|x| x.surf.hwnd) {
+                            // under the islands and their shadows
+                            for w in b.shade.iter().chain(b.isl.iter()).map(|x| x.surf.hwnd) {
                                 let _ = SetWindowPos(w, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
                             }
                         }
@@ -1667,9 +1672,6 @@ impl App {
         m.fptr = None;
         m.fdrag = false;
         m.flast = None;
-        if kind == PanelKind::Tray {
-            m.tray_pin_mode = false;
-        }
         if kind == PanelKind::DockOverflow {
             m.ovf_scroll = 0.0;
         }
@@ -2051,7 +2053,7 @@ impl App {
         p.hits = hits;
         p.sliders = sliders;
         // the window follows the panel: with Win11's shaped glass it has room for the whole shadow around the plate,
-        // as far as the screen goes (it ends before the bar, which is 10 away)
+        // as far as the screen goes (over the bar too: there the pointer goes to the bar, see WM_NCHITTEST)
         p.glass_rect = panel_r;
         let want = if has_shadow && panel_r.w > 0.0 {
             let m = (crate::ui::FLOAT_SHADOW * s).floor();
@@ -3549,17 +3551,6 @@ impl App {
                 self.close_panel();
                 return;
             }
-            Hit::TrayPinToggle if kind == Some(PanelKind::Tray) => {
-                let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
-                if !main.0.is_null() {
-                    unsafe {
-                        let _ = KillTimer(Some(main), T_TRAY_CLOSE);
-                    }
-                }
-                self.m.tray_pin_mode = !self.m.tray_pin_mode;
-                self.paint_panel();
-                return;
-            }
             Hit::Dock(i) if kind == Some(PanelKind::DockOverflow) => {
                 let bar = self.panel.as_ref().map(|p| p.bar).unwrap_or(0);
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
@@ -3577,18 +3568,6 @@ impl App {
                 return;
             }
             Hit::Dock(i) if kind == Some(PanelKind::Tray) => {
-                if self.m.tray_pin_mode {
-                    if let Some(ic) = self.m.tray.get(i).cloned() {
-                        if crate::trayui::toggle_tray_pin(&mut self.m.cfg.tray_pins, &ic.stable_key()) {
-                            self.m.cfg.save();
-                            for bi in 0..self.bars.len() {
-                                self.paint_bar(bi);
-                            }
-                            self.paint_panel();
-                        }
-                    }
-                    return;
-                }
                 if let Some(ic) = self.m.tray.get(i).cloned() {
                     let (cx, cy) = self.tray_click_point(ic.owner, ic.uid, ic.guid);
                     // the popup stays as long as a double click may take (it closes at once when the app's own window
@@ -3935,6 +3914,55 @@ impl App {
         self.q_act(&key, move || rtbcore::wlan::connect(&ssid, pw.as_deref(), auto, hidden, Mode::Apply).map(|_| String::new()));
     }
 
+    /// A tray icon is carried: over the status island it stands on the bar at the pointer's place, anywhere else it
+    /// belongs into the popup. Both show at once where it would land.
+    fn carry_tray(&mut self, d: &crate::trayui::TrayDrag) {
+        let mut at = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut at) };
+        let Some(b) = self.bars.get(d.bar) else { return };
+        let s = b.mon.scale();
+        let (x, y) = ((at.x - b.origin.0) as f32, (at.y - b.origin.1) as f32);
+        let isl = b.lay.rest[STATUS];
+        let vert = b.lay.edge[STATUS].vertical();
+        let (across, from, to, along) = if vert { ((x - isl.cx()).abs(), isl.y, isl.b(), y) } else { ((y - isl.cy()).abs(), isl.x, isl.r(), x) };
+        let over = across <= 36.0 * s && along > from - 40.0 * s && along < to + 24.0 * s;
+        let mut new = self.m.tray_carry.as_ref() != Some(&d.key);
+        self.m.tray_carry = Some(d.key.clone());
+        if over {
+            let seen: Vec<(String, f32)> = (b.lay.hits.iter())
+                .filter_map(|(r, h)| if let Hit::TrayPinned(i) = h { self.m.tray.get(*i).map(|ic| (ic.stable_key(), if vert { r.cy() } else { r.cx() })) } else { None })
+                .filter(|(k, _)| *k != d.key)
+                .collect();
+            let n = seen.iter().filter(|(_, mid)| *mid < along).count();
+            let keys: Vec<String> = seen.into_iter().map(|x| x.0).collect();
+            new |= crate::trayui::place_tray_pin(&mut self.m.cfg.tray_pins, &d.key, &keys, n);
+        } else if self.m.cfg.tray_pins.contains(&d.key) {
+            self.m.cfg.tray_pins.retain(|k| *k != d.key);
+            new = true;
+        }
+        if let Some(ic) = self.m.tray.iter().find(|ic| ic.stable_key() == d.key) {
+            self.tray_ghost.show(self.dev, &bar_theme(&self.m), &self.m, ic, at, s);
+        }
+        if new {
+            self.paint_all();
+            self.paint_panel();
+        }
+    }
+
+    /// The carried tray icon is let go: it stays where it is shown. False: nothing was carried.
+    fn drop_tray(&mut self) -> bool {
+        let moved = self.drag_tray.take().is_some_and(|d| d.moved);
+        if moved {
+            self.tray_ghost.hide();
+            self.m.tray_carry = None;
+            self.m.pressed = None;
+            self.m.cfg.save();
+            self.paint_all();
+            self.paint_panel();
+        }
+        moved
+    }
+
     /// The app window in front (not ours): what the language list and the mark follow.
     fn app_front(&self) -> isize {
         let fg = unsafe { GetForegroundWindow() };
@@ -3951,7 +3979,9 @@ impl App {
         let fg = unsafe { GetForegroundWindow() };
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
-        let ours = pid == std::process::id() && self.panel.is_some();
+        // (the Start menu is no panel; its window is on this thread too: the mark stayed old while it was open,
+        // Sajjad 2026-12-25)
+        let ours = pid == std::process::id() && (self.panel.is_some() || crate::startmenu::is_open());
         let front = self.app_front();
         if front == 0 && !ours {
             return;
@@ -4801,7 +4831,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             if let Some(Hit::TrayPinned(idx)) = a.bars[i].lay.hit(x + ox, y + oy) {
                 if let Some(ic) = a.m.tray.get(idx) {
-                    a.drag_tray = Some(crate::trayui::TrayDrag { bar: i, key: ic.stable_key(), start: (x + ox, y + oy), moved: false, off: false, in_popup: false });
+                    a.drag_tray = Some(crate::trayui::TrayDrag { bar: i, key: ic.stable_key(), start: (x + ox, y + oy), moved: false, in_popup: false });
                     unsafe {
                         SetCapture(h);
                     }
@@ -4845,12 +4875,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     a.paint_all();
                 }
             }
-            if let Some(d) = a.drag_tray.take() {
-                if d.moved {
-                    a.m.cfg.save();
-                    a.paint_all();
-                }
-            }
+            a.drop_tray();
         })
         .is_some(),
         WM_MOUSEMOVE if with_app(|a| a.drag_tray.as_ref().is_some_and(|d| !d.in_popup)).unwrap_or(false) => with_app(|a| {
@@ -4869,20 +4894,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 a.close_panel();
                 d.moved = true;
             }
-            let isl = a.bars[i].lay.rest[STATUS];
-            let vert = a.bars[i].lay.edge[STATUS].vertical();
-            let across = if vert { (px - isl.cx()).abs() } else { (py - isl.cy()).abs() };
-            d.off = across > 36.0 * s;
-            if !d.off {
-                let target_idx = a.bars[i].lay.hits.iter().find(|(r, hh)| {
-                    matches!(hh, Hit::TrayPinned(_)) && if vert { py >= r.y && py < r.b() } else { px >= r.x && px < r.r() }
-                }).and_then(|(_, hh)| if let Hit::TrayPinned(idx) = hh { Some(*idx) } else { None });
-                if let Some(tkey) = target_idx.and_then(|idx| a.m.tray.get(idx)).map(|ic| ic.stable_key()) {
-                    if crate::trayui::reorder_tray_pin(&mut a.m.cfg.tray_pins, &d.key, &tkey) {
-                        a.paint_all();
-                    }
-                }
-            }
+            a.carry_tray(&d);
             a.drag_tray = Some(d);
         })
         .is_some(),
@@ -5198,16 +5210,12 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                         return;
                     }
                 }
-                if let Some(d) = a.drag_tray.take() {
+                if a.drag_tray.is_some() {
+                    let moved = a.drop_tray();
                     unsafe {
                         let _ = ReleaseCapture();
                     }
-                    if d.moved {
-                        if d.off {
-                            a.m.cfg.tray_pins.retain(|k| k != &d.key);
-                        }
-                        a.m.cfg.save();
-                        a.paint_all();
+                    if moved {
                         return;
                     }
                 }
@@ -5474,7 +5482,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             unsafe {
                 let _ = KillTimer(Some(h), T_TRAY_CLOSE);
             }
-            if a.kind() == Some(PanelKind::Tray) && !a.m.tray_pin_mode {
+            if a.kind() == Some(PanelKind::Tray) && a.drag_tray.is_none() {
                 a.close_panel();
             }
         })
@@ -6002,6 +6010,13 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             use rtbcore::winkey::*;
             match wp.0 {
                 ACT_SEARCH => a.toggle_menu(bar, true),
+                // Windows opened its own Start after all: ours takes the foreground, and Windows' closes by itself
+                ACT_WIN_START => {
+                    taskbar::log("Windows' own Start came up: ours takes its place");
+                    crate::startmenu::close();
+                    a.menu_on = None;
+                    a.toggle_menu(bar, true);
+                }
                 ACT_QUICK => {
                     if a.kind() == Some(PanelKind::Quick) {
                         a.close_panel();
@@ -6196,6 +6211,19 @@ pub fn ask_repaint() {
 
 unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let handled = match m {
+        // a page's shadow lies over the bar: there the pointer means the bar
+        WM_NCHITTEST => {
+            let through = with_app(|a| {
+                let Some(p) = a.panel.as_ref().filter(|p| p.surf.hwnd == h && p.glass_rect.w > 0.0) else { return false };
+                let (x, y) = lparam_xy(lp);
+                let at = (x - p.origin.0 as f32, y - p.origin.1 as f32);
+                !p.glass_rect.has(at.0, at.1) && a.bars.iter().any(|b| b.isl.iter().any(|i| i.rect.has(x - b.origin.0 as f32, y - b.origin.1 as f32)))
+            });
+            if through == Some(true) {
+                return LRESULT(-1); // HTTRANSPARENT
+            }
+            false
+        }
         WM_MOUSEACTIVATE => {
             let preview = with_app(|a| a.panel.as_ref().is_some_and(|p| matches!(p.kind, PanelKind::Preview(_)))).unwrap_or(false);
             if preview {
@@ -6311,15 +6339,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     a.overflow_tip.hide();
                 }
                 if d.moved {
-                    let target_idx = a.panel.as_ref().and_then(|p| p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, hh)| *hh)).and_then(|hh| if let Hit::Dock(i) = hh { Some(i) } else { None });
-                    if let Some(tkey) = target_idx.and_then(|i| a.m.tray.get(i)).map(|ic| ic.stable_key()) {
-                        if crate::trayui::reorder_tray_pin(&mut a.m.cfg.tray_pins, &d.key, &tkey) {
-                            for bi in 0..a.bars.len() {
-                                a.paint_bar(bi);
-                            }
-                            a.paint_panel();
-                        }
-                    }
+                    a.carry_tray(&d);
                     a.drag_tray = Some(d);
                     return;
                 }
@@ -6379,13 +6399,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             if let Some(d) = a.m.qdrag.take().filter(|d| d.moved) {
                 a.drop_qdrag(d);
             }
-            if let Some(d) = a.drag_tray.take() {
-                if d.moved {
-                    a.m.cfg.save();
-                    a.paint_all();
-                    a.paint_panel();
-                }
-            }
+            a.drop_tray();
         })
         .is_some(),
         WM_LBUTTONDOWN => with_app(|a| {
@@ -6431,15 +6445,10 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     a.panel_click(Hit::QSlider(i), x);
                 }
                 Some(hit) => {
-                    if a.kind() == Some(PanelKind::Tray) && a.m.tray_pin_mode {
-                        if let Hit::Dock(i) = hit {
-                            if let Some(ic) = a.m.tray.get(i) {
-                                let key = ic.stable_key();
-                                if a.m.cfg.tray_pins.contains(&key) {
-                                    let bar = a.panel.as_ref().map(|p| p.bar).unwrap_or(0);
-                                    a.drag_tray = Some(crate::trayui::TrayDrag { bar, key, start: (x, y), moved: false, off: false, in_popup: true });
-                                }
-                            }
+                    if let (Some(PanelKind::Tray), Hit::Dock(i)) = (a.kind(), hit) {
+                        if let Some(key) = a.m.tray.get(i).map(|ic| ic.stable_key()) {
+                            let bar = a.panel.as_ref().map(|p| p.bar).unwrap_or(0);
+                            a.drag_tray = Some(crate::trayui::TrayDrag { bar, key, start: (x, y), moved: false, in_popup: true });
                         }
                     }
                     a.start_qdrag(hit, x, y);
@@ -6475,17 +6484,11 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     return;
                 }
             }
-            if let Some(d) = a.drag_tray.take() {
-                if d.moved {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
-                    a.m.pressed = None;
-                    a.m.cfg.save();
-                    a.paint_all();
-                    a.paint_panel();
-                    return;
+            if a.drop_tray() {
+                unsafe {
+                    let _ = ReleaseCapture();
                 }
+                return;
             }
             let dragged = a.panel.as_mut().and_then(|p| p.drag.take());
             if dragged.is_some() && a.kind() == Some(PanelKind::Settings) {
@@ -6541,7 +6544,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         // as one more click
         WM_LBUTTONDBLCLK
             if !with_app(|a| {
-                if a.kind() != Some(PanelKind::Tray) || a.m.tray_pin_mode {
+                if a.kind() != Some(PanelKind::Tray) {
                     return false;
                 }
                 let (x, y) = panel_xy(a, lp);
@@ -6791,6 +6794,8 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
         }
         taskbar::log("another copy holds the lock but has no window (stuck while exiting): starting anyway");
     }
+    // the Windows key is ours from the first moment on; a press before the menu is there opens it when it is
+    let hook = if win_key { winkey::start_thread(HWND::default(), WM_WINKEY) } else { None };
     // the Windows taskbar: hidden (with its guard) on its own thread, before anything else is made, so at sign-in
     // it is gone as early as possible (Sajjad 2026-11-29: it showed for a few seconds before ours)
     let holder = target.clone().map(|t| {
@@ -6801,7 +6806,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     unsafe {
         let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
         crate::fill::register_class();
-        for (name, proc_) in [(BAR_CLASS, bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (PANEL_CLASS, panel_proc), (MAIN_CLASS, bar_proc), (MAG_CLASS, mag_proc)] {
+        for (name, proc_) in [(BAR_CLASS, bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (PANEL_CLASS, panel_proc), (MAIN_CLASS, bar_proc), (MAG_CLASS, mag_proc), (SHADE_CLASS, mag_proc)] {
             let cls = util::wide(name);
             let style = if name == BAR_CLASS || name == PANEL_CLASS { CS_DBLCLKS } else { WNDCLASS_STYLES(0) };
             let wc = WNDCLASSW { style, lpfnWndProc: Some(proc_), hInstance: inst.into(), lpszClassName: PCWSTR(cls.as_ptr()), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
@@ -6974,7 +6979,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
             }
         });
     }
-    let app = App { full_wins: vec![], preview_miss: false, focus_back: 0, dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), ai_slot: Arc::new(Mutex::new(None)), device_lost: false, setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, jump_tx, jump_slot, jump_seq: 0, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_run: None, drag_tray: None, overflow_tip: crate::trayui::OverflowTip::default(), drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), tray_on: target.is_some(), show_desk: crate::showdesk::ShowDesktop::default(), secs_on: false, tray_dbl: false, focus_hwnd: 0, shell_seen: taskbar::shell_came(), apps_again: false, menu_on: None };
+    let app = App { full_wins: vec![], preview_miss: false, focus_back: 0, dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), ai_slot: Arc::new(Mutex::new(None)), device_lost: false, setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, jump_tx, jump_slot, jump_seq: 0, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_run: None, drag_tray: None, tray_ghost: Default::default(), overflow_tip: crate::trayui::OverflowTip::default(), drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), tray_on: target.is_some(), show_desk: crate::showdesk::ShowDesktop::default(), secs_on: false, tray_dbl: false, focus_hwnd: 0, shell_seen: taskbar::shell_came(), apps_again: false, menu_on: None };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
@@ -7062,7 +7067,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     if !standalone {
         with_app(|a| menuhost::start(a.dev, &a.m, !target.as_ref().is_some_and(|t| t.is_real())));
     }
-    let hook = if win_key { winkey::start_thread(main, WM_WINKEY) } else { None };
+    winkey::set_target(main);
     if standalone {
         with_app(|a| a.open_panel(PanelKind::Settings, 0));
     }

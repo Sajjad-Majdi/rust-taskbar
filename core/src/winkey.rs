@@ -22,6 +22,8 @@ pub const ACT_BAR_FOCUS: usize = 102;
 pub const ACT_TRAY_FOCUS: usize = 103;
 pub const ACT_CALENDAR: usize = 104;
 pub const ACT_WINX: usize = 105;
+/// Windows' own Start menu came to the front
+pub const ACT_WIN_START: usize = 106;
 
 /// Marks every key the bar itself sends ("RTBD" in ASCII, in dwExtraInfo): the hook leaves those alone. Keys other
 /// programs send (on-screen keyboard, remote desktop, key remapper) count like real ones.
@@ -35,6 +37,9 @@ pub struct WinKey {
     win_vk: u32,
     /// time (ms) of the last Win key-down
     last: u32,
+    /// time (ms) of the last other key, and until when a release alone counts as a tap (see `feed_at`)
+    key: u32,
+    young: Option<u32>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -79,19 +84,28 @@ impl WinKey {
                 self.last = t;
                 return Decision::Pass;
             }
-            let alone = self.down && !self.other;
+            // Right after sign-in the PC is so busy that Windows gives a key-down to the hook too late, or not at all;
+            // its release alone then opened Windows' own Start (Sajjad 2026-12-25). Only then: later a release
+            // without a press belongs to a combo in a window we may not hear (an administrator's)
+            let missed = !self.down && self.young.is_some_and(|t0| t.wrapping_sub(t0) < YOUNG_MS) && t.wrapping_sub(self.key) > 1000 && t.wrapping_sub(self.last) > 1000;
+            let alone = self.down && !self.other || missed;
+            self.last = t;
             self.down = false;
             self.win_vk = 0;
             return if alone { Decision::OpenLauncher } else { Decision::Pass };
         }
-        if self.down && down {
-            self.other = true;
+        if down {
+            self.key = t;
+            self.other |= self.down;
         }
         Decision::Pass
     }
 }
 
-static STATE: Mutex<WinKey> = Mutex::new(WinKey { down: false, other: false, win_vk: 0, last: 0 });
+/// How long after its start the hook forgives a key-down it did not hear.
+const YOUNG_MS: u32 = 90_000;
+
+static STATE: Mutex<WinKey> = Mutex::new(WinKey { down: false, other: false, win_vk: 0, last: 0, key: 0, young: None });
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -151,7 +165,7 @@ static EATEN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 
 fn reset_state() {
     if let Ok(mut s) = STATE.lock() {
-        *s = WinKey::default();
+        *s = WinKey { young: Some(unsafe { windows::Win32::System::SystemInformation::GetTickCount() }), ..WinKey::default() };
     }
     for e in &EATEN {
         e.store(false, Ordering::SeqCst);
@@ -180,10 +194,7 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let other = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 || GetAsyncKeyState(VK_MENU.0 as i32) < 0 || GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 };
             if ctrl && !other {
                 EATEN[vki].store(true, Ordering::SeqCst);
-                let h = HWND(TARGET.load(Ordering::SeqCst) as *mut _);
-                unsafe {
-                    let _ = PostMessageW(Some(h), MSG.load(Ordering::SeqCst), WPARAM(ACT_SEARCH), LPARAM(0));
-                }
+                tell(ACT_SEARCH, 0);
                 return LRESULT(1);
             }
         }
@@ -210,10 +221,7 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     }
                     EATEN[vki].store(true, Ordering::SeqCst);
                     mask_start();
-                    let h = HWND(TARGET.load(Ordering::SeqCst) as *mut _);
-                    unsafe {
-                        let _ = PostMessageW(Some(h), MSG.load(Ordering::SeqCst), WPARAM(act), LPARAM(act_mods as isize));
-                    }
+                    tell(act, act_mods);
                     return LRESULT(1);
                 }
             }
@@ -221,13 +229,87 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let d = STATE.lock().map(|mut s| s.feed_at(k.vkCode, down, own, k.time)).unwrap_or(Decision::Pass);
         if d == Decision::OpenLauncher {
             mask_start();
-            let h = HWND(TARGET.load(Ordering::SeqCst) as *mut _);
-            unsafe {
-                let _ = PostMessageW(Some(h), MSG.load(Ordering::SeqCst), WPARAM(0), LPARAM(0));
-            }
+            tell(0, 0);
         }
     }
     unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+/// Say it to the bar. Before the bar has its window only a lone tap is kept for it.
+fn tell(act: usize, mods: usize) {
+    let h = TARGET.load(Ordering::SeqCst);
+    if h == 0 {
+        EARLY.store(act == 0, Ordering::SeqCst);
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(Some(HWND(h as *mut _)), MSG.load(Ordering::SeqCst), WPARAM(act), LPARAM(mods as isize));
+    }
+}
+
+/// A tap came before the bar was there.
+static EARLY: AtomicBool = AtomicBool::new(false);
+
+/// The bar is ready: from now on it hears the keys, and first the tap that came too early.
+pub fn set_target(target: HWND) {
+    TARGET.store(target.0 as isize, Ordering::SeqCst);
+    if EARLY.swap(false, Ordering::SeqCst) {
+        tell(0, 0);
+    }
+}
+
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+
+thread_local! {
+    /// Explorer's process, and the hook that tells when it shows a window
+    static SHELL: std::cell::Cell<(u32, HWINEVENTHOOK)> = const { std::cell::Cell::new((0, HWINEVENTHOOK(std::ptr::null_mut()))) };
+}
+
+/// Listen to the windows of the Explorer that runs now (it may have come after us, or started again).
+fn follow_shell() {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid)) };
+    let (old, hook) = SHELL.get();
+    if pid == 0 || pid == old {
+        return;
+    }
+    unsafe {
+        if !hook.0.is_null() {
+            let _ = UnhookWinEvent(hook);
+        }
+        SHELL.set((pid, SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(shown), pid, 0, WINEVENT_OUTOFCONTEXT)));
+    }
+}
+
+/// Windows' own language list, which it shows while Alt is held for Alt+Shift: it stood on top of our bar, whose
+/// language mark says the same (Sajjad 2026-12-25). With Win+Space it was asked for, so then it stays.
+unsafe extern "system" fn shown(_: HWINEVENTHOOK, _: u32, h: HWND, object: i32, _: i32, _: u32, _: u32) {
+    if object != OBJID_WINDOW.0 || crate::util::class_name(h) != "Shell_InputSwitchTopLevelWindow" {
+        return;
+    }
+    let win = unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 };
+    if !win {
+        unsafe {
+            let _ = ShowWindowAsync(h, SW_HIDE);
+        }
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::SeqCst) {
+            crate::taskbar::log("Windows' language list hidden (Alt+Shift)");
+        }
+    }
+}
+
+/// Windows' own Start menu in front (Ctrl+Esc, or a tap that Windows did not show to the hook).
+unsafe extern "system" fn front(_: HWINEVENTHOOK, _: u32, h: HWND, _: i32, _: i32, _: u32, _: u32) {
+    follow_shell();
+    if crate::util::class_name(h) != "Windows.UI.Core.CoreWindow" {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    if crate::util::process_path(pid).to_lowercase().ends_with("\\startmenuexperiencehost.exe") {
+        tell(ACT_WIN_START, 0);
+    }
 }
 
 /// Install the hook on this thread (it must pump messages); `msg` is posted to `target` when Win is tapped alone.
@@ -255,15 +337,26 @@ pub fn start_thread(target: HWND, msg: u32) -> Option<(std::thread::JoinHandle<(
     let (tx, rx) = std::sync::mpsc::channel();
     let t = std::thread::spawn(move || {
         let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        // it does almost nothing, but at once: Windows passes a key on without us when the answer takes too long
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
         let hook = install(HWND(target as *mut _), msg);
         let _ = tx.send(hook.is_some().then_some(tid));
         let Some(h) = hook else { return };
+        follow_shell();
+        let seen = unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(front), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
         let mut m = MSG::default();
         unsafe {
             while GetMessageW(&mut m, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
+        }
+        unsafe {
+            let _ = UnhookWinEvent(seen);
+            let _ = UnhookWinEvent(SHELL.get().1);
         }
         uninstall(h);
     });
@@ -321,6 +414,21 @@ mod tests {
         w.feed_at(0x45, true, false, 70_010);
         w.feed_at(WIN, true, false, 70_040);
         assert_eq!(w.feed_at(WIN, false, false, 70_100), Decision::Pass);
+    }
+    #[test]
+    fn a_press_not_heard_right_after_sign_in() {
+        let young = || WinKey { young: Some(5_000), ..WinKey::default() };
+        assert_eq!(young().feed_at(WIN, false, false, 9_000), Decision::OpenLauncher);
+        // another key was heard just before (Win+E whose Win was missed), or it is long after the start
+        let mut w = young();
+        w.feed_at(E, true, false, 8_900);
+        assert_eq!(w.feed_at(WIN, false, false, 9_000), Decision::Pass);
+        assert_eq!(young().feed_at(WIN, false, false, 200_000), Decision::Pass);
+        // a whole tap still counts once
+        let mut w = young();
+        w.feed_at(WIN, true, false, 9_000);
+        assert_eq!(w.feed_at(WIN, false, false, 9_080), Decision::OpenLauncher);
+        assert_eq!(w.feed_at(WIN, false, false, 9_090), Decision::Pass);
     }
     #[test]
     fn injected_keys() {

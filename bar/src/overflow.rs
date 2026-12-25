@@ -300,9 +300,7 @@ pub fn draw_dock_overflow(
             .get(cv, m, &live_key, icon_px)
             .or_else(|| if live_key != d.icon { icons.get(cv, m, &d.icon, icon_px) } else { None });
         match bmp {
-            Some(b) => {
-                cv.bitmap(&b, ir, 1.0);
-            }
+            Some(b) => crate::ui::icon_on_glass(cv, t, &b, ir, s, 1.0),
             None => {
                 cv.fill_round(ir, 6.0 * s, t.tile);
                 let ch = d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();

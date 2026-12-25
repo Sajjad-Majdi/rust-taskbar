@@ -176,6 +176,8 @@ pub struct Canvas<'a> {
     widths: RefCell<HashMap<(String, u32, u32), f32>>,
     /// the icon shadow effect, made once (it was made again for every icon in every frame)
     shadow: RefCell<Option<ID2D1Effect>>,
+    /// the soft shadows already computed, oldest first (see `soft_shadow`)
+    shades: RefCell<Vec<(Vec<u32>, ID2D1Bitmap)>>,
     /// while this is on nothing is drawn: every call only adds to the sum of what would be drawn
     rec: RefCell<Option<Record>>,
 }
@@ -197,6 +199,37 @@ impl Record {
         // finer than any eye; a not-a-number counts as one value
         self.add((v * 256.0).round() as i64 as u64);
     }
+}
+
+/// One layer of a shadow: how far down, how soft (sigma of the blur), how strong.
+pub type Shade = (f32, f32, f32);
+
+/// The picture of a soft shadow around a box of `w` x `h`, with `m` pixels of room on each side.
+fn shade_pixels(w: i32, h: i32, rad: f32, m: i32, layers: &[Shade]) -> Vec<u8> {
+    let (hw, hh) = (w as f32 / 2.0, h as f32 / 2.0);
+    // how far outside the box a point is (below 0: inside)
+    let dist = |x: f32, y: f32| {
+        let (qx, qy) = (x.abs() - hw + rad, y.abs() - hh + rad);
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
+    };
+    // what a blurred edge leaves at `d` (the usual short form of the normal curve's sum)
+    let edge = |d: f32| 1.0 / (1.0 + (1.6 * d + 0.07 * d * d * d).clamp(-30.0, 30.0).exp());
+    let (pw, ph) = (w + 2 * m, h + 2 * m);
+    let mut px = Vec::with_capacity((pw * ph * 4) as usize);
+    for y in 0..ph {
+        for x in 0..pw {
+            let (cx, cy) = (x as f32 + 0.5 - m as f32 - hw, y as f32 + 0.5 - m as f32 - hh);
+            let d = dist(cx, cy);
+            let seen = layers.iter().fold(1.0, |k, &(dy, sigma, a)| k * (1.0 - a * edge(dist(cx, cy - dy) / sigma.max(0.1))));
+            // gone at the picture's end, and never under the box itself
+            let far = ((m as f32 - d) / (0.45 * m as f32)).clamp(0.0, 1.0);
+            let a = (1.0 - seen) * far * far * (3.0 - 2.0 * far) * (d + 0.5).clamp(0.0, 1.0);
+            // half a step of noise: a long soft fall shows no rings on a plain wallpaper
+            let n = ((x * 73 + y * 151) ^ (x * y + 29 * x)) & 7;
+            px.extend_from_slice(&[13, 5, 3, (a * 255.0 + n as f32 / 8.0).min(255.0) as u8]);
+        }
+    }
+    px
 }
 
 /// `v` between `lo` and `hi`; on a screen too narrow for both, `lo` wins (f32::clamp would end the app there).
@@ -222,7 +255,7 @@ impl<'a> Canvas<'a> {
                 }
             }
             let brush = dc.CreateSolidColorBrush(&C(0.0, 0.0, 0.0, 1.0).d2(), None)?;
-            Ok(Canvas { dev, dc, brush, formats: RefCell::new(HashMap::new()), widths: RefCell::new(HashMap::new()), shadow: RefCell::new(None), rec: RefCell::new(None) })
+            Ok(Canvas { dev, dc, brush, formats: RefCell::new(HashMap::new()), widths: RefCell::new(HashMap::new()), shadow: RefCell::new(None), shades: RefCell::new(vec![]), rec: RefCell::new(None) })
         }
     }
 
@@ -421,15 +454,55 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// The soft shadow of a window that floats above others: outside `r` only, darkest at its edge and lower down, and
-    /// nothing at all from `reach` pixels on. One line per pixel, so it has no steps.
-    pub fn soft_shadow(&self, r: R, rad: f32, reach: f32, alpha: f32) {
-        let n = reach.floor().max(0.0) as i32;
-        for i in 0..n {
-            let d = i as f32 + 1.0;
-            let a = alpha * (1.0 - (d - 0.5) / n as f32).powi(2);
-            let c = |k: f32| C(0.01, 0.02, 0.05, a * k);
-            self.stroke_round_vgrad_stops(r.inset(-d, -d), rad + d, &[(0.0, c(0.35)), (0.5, c(0.7)), (1.0, c(1.0))], 1.0);
+    /// The soft shadow around a rounded box: real blur, drawn only outside `r` (glass is seen through, nothing dark may
+    /// lie under it), and nothing left at `reach`, where a window may end. Each layer: how far down, how soft (the
+    /// blur's sigma), how strong.
+    pub fn soft_shadow(&self, r: R, rad: f32, reach: f32, layers: &[Shade]) {
+        let r = r.snap();
+        let nums: Vec<f32> = [rad, reach].into_iter().chain(layers.iter().flat_map(|l| [l.0, l.1, l.2 * 255.0])).collect();
+        if self.rec(10, r, &nums, &[], "") || r.w < 1.0 || r.h < 1.0 {
+            return;
+        }
+        let rad = rad.min(r.w / 2.0).min(r.h / 2.0);
+        let m = reach.ceil() as i32;
+        // its middle is stretched: only the corners, and three pixels between them, are computed
+        let corner = (rad + layers.iter().map(|l| l.0.abs()).fold(0.0f32, f32::max)).ceil() as i32 + 1;
+        let fit = |len: f32| if len as i32 > 2 * corner + 3 { 2 * corner + 3 } else { len as i32 };
+        let (w, h) = (fit(r.w), fit(r.h));
+        let key: Vec<u32> = [w as f32, h as f32].iter().chain(nums.iter()).map(|v| v.to_bits()).collect();
+        let had = self.shades.borrow().iter().find(|x| x.0 == key).map(|x| x.1.clone());
+        let bmp = match had {
+            Some(b) => b,
+            None => {
+                let (pw, ph) = ((w + 2 * m) as u32, (h + 2 * m) as u32);
+                let Some(b) = self.make_bitmap(pw, ph, &shade_pixels(w, h, rad, m, layers)) else { return };
+                let mut all = self.shades.borrow_mut();
+                if all.len() >= 24 {
+                    all.remove(0);
+                }
+                all.push((key, b.clone()));
+                b
+            }
+        };
+        // (from, size) on the picture and on the screen, for the three parts of one direction
+        let parts = |len: i32, full: f32, at: f32| -> Vec<(f32, f32, f32, f32)> {
+            let (e, mf) = ((m + corner) as f32, m as f32);
+            if len as f32 == full {
+                vec![(0.0, len as f32 + 2.0 * mf, at - mf, full + 2.0 * mf)]
+            } else {
+                vec![(0.0, e, at - mf, e), (e + 1.0, 1.0, at - mf + e, full + 2.0 * mf - 2.0 * e), (e + 3.0, e, at + full + mf - e, e)]
+            }
+        };
+        let (xs, ys) = (parts(w, r.w, r.x), parts(h, r.h, r.y));
+        let rt: &ID2D1RenderTarget = &self.dc;
+        for (i, x) in xs.iter().enumerate() {
+            for (j, y) in ys.iter().enumerate() {
+                if (i, j) == (1, 1) {
+                    continue;
+                }
+                let src = D2D_RECT_F { left: x.0, top: y.0, right: x.0 + x.1, bottom: y.0 + y.1 };
+                unsafe { rt.DrawBitmap(&bmp, Some(&R::new(x.2, y.2, x.3, y.3).d2()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, Some(&src)) };
+            }
         }
     }
 
@@ -838,7 +911,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// The soft shadow of an icon's own shape (its alpha), `dy` below it: for the Start menu's icons.
+    /// The soft shadow of an icon's own shape (its alpha), `dy` below it.
     pub fn bitmap_shadow(&self, bmp: &ID2D1Bitmap, r: R, blur: f32, dy: f32, alpha: f32) {
         if self.rec_bmp(52, bmp, r, &[blur, dy, alpha]) {
             return;

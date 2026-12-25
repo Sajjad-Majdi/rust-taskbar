@@ -235,9 +235,7 @@ pub fn draw_labeled_tile(
         .get(cv, m, &live_key, isz as u32)
         .or_else(|| if live_key != d.icon { icons.get(cv, m, &d.icon, isz as u32) } else { None });
     match bmp {
-        Some(b) => {
-            cv.bitmap(&b, ir, 1.0);
-        }
+        Some(b) => crate::ui::icon_on_glass(cv, t, &b, ir, s, 1.0),
         None => {
             cv.fill_round(ir, 5.0 * s, t.tile);
             let ch = d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();

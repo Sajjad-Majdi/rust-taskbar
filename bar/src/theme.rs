@@ -10,8 +10,14 @@ pub struct Theme {
     pub glass_strong: C,
     /// the one-pixel edge of every glass: the light from above, its middle, its lower end
     pub edge: [C; 3],
-    /// the soft light inside the glass at its top
+    /// the soft light inside the glass at its top, the soft dark at its foot: it stands a little round
     pub sheen: C,
+    pub sink: C,
+    /// the shadow under an island, under a window that floats, under an icon: a close dark line where the thing
+    /// stands, and a wide soft one below it (at 100 %)
+    pub under_isl: [crate::gfx::Shade; 2],
+    pub under_page: [crate::gfx::Shade; 2],
+    pub under_icon: [crate::gfx::Shade; 2],
     pub text: C,
     pub text2: C,
     pub text3: C,
@@ -139,7 +145,11 @@ impl Theme {
                 glass: tint(C::hex(0x1B222B).a(ga), acc, 0.07),
                 glass_strong: tint(C::hex(0x1A2029).a(gs), acc, 0.07),
                 edge: [C::hex(0xFFFFFF).a(0.24), C::hex(0xFFFFFF).a(0.12), C::hex(0xFFFFFF).a(0.06)],
-                sheen: C::hex(0xFFFFFF).a(0.06),
+                sheen: C::hex(0xFFFFFF).a(0.10),
+                sink: C(0.01, 0.02, 0.05, 0.14),
+                under_isl: [(1.0, 1.6, 0.30), (5.0, 8.5, 0.52)],
+                under_page: [(1.0, 2.0, 0.26), (8.0, 11.0, 0.50)],
+                under_icon: [(0.6, 0.7, 0.22), (2.2, 2.6, 0.38)],
                 text: C::hex(0xE8ECF2),
                 text2: C::hex(0xA6B0BC),
                 text3: C::hex(0x77828F),
@@ -166,7 +176,11 @@ impl Theme {
                 glass: tint(C::hex(0xDEE6EF).a(ga), acc, 0.06),
                 glass_strong: tint(C::hex(0xF1F5F9).a(gs), acc, 0.06),
                 edge: [C::hex(0xFFFFFF).a(0.90), C::hex(0xB4C0CE).a(0.45), C::hex(0x0E2238).a(0.13)],
-                sheen: C::hex(0xFFFFFF).a(0.06),
+                sheen: C::hex(0xFFFFFF).a(0.22),
+                sink: C(0.05, 0.13, 0.22, 0.05),
+                under_isl: [(1.0, 1.5, 0.14), (5.0, 8.5, 0.27)],
+                under_page: [(1.0, 2.0, 0.13), (8.0, 11.0, 0.30)],
+                under_icon: [(0.6, 0.7, 0.12), (2.0, 2.4, 0.24)],
                 text: C::hex(0x151B21),
                 text2: C::hex(0x4D5966),
                 text3: C::hex(0x6C7885),

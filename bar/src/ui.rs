@@ -126,8 +126,6 @@ pub enum Hit {
     Tray,
     /// pinned tray icon i (index into Model::tray) shown right next to the chevron on the status island
     TrayPinned(usize),
-    /// toggle pin-editing mode inside the tray overflow popup
-    TrayPinToggle,
     Meter,
     Lang,
     Quick,
@@ -1001,9 +999,7 @@ pub fn draw_mag(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
         let bmp = icons.get(cv, m, &live_key, req_px).or_else(|| if live_key != d.icon { icons.get(cv, m, &d.icon, req_px) } else { None });
         match bmp {
             _ if !on_icon => {}
-            Some(b) => {
-                cv.bitmap(&b, ir, 1.0);
-            }
+            Some(b) => icon_on_glass(cv, t, &b, ir, s, (ir.w / (ICON * s)).max(1.0)),
             None => {
                 cv.fill_round(ir, 7.0 * s * sc, t.tile);
                 cv.text(&d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), ir, 13.0 * s * sc, 600, Align::Center, t.text);
@@ -1034,7 +1030,9 @@ pub fn draw_tray_icon_bitmap(cv: &Canvas, m: &Model, icons: &mut IconCache, ic: 
     }
     if let Some(Some(b)) = icons.0.get(&k) {
         let w = if press_k > 0.001 { isz * (1.0 - 0.12 * press_k) } else { isz };
-        cv.bitmap(b, R::new((r.cx() - w / 2.0).round(), (r.cy() - w / 2.0).round(), w, w), 1.0);
+        // the place of the icon that is carried just now: the icon itself is under the pointer
+        let a = if m.tray_carry.as_ref().is_some_and(|k| *k == ic.stable_key()) { 0.35 } else { 1.0 };
+        cv.bitmap(b, R::new((r.cx() - w / 2.0).round(), (r.cy() - w / 2.0).round(), w, w), a);
     }
 }
 
@@ -1155,6 +1153,10 @@ pub(crate) fn draw_dock_progress(cv: &Canvas, t: &Theme, wb: &rtbcore::tray::Win
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32, s: f32, backdrop: Option<&ID2D1Image>, blur: bool) {
     if !lay.flat {
+        // (a picture of the whole screen: live, the islands' shadows are in a window of their own)
+        if backdrop.is_some() {
+            cv.soft_shadow(r, rad, ISL_SHADOW * s, &shades(&t.under_isl, s));
+        }
         glass(cv, t, r, rad, s, backdrop, false, blur);
         return;
     }
@@ -1172,13 +1174,13 @@ pub(crate) fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32,
     }
 }
 
-/// The soft light inside the glass: from its top edge to nothing at 45 % of its height.
-fn inner_light(t: &Theme) -> [(f32, C); 4] {
-    [(0.0, t.sheen), (0.2, t.sheen.a(t.sheen.3 * 0.36)), (0.45, t.sheen.a(0.0)), (1.0, t.sheen.a(0.0))]
+/// The soft light inside the glass, from its top edge to nothing at 45 % of its height, and the soft dark at its foot.
+fn inner_light(t: &Theme) -> [(f32, C); 5] {
+    [(0.0, t.sheen), (0.2, t.sheen.a(t.sheen.3 * 0.36)), (0.45, t.sheen.a(0.0)), (0.6, t.sink.a(0.0)), (1.0, t.sink)]
 }
 
 /// One clean piece of glass: the blurred screen behind it, its tint, a soft light inside from above, and an edge of
-/// one pixel inside the shape that catches the light. Nothing is drawn outside it.
+/// one pixel inside the shape that catches the light. Nothing is drawn outside it: its shadow is `soft_shadow`.
 pub fn glass(cv: &Canvas, t: &Theme, r: R, rad: f32, _s: f32, backdrop: Option<&ID2D1Image>, strong: bool, blur: bool) {
     // Transparency Off: a solid surface, nothing of the screen behind
     if let Some(img) = backdrop.filter(|_| blur) {
@@ -1193,12 +1195,26 @@ pub fn glass(cv: &Canvas, t: &Theme, r: R, rad: f32, _s: f32, backdrop: Option<&
     cv.stroke_round_vgrad_stops(r, rad, &[(0.0, top), (0.5, mid), (1.0, low)], 1.0);
 }
 
-/// How far the shadow of a floating glass goes (its window is as much bigger on each side; the bar is 10 away).
-pub const FLOAT_SHADOW: f32 = 9.0;
+/// How far the shadow of a floating glass goes (its window is as much bigger on each side), and of an island.
+pub const FLOAT_SHADOW: f32 = 34.0;
+pub const ISL_SHADOW: f32 = 28.0;
 
-/// The glass of a window that floats above other windows (a panel, a menu): the same, on a very soft shadow.
+/// A shadow's layers at the screen's scale.
+pub fn shades(l: &[Shade; 2], s: f32) -> [Shade; 2] {
+    l.map(|(dy, blur, a)| (dy * s, blur * s, a))
+}
+
+/// An app's icon on glass, standing on a soft shadow of its own shape. `k`: how much bigger than at rest it is.
+pub fn icon_on_glass(cv: &Canvas, t: &Theme, b: &ID2D1Bitmap, r: R, s: f32, k: f32) {
+    for (dy, blur, a) in shades(&t.under_icon, s * k) {
+        cv.bitmap_shadow(b, r, blur, dy, a);
+    }
+    cv.bitmap(b, r, 1.0);
+}
+
+/// The glass of a window that floats above other windows (a panel, a menu): the same, on a soft shadow.
 pub fn float_glass(cv: &Canvas, t: &Theme, r: R, rad: f32, s: f32, backdrop: Option<&ID2D1Image>, blur: bool) {
-    cv.soft_shadow(r, rad, FLOAT_SHADOW * s, if t.dark { 0.26 } else { 0.13 });
+    cv.soft_shadow(r, rad, FLOAT_SHADOW * s, &shades(&t.under_page, s));
     glass(cv, t, r, rad, s, backdrop, true, blur);
 }
 
@@ -1434,9 +1450,7 @@ pub fn draw_bar(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, do
             let bmp = icons.get(cv, m, &live_key, icon_px).or_else(|| if live_key != d.icon { icons.get(cv, m, &d.icon, icon_px) } else { None });
             match bmp {
                 _ if !on_icon => {}
-                Some(b) => {
-                    cv.bitmap(&b, ir, 1.0);
-                }
+                Some(b) => icon_on_glass(cv, t, &b, ir, s, 1.0),
                 None => {
                     cv.fill_round(ir, 7.0 * s, t.tile);
                     cv.text(&d.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(), ir, 13.0 * s, 600, Align::Center, t.text);
@@ -2562,7 +2576,7 @@ fn draw_qtile(cv: &Canvas, t: &Theme, m: &mut Model, tl: &Tile, r0: R, hk: f32, 
 fn draw_qtile_lifted(cv: &Canvas, t: &Theme, m: &mut Model, tl: &Tile, r: R, lift: f32, s: f32) {
     let r = r.inset(-r.w * 0.04 * lift, -r.h * 0.04 * lift);
     if lift > 0.01 {
-        cv.soft_shadow(r, 12.0 * s, 14.0 * s, 0.30 * lift);
+        cv.soft_shadow(r, 12.0 * s, 24.0 * s, &shades(&t.under_isl, s).map(|(dy, b, a)| (dy, b, a * lift)));
     }
     draw_qtile(cv, t, m, tl, r, 0.0, 0.0, 0.0, s);
 }

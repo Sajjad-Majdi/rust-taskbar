@@ -1286,8 +1286,8 @@ pub struct Model {
     pub win_badges: HashMap<isize, rtbcore::tray::WinBadge>,
     /// the icons programs gave their windows themselves (WM_SETICON): window -> `icons::live_icon`
     pub live_icons: HashMap<isize, isize>,
-    /// Tray overflow popup: pin-editing mode (clicking an icon pins/unpins it onto the status island)
-    pub tray_pin_mode: bool,
+    /// the tray icon that is carried just now (its stable key)
+    pub tray_carry: Option<String>,
     /// external file drag hovering over a running dock app: (bar, dock_idx)
     pub dnd_hover_dock: Option<(usize, usize)>,
     /// hover and press motions (read while drawing with the model borrowed)
@@ -1343,7 +1343,7 @@ impl Model {
             thumbs_sync: false,
             win_badges: HashMap::new(),
             live_icons: HashMap::new(),
-            tray_pin_mode: false,
+            tray_carry: None,
             dnd_hover_dock: None,
             dnd_hover_preview: None,
             usb: vec![],

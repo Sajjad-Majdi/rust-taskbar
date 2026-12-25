@@ -301,9 +301,9 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                     .apps
                     .iter()
                     .filter(|a| !a.path.is_empty() && a.path.to_lowercase().ends_with(".exe"))
-                    .take(8)
+                    .take(7)
                     .enumerate()
-                    .map(|(i, a)| rtbcore::tray::TrayIcon { owner: 1, uid: i as u32, guid: None, callback: 0, icon: 0, icon_ref: None, rev: 0, tip: a.name.clone(), hidden: true, version: 4, pid: 0, exe: a.path.clone() })
+                    .map(|(i, a)| rtbcore::tray::TrayIcon { owner: 1, uid: i as u32, guid: None, callback: 0, icon: 0, icon_ref: None, rev: 0, tip: a.name.clone(), hidden: false, version: 4, pid: 0, exe: a.path.clone() })
                     .collect();
                 m.tray = fakes;
                 let anchor = lay.hits.iter().find(|(_, x)| *x == Hit::Tray).map(|(r, _)| *r).unwrap_or(lay.status_isl);
