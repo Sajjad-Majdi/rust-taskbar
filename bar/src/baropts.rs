@@ -236,7 +236,6 @@ pub fn draw_labeled_tile(
         .or_else(|| if live_key != d.icon { icons.get(cv, m, &d.icon, isz as u32) } else { None });
     match bmp {
         Some(b) => {
-            cv.bitmap_shadow(&b, ir, 1.2 * s, 1.1 * s, if t.dark { 0.45 } else { 0.25 });
             cv.bitmap(&b, ir, 1.0);
         }
         None => {

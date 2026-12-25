@@ -2,7 +2,7 @@
 use crate::gfx::*;
 use crate::model::*;
 use crate::theme::Theme;
-use crate::ui::{Hit, IconCache, draw_tray_icon_bitmap, glass, pop_place};
+use crate::ui::{Hit, IconCache, draw_tray_icon_bitmap, float_glass, glass, pop_place};
 use rtbcore::util::wide;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -88,7 +88,7 @@ pub fn draw_tray(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, a
     let (px, py) = pop_place(anchor, pw, ph, sw, sh, 10.0 * s, m.pop_edge, false, s);
     let (px, py) = crate::ui::to_wall(px, py, pw, ph, m.pop_isl, sw, sh, m.pop_edge, s);
     let panel = R::new(px, py, pw, ph).snap();
-    glass(cv, t, panel, 14.0 * s, s, None, true, m.cfg.blur);
+    float_glass(cv, t, panel, 14.0 * s, s, None, m.cfg.blur);
     let mut hits = vec![];
     if tray.is_empty() {
         cv.text("No hidden icons", panel.inset(pad, 0.0), 11.5 * s, 500, Align::Center, t.text2);

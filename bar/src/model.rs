@@ -464,6 +464,30 @@ pub const APPS: usize = 1;
 pub const STATUS: usize = 2;
 
 /// The Quick Settings tiles in their default order: the first page (six) holds the ones used most.
+/// A white tick on a green disc, 64 px.
+fn tick_mark() -> std::sync::Arc<Image> {
+    static MARK: std::sync::OnceLock<std::sync::Arc<Image>> = std::sync::OnceLock::new();
+    MARK.get_or_init(|| {
+        const N: u32 = 64;
+        let seg = |p: (f32, f32), a: (f32, f32), b: (f32, f32)| {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+        };
+        let mut px = Vec::with_capacity((N * N * 4) as usize);
+        for i in 0..N * N {
+            let p = ((i % N) as f32 + 0.5, (i / N) as f32 + 0.5);
+            let disc = (32.0 - (p.0 - 32.0).hypot(p.1 - 32.0)).clamp(0.0, 1.0);
+            let d = seg(p, (19.0, 33.0), (28.0, 42.0)).min(seg(p, (28.0, 42.0), (46.0, 23.0)));
+            let w = (4.4 - d).clamp(0.0, 1.0);
+            let c = |v: f32| (v + (255.0 - v) * w).round() as u8;
+            px.extend([c(0x5E as f32), c(0xB4 as f32), c(0x2A as f32), (disc * 255.0).round() as u8]);
+        }
+        std::sync::Arc::new(Image { w: N, h: N, px })
+    })
+    .clone()
+}
+
 /// The VPN apps (rtbcore::vpn) come after Windscribe; each one this PC has shows (Sajjad 2026-11-29).
 pub const QUICK_DEFAULT: [&str; 17] = ["Wi-Fi", "Bluetooth", "Night light", "Dark mode", "Proxy", "Windscribe", "OpenVPN", "WireGuard", "Cloudflare WARP", "Proton VPN", "NordVPN", "Airplane mode", "Energy saver", "Accessibility", "Mobile hotspot", "Project", "Cast"];
 /// Tiles on one Quick Settings page (two rows of three).
@@ -1260,7 +1284,7 @@ pub struct Model {
     pub calls: HashMap<isize, std::time::Instant>,
     /// active ITaskbarList3 progress bars and overlay icons by window handle
     pub win_badges: HashMap<isize, rtbcore::tray::WinBadge>,
-    /// live dynamic window icons (WM_SETICON overriding class icon, e.g. Windscribe connected badge)
+    /// the icons programs gave their windows themselves (WM_SETICON): window -> `icons::live_icon`
     pub live_icons: HashMap<isize, isize>,
     /// Tray overflow popup: pin-editing mode (clicking an icon pins/unpins it onto the status island)
     pub tray_pin_mode: bool,
@@ -1408,13 +1432,23 @@ impl Model {
             return d.icon.clone();
         }
         for &hw in &d.windows {
-            if let Some(&hicon) = self.live_icons.get(&hw) {
-                if hicon != 0 {
-                    return format!("liveicon:{hicon}");
-                }
+            if let Some(&id) = self.live_icons.get(&hw) {
+                return format!("liveicon:{id}");
             }
         }
         d.icon.clone()
+    }
+
+    /// What the programs said about their taskbar buttons, read from the tray host.
+    pub fn read_badges(&mut self) {
+        self.win_badges = rtbcore::tray::badges();
+        // Windscribe sets its overlay icon only when its connection changes and does not answer when asked again: when
+        // it connected before this bar was there, its mark (a green tick) is made here from the connection itself
+        if self.status.vpns.iter().any(|v| v.id == "windscribe" && v.connected) {
+            for w in self.windows.iter().filter(|w| std::path::Path::new(&w.exe).file_name().is_some_and(|n| n.eq_ignore_ascii_case("windscribe.exe"))) {
+                self.win_badges.entry(w.hwnd).or_insert_with(|| rtbcore::tray::WinBadge { hwnd: w.hwnd, overlay_rgba: Some(tick_mark()), ..Default::default() });
+            }
+        }
     }
 
     /// Active ITaskbarList3 progress/overlay badge for a dock item (if any of its open windows reported one).
@@ -1453,8 +1487,8 @@ impl Model {
             icons::shell_icon(&format!("shell:AppsFolder\\{id}"), size)
         } else if let Some(p) = key.strip_prefix("exe:") {
             icons::file_icon(p, size)
-        } else if let Some(h) = key.strip_prefix("liveicon:").and_then(|h| h.parse::<isize>().ok()) {
-            icons::icon_from_hicon(h, size)
+        } else if let Some(id) = key.strip_prefix("liveicon:").and_then(|h| h.parse::<isize>().ok()) {
+            icons::live_picture(id)
         } else if let Some(rest) = key.strip_prefix("overlay:") {
             let h = rest.split(':').next().and_then(|s| s.parse::<isize>().ok()).unwrap_or(0);
             icons::icon_from_hicon(h, size)
@@ -1476,7 +1510,7 @@ impl Model {
         }
     }
 
-    /// An icon by cache key ("app:<id>", "exe:<path>", "hwnd:<h>", "liveicon:<hicon>", "overlay:<hicon>:<rev>").
+    /// An icon by cache key ("app:<id>", "exe:<path>", "hwnd:<h>", "liveicon:<id>", "overlay:<hicon>:<rev>").
     /// In the live bar (`icon_req_tx.is_some()`), cache misses are dispatched off the UI thread so painting never stalls.
     pub fn icon(&mut self, key: &str, size: u32) -> Option<&Image> {
         let k = format!("{size}|{key}");

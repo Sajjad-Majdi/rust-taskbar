@@ -8,7 +8,9 @@ pub struct Theme {
     pub dark: bool,
     pub glass: C,
     pub glass_strong: C,
-    pub edge_top: C,
+    /// the one-pixel edge of every glass: the light from above, its middle, its lower end
+    pub edge: [C; 3],
+    /// the soft light inside the glass at its top
     pub sheen: C,
     pub text: C,
     pub text2: C,
@@ -28,14 +30,8 @@ pub struct Theme {
     pub warn: C,
     pub danger: C,
     pub mem: C,
-    pub shadow: f32,
-    /// the shadow `glass` draws around its own plate: the same, or 0 in a live window (a window as big as its
-    /// glass cannot show one; the islands get theirs from the shade window)
-    pub glass_shadow: f32,
     /// opaque fallback when the backdrop blur is off
     pub solid: C,
-    /// the same hue, very dark: veils, bands and pressed surfaces that sink (never pure black)
-    pub sink: C,
 }
 
 /// A colour of the accent's hue at lightness `l`; its chroma follows the Colour strength (`lo` at 0 %, `hi` at 100 %)
@@ -117,7 +113,7 @@ pub fn glass_alpha(dark: bool, transp: u8) -> (f32, f32) {
     // islands a dirty grey, still looking dark (Sajjad 2026-11-28)
     // Windows' own blur behind (the host backdrop) is much stronger than a picture's: at full transparency the
     // menus and pages still looked nearly solid (Sajjad 2026-11-28), so the tint goes much thinner at the top end
-    if dark { (l(0.92, 0.32), l(0.96, 0.46)) } else { (l(0.95, 0.62), l(0.97, 0.70)) }
+    if dark { (l(0.92, 0.38), l(0.96, 0.50)) } else { (l(0.95, 0.62), l(0.97, 0.70)) }
 }
 
 impl Theme {
@@ -137,13 +133,13 @@ impl Theme {
         // dark mode's raised surfaces: light of the page's own hue (see `lift`)
         let lift = hue_tone(acc, 0.82, 0.012, 0.085, 0.75, strength);
         let sink = hue_tone(acc, 0.11, 0.004, 0.022, 0.30, strength);
-        let mut th = if dark {
+        if dark {
             Theme {
                 dark,
-                glass: tint(C::hex(0x161C24).a(ga), acc, 0.07),
+                glass: tint(C::hex(0x1B222B).a(ga), acc, 0.07),
                 glass_strong: tint(C::hex(0x1A2029).a(gs), acc, 0.07),
-                edge_top: C::hex(0xFFFFFF).a(0.32),
-                sheen: C::hex(0xFFFFFF).a(0.12),
+                edge: [C::hex(0xFFFFFF).a(0.24), C::hex(0xFFFFFF).a(0.12), C::hex(0xFFFFFF).a(0.06)],
+                sheen: C::hex(0xFFFFFF).a(0.06),
                 text: C::hex(0xE8ECF2),
                 text2: C::hex(0xA6B0BC),
                 text3: C::hex(0x77828F),
@@ -162,18 +158,15 @@ impl Theme {
                 warn: C::hex(0xF2B84B),
                 danger: C::hex(0xFF6B6B),
                 mem: C::hex(0xA98BFF),
-                shadow: 1.0,
-                glass_shadow: 1.0,
                 solid: tint(C::hex(0x1A2029), acc, 0.07),
-                sink,
             }
         } else {
             Theme {
                 dark,
-                glass: tint(C::hex(0xEDF2F7).a(ga), acc, 0.06),
+                glass: tint(C::hex(0xDEE6EF).a(ga), acc, 0.06),
                 glass_strong: tint(C::hex(0xF1F5F9).a(gs), acc, 0.06),
-                edge_top: C::hex(0xFFFFFF).a(0.85),
-                sheen: C::hex(0xFFFFFF).a(0.45),
+                edge: [C::hex(0xFFFFFF).a(0.90), C::hex(0xB4C0CE).a(0.45), C::hex(0x0E2238).a(0.13)],
+                sheen: C::hex(0xFFFFFF).a(0.06),
                 text: C::hex(0x151B21),
                 text2: C::hex(0x4D5966),
                 text3: C::hex(0x6C7885),
@@ -192,16 +185,8 @@ impl Theme {
                 warn: C::hex(0xA86A00),
                 danger: C::hex(0xC93636),
                 mem: C::hex(0x7656DA),
-                shadow: 0.58,
-                glass_shadow: 0.52,
                 solid: tint(C::hex(0xEEF2F6), acc, 0.06),
-                sink: C::hex(0x0E2238),
             }
-        };
-        // High transparency is liquid glass: a thinner sheen, so the screen behind really shows
-        if transp > 50 {
-            th.sheen = th.sheen.a(th.sheen.3 * (1.0 - (transp.min(100) - 50) as f32 / 100.0));
         }
-        th
     }
 }

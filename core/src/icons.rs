@@ -109,6 +109,37 @@ pub fn dynamic_window_icon(h: HWND) -> Option<isize> {
     None
 }
 
+/// The pictures of the windows' own icons, by a number made from the picture itself. The bar never keeps a program's
+/// icon handle: the program frees it when it sets the next one, and the new one can get the same number.
+static LIVE: std::sync::Mutex<Vec<(isize, std::sync::Arc<Image>)>> = std::sync::Mutex::new(vec![]);
+
+/// The icon the program gave this window itself (see `dynamic_window_icon`), read now. The same picture always has the
+/// same number, another picture another one; `live_picture` gives it back.
+pub fn live_icon(h: HWND) -> Option<isize> {
+    use std::hash::{Hash, Hasher};
+    let img = icon_from_hicon(dynamic_window_icon(h)?, 32)?;
+    let mut k = std::collections::hash_map::DefaultHasher::new();
+    (img.w, img.h, &img.px).hash(&mut k);
+    let id = (k.finish() | 1) as isize;
+    let mut all = LIVE.lock().ok()?;
+    match all.iter().position(|x| x.0 == id) {
+        // the ones in use stay at the end
+        Some(i) => {
+            let x = all.remove(i);
+            all.push(x);
+        }
+        None => all.push((id, std::sync::Arc::new(img))),
+    }
+    if all.len() > 160 {
+        all.drain(..40);
+    }
+    Some(id)
+}
+
+pub fn live_picture(id: isize) -> Option<Image> {
+    LIVE.lock().ok()?.iter().find(|x| x.0 == id).map(|x| (*x.1).clone())
+}
+
 /// Keep the original pixels. DrawIconEx stretches small bitmaps with GDI before
 /// Direct2D ever sees them. A second resize then blurs fine edges and digits.
 pub fn native_icon(icon: HICON, fallback: u32) -> Option<Image> {

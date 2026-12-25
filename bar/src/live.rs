@@ -508,9 +508,6 @@ const BAR_CLASS: &str = "RustTaskbarBar";
 const PANEL_CLASS: &str = "RustTaskbarPanel";
 /// the magnifier: a window above the apps island that only shows the grown icons (the pointer passes through)
 const MAG_CLASS: &str = "RustTaskbarMag";
-/// the islands' shadows: one window per bar under the islands, shaped to thin rings around them (its region), so
-/// it never covers anything but the shadow itself; the pointer passes through it
-const SHADE_CLASS: &str = "RustTaskbarShade";
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 /// How the bar was started (its own arguments, without --settings) and its Run value name: the on/off switch
@@ -602,10 +599,6 @@ struct Bar {
     mag_x: f32,
     mag: (f32, f32, std::time::Instant),
     magwin: Option<Island>,
-    /// the islands' shadow window, and what its region was made for (its place, the islands at rest, whether
-    /// the magnifier is on)
-    shade: Option<Island>,
-    shade_key: Option<(R, Vec<R>, bool)>,
     /// each island's slide (LEFT, APPS, STATUS): 1 out .. 0 away at its screen edge; from, to, start
     fold: [(f32, f32, std::time::Instant); 3],
     /// a maximized app is on this monitor (Full screen: its islands go away; Reserve space: the strip under them
@@ -826,9 +819,9 @@ fn create_window(class: &str, ex: WINDOW_EX_STYLE, x: i32, y: i32, w: i32, h: i3
     unsafe {
         let inst = GetModuleHandleW(None).ok()?;
         let cls = rtbcore::util::wide(class);
-        // the shadow and magnifier windows only show a picture. WS_EX_TRANSPARENT alone does not let a click through
+        // the magnifier window only shows a picture. WS_EX_TRANSPARENT alone does not let a click through
         // to another program: that takes a layered window too (which shows once its alpha is set)
-        let through = class == SHADE_CLASS || class == MAG_CLASS;
+        let through = class == MAG_CLASS;
         let ex = if through { ex | WS_EX_LAYERED } else { ex };
         let hw = CreateWindowExW(ex | WS_EX_NOREDIRECTIONBITMAP, PCWSTR(cls.as_ptr()), PCWSTR(cls.as_ptr()), WS_POPUP, x, y, w, h, None, None, Some(inst.into()), None).ok()?;
         if through {
@@ -1065,7 +1058,7 @@ impl App {
         for b in self.bars.drain(..) {
             // the pictures let go of the windows first
             drop(b.stage);
-            for w in [b.magwin, b.shade].into_iter().flatten() {
+            if let Some(w) = b.magwin {
                 destroy_surface(w.surf);
             }
             if let Some(f) = b.fill {
@@ -1103,7 +1096,7 @@ impl App {
             } else {
                 (mon.rect.bottom - strip, strip)
             };
-            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold, maxed, under, moving: false, fill: None, fill_new: false, stage: None, paints: false });
+            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, fold, maxed, under, moving: false, fill: None, fill_new: false, stage: None, paints: false });
         }
         self.last_rebuild = Some(std::time::Instant::now());
         self.reserve_strip();
@@ -1198,8 +1191,8 @@ impl App {
                         let r = b.mon.rect;
                         unsafe {
                             let _ = SetWindowPos(h, Some(HWND_TOPMOST), r.left, r.bottom - px, r.right - r.left, px, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                            // under the islands and their shadows
-                            for w in b.shade.iter().map(|x| x.surf.hwnd).chain(b.isl.iter().map(|x| x.surf.hwnd)) {
+                            // under the islands
+                            for w in b.isl.iter().map(|x| x.surf.hwnd) {
                                 let _ = SetWindowPos(w, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
                             }
                         }
@@ -1314,13 +1307,6 @@ impl App {
         let pills: Vec<R> = lay.islands().iter().map(|r| R::new(r.x.floor(), r.y.floor(), r.w.ceil(), r.h.ceil())).collect();
         let plates = lay.plates(s);
         let apps_k = lay.apps_index();
-        // a window of a sliding island ends at the screen's sides and bottom (the next monitor never shows it)
-        let on_screen = |r: R| {
-            let (x0, x1, y1) = (r.x.max(0.0), r.r().min(w), r.b().min(h));
-            R::new(x0, r.y, (x1 - x0).max(1.0), (y1 - r.y).max(1.0))
-        };
-        // a live window draws its glass only: the shade window below draws the islands' shadows
-        let t_glass = Theme { glass_shadow: 0.0, ..t };
         let blur = self.m.cfg.blur;
         let show = if b.hidden_for_fullscreen { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
         let t_prep = std::time::Instant::now();
@@ -1408,12 +1394,12 @@ impl App {
             cv.clip(pill);
             self.m.page_on = page_on(self.panel.as_ref(), self.menu_on, i);
             self.m.draw_only = Some(pill);
-            draw_bar(cv, &t_glass, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s, None, b.hover);
+            draw_bar(cv, &t, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s, None, b.hover);
             self.m.draw_only = None;
             cv.unclip();
             // the grown icons, in the same picture as the island under them: one present shows both
             if roomy && lay.mag_on {
-                draw_mag(cv, &t_glass, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s);
+                draw_mag(cv, &t, &mut self.m, &mut isl.surf.icons, &b.dock, &lay, s);
             }
             cv.offset(0.0, 0.0);
             let tf = std::time::Instant::now();
@@ -1436,125 +1422,6 @@ impl App {
         if trace_frames() {
             if let Ok(mut v) = PART_MS.lock() {
                 v.push((t_prep.elapsed().as_secs_f32() * 1000.0, flush_ms));
-            }
-        }
-        // the shadows: a soft shadow under every island, in one window below them all
-        let shadows: Vec<(R, f32)> = plates.iter().flatten().copied().collect();
-        if !b.hidden_for_fullscreen && !shadows.is_empty() {
-            if b.shade.is_none() {
-                if let Some(hwnd) = create_window(SHADE_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, 0, 0, 1, 1) {
-                    if let Some(surf) = surface(self.dev, hwnd, 1, 1) {
-                        b.shade = Some(Island { surf, rect: R::default(), rgn: None });
-                        restack = true;
-                    } else {
-                        unsafe {
-                            let _ = DestroyWindow(hwnd);
-                        }
-                    }
-                }
-            }
-            if let Some(sh) = b.shade.as_mut() {
-                // its place: around the island windows (not the plates), so it stays put while the magnifier
-                // widens the apps island inside its window
-                let mg = (28.0 * s).ceil();
-                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                for (k, isl) in b.isl.iter().enumerate() {
-                    if plates.get(k).copied().flatten().is_none() {
-                        continue;
-                    }
-                    x0 = x0.min(isl.rect.x);
-                    y0 = y0.min(isl.rect.y);
-                    x1 = x1.max(isl.rect.r());
-                    y1 = y1.max(isl.rect.b());
-                }
-                let r = on_screen(R::new((x0 - mg).floor(), (y0 - mg).floor(), (x1 - x0 + 2.0 * mg).ceil(), (y1 - y0 + 2.0 * mg).ceil()));
-                if r != sh.rect {
-                    let first = sh.rect == R::default();
-                    sh.rect = r;
-                    unsafe {
-                        let _ = SetWindowPos(sh.surf.hwnd, None, b.origin.0 + r.x as i32, b.origin.1 + r.y as i32, r.w as i32, r.h as i32, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
-                    }
-                    if let Some(sw) = sh.surf.swap.as_mut() {
-                        lost |= sw.resize(&sh.surf.cv, r.w as u32, r.h as u32).is_err();
-                    }
-                    // shown again after a full-screen app: back under the islands
-                    restack |= first;
-                }
-                // the window covers only rings around the islands: everything else on the screen stays
-                // clickable. The rings are made for the islands at rest; while the magnifier is on, the apps
-                // island's ring reaches as far as the island can grow. So the region changes when the magnifier
-                // starts and ends, not with every frame of it
-                let spread = 24.0 * s;
-                let (mut rest, mut apps_at) = (vec![], None);
-                for (k, pill) in pills.iter().enumerate() {
-                    if plates.get(k).copied().flatten().is_none() {
-                        continue;
-                    }
-                    if Some(k) == apps_k {
-                        apps_at = Some(rest.len());
-                        let a = lay.apps_rest;
-                        rest.push(R::new(a.x.floor(), a.y.floor(), a.w.ceil(), a.h.ceil()));
-                    } else {
-                        rest.push(*pill);
-                    }
-                }
-                let key = (r, rest, lay.mag_on);
-                if b.shade_key.as_ref() != Some(&key) {
-                    unsafe {
-                        let rgn = CreateRectRgn(0, 0, 0, 0);
-                        for (k, ir) in key.1.iter().enumerate() {
-                            let o = R::new(ir.x - r.x, ir.y - r.y, ir.w, ir.h);
-                            let rad = (RAD * s).min(o.h / 2.0) as i32 * 2;
-                            // the magnified apps island lengthens (by its whole growth either way near a screen end)
-                            let grow = if key.2 && Some(k) == apps_at { 2.0 * mag_reach(lay.tile) } else { 0.0 };
-                            let (gx, gy) = if lay.edge[APPS].vertical() && Some(k) == apps_at { (0.0, grow) } else { (grow, 0.0) };
-                            let outer = CreateRoundRectRgn((o.x - gx - spread) as i32, (o.y - gy - spread * 0.5) as i32, (o.r() + gx + spread) as i32, (o.b() + gy + spread * 1.45) as i32, rad + spread as i32, rad + spread as i32);
-                            let inner = CreateRoundRectRgn(o.x as i32 + 1, o.y as i32 + 1, o.r() as i32, o.b() as i32, rad, rad);
-                            let _ = CombineRgn(Some(outer), Some(outer), Some(inner), RGN_DIFF);
-                            let _ = CombineRgn(Some(rgn), Some(rgn), Some(outer), RGN_OR);
-                            let _ = DeleteObject(outer.into());
-                            let _ = DeleteObject(inner.into());
-                        }
-                        SetWindowRgn(sh.surf.hwnd, Some(rgn), false);
-                    }
-                    b.shade_key = Some(key);
-                }
-                let cv = &sh.surf.cv;
-                unsafe {
-                    cv.dc.BeginDraw();
-                    cv.offset(0.0, 0.0);
-                    cv.clear(C(0.0, 0.0, 0.0, 0.0));
-                }
-                cv.offset(-r.x, -r.y);
-                for (pr, rad) in &shadows {
-                    cv.shadow_outside(*pr, *rad, 4.0 * s, spread, t.shadow);
-                }
-                cv.offset(0.0, 0.0);
-                let drawn = unsafe { cv.dc.EndDraw(None, None) };
-                if drawn.is_err_and(|e| e.code() == windows::Win32::Foundation::D2DERR_RECREATE_TARGET) {
-                    lost = true;
-                }
-                if let Some(sw) = &sh.surf.swap {
-                    lost |= !sw.present();
-                }
-                // under every island: the shadow goes to the top, then each island above it again (only when
-                // a window is new)
-                if restack {
-                    unsafe {
-                        let _ = SetWindowPos(sh.surf.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-                        for isl in &b.isl {
-                            let _ = SetWindowPos(isl.surf.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-                        }
-                    }
-                }
-            }
-        } else if let Some(sh) = b.shade.as_mut() {
-            if sh.rect != R::default() {
-                sh.rect = R::default();
-                b.shade_key = None;
-                unsafe {
-                    let _ = ShowWindow(sh.surf.hwnd, SW_HIDE);
-                }
             }
         }
         // the magnifier window: only with DWM's acrylic, where the apps island's window must be exactly the
@@ -2028,10 +1895,9 @@ impl App {
     }
 
     fn paint_panel(&mut self) {
-        let base_t = bar_theme(&self.m);
+        let t = bar_theme(&self.m);
         let Some(p) = self.panel.as_mut() else { return };
         let has_shadow = p.surf.glass.is_some() && !matches!(p.kind, PanelKind::Tip(_) | PanelKind::Preview(_));
-        let t = Theme { glass_shadow: if has_shadow { base_t.glass_shadow } else { 0.0 }, ..base_t };
         let Some(b) = self.bars.get(p.bar) else { return };
         let s = b.mon.scale();
         let (w, h) = ((b.mon.rect.right - b.mon.rect.left) as f32, (b.mon.rect.bottom - b.mon.rect.top) as f32);
@@ -2184,19 +2050,13 @@ impl App {
         }
         p.hits = hits;
         p.sliders = sliders;
-        // the window follows the panel: when Win11 shaped glass is active, add a transparent shadow margin around
-        // the glass plate (clamped to screen bounds and never overlapping the taskbar strip below)
+        // the window follows the panel: with Win11's shaped glass it has room for the whole shadow around the plate,
+        // as far as the screen goes (it ends before the bar, which is 10 away)
         p.glass_rect = panel_r;
         let want = if has_shadow && panel_r.w > 0.0 {
-            let side = (20.0 * s).ceil();
-            let top_m = (14.0 * s).ceil();
-            let bar_top = (b.origin.1 - p.origin.1) as f32 + b.lay.apps_isl.y.min(b.lay.status_isl.y);
-            let bot_lim = if panel_r.b() <= bar_top + 1.0 { (bar_top - panel_r.b() - 1.0).max(0.0) } else { (h - panel_r.b()).max(0.0) };
-            let bot_m = (24.0 * s).ceil().min(bot_lim);
-            let x0 = (panel_r.x - side).floor().max(0.0);
-            let y0 = (panel_r.y - top_m).floor().max(0.0);
-            let x1 = (panel_r.r() + side).ceil().min(w);
-            let y1 = (panel_r.b() + bot_m).ceil().min(h);
+            let m = (crate::ui::FLOAT_SHADOW * s).floor();
+            let (x0, y0) = ((panel_r.x - m).floor().max(0.0), (panel_r.y - m).floor().max(0.0));
+            let (x1, y1) = ((panel_r.r() + m).ceil().min(w), (panel_r.b() + m).ceil().min(h));
             R::new(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
         } else {
             R::new(panel_r.x.floor(), panel_r.y.floor(), panel_r.w.ceil(), panel_r.h.ceil())
@@ -2373,9 +2233,12 @@ impl App {
         if self.tray_on {
             tray::keep_on_top();
             self.m.tray = tray::icons();
-            self.m.win_badges = tray::badges();
+            self.m.read_badges();
         }
         self.live_icon_age = self.live_icon_age.wrapping_add(1);
+        if self.tray_on && self.live_icon_age % 32 == 0 {
+            tray::overlays_alive();
+        }
         if self.live_icon_age % 2 == 0 && !self.m.windows.is_empty() {
             let hs: Vec<isize> = self.m.windows.iter().map(|w| w.hwnd).collect();
             let _ = self.live_icon_tx.send(hs);
@@ -2394,13 +2257,23 @@ impl App {
         }
     }
 
+    /// The bar is there now: the programs that were running before it tell their state again, the tray icons and what
+    /// stands on their buttons.
+    fn announce(&mut self) {
+        let real = LAUNCH.get().is_some_and(|l| l.0.iter().any(|x| x == "--real-taskbar"));
+        let _ = tray::announce(if real { Mode::Apply } else { Mode::DryRun });
+        let open: Vec<isize> = self.m.windows.iter().map(|w| w.hwnd).collect();
+        let n = tray::buttons_created(&open);
+        taskbar::log(&format!("announced to {n} of {} windows", open.len()));
+    }
+
     /// Pictures of windows that closed go once there are many (a day with hundreds of windows kept them all).
     fn forget_old_icons(&mut self) {
         if self.m.icons.len() < 600 {
             return;
         }
         let open: Vec<String> = self.m.windows.iter().map(|w| w.hwnd.to_string()).collect();
-        // Live keys hold HICONs, not HWNDs. Evicting active icons here caused
+        // Live keys hold the picture's number, not HWNDs. Evicting active icons here caused
         // a periodic switch between the shell and window images.
         let live: std::collections::HashSet<_> = self.m.live_icons.values().copied().collect();
         let gone = |k: &str| {
@@ -5670,7 +5543,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if a.tray_on {
                 tray::keep_on_top();
                 a.m.tray = tray::icons();
-                a.m.win_badges = tray::badges();
+                a.m.read_badges();
             }
             // another set of screens than before the sleep (docked or taken off the dock), or a stick pulled out
             let now = monitors::list();
@@ -5691,7 +5564,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if a.tray_on {
                 tray::keep_on_top();
                 a.m.tray = tray::icons();
-                a.m.win_badges = tray::badges();
+                a.m.read_badges();
             }
             a.check_maximized();
             a.fill_sync();
@@ -5765,7 +5638,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             unsafe {
                 let _ = KillTimer(Some(h), T_ANNOUNCE);
             }
-            let _ = tray::announce(Mode::Apply);
+            with_app(|a| a.announce());
             true
         }
         WM_TIMER if wp.0 == T_DND_HOVER => with_app(|a| {
@@ -6223,7 +6096,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             with_app(|a| {
                 if a.tray_on {
                     a.m.tray = tray::icons();
-                    a.m.win_badges = tray::badges();
+                    a.m.read_badges();
                     for i in 0..a.bars.len() {
                         a.paint_bar(i);
                     }
@@ -6870,6 +6743,7 @@ fn start_tray(real: bool) {
     if let Err(e) = r {
         taskbar::log(&format!("tray host: {e}"));
     }
+    tray::recall(util::data_dir().join("overlays.bin"));
     tray::set_rect_provider(ask_tray_rect);
 }
 
@@ -6925,7 +6799,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     unsafe {
         let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
         crate::fill::register_class();
-        for (name, proc_) in [(BAR_CLASS, bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (PANEL_CLASS, panel_proc), (MAIN_CLASS, bar_proc), (MAG_CLASS, mag_proc), (SHADE_CLASS, mag_proc)] {
+        for (name, proc_) in [(BAR_CLASS, bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (PANEL_CLASS, panel_proc), (MAIN_CLASS, bar_proc), (MAG_CLASS, mag_proc)] {
             let cls = util::wide(name);
             let style = if name == BAR_CLASS || name == PANEL_CLASS { CS_DBLCLKS } else { WNDCLASS_STYLES(0) };
             let wc = WNDCLASSW { style, lpfnWndProc: Some(proc_), hInstance: inst.into(), lpszClassName: PCWSTR(cls.as_ptr()), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() };
@@ -7061,8 +6935,8 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
                 }
                 let mut map = HashMap::new();
                 for hw in hs {
-                    if let Some(hi) = icons::dynamic_window_icon(HWND(hw as *mut _)) {
-                        map.insert(hw, hi);
+                    if let Some(id) = icons::live_icon(HWND(hw as *mut _)) {
+                        map.insert(hw, id);
                     }
                 }
                 if let Ok(mut s) = LIVE_ICON_SLOT.lock() {
@@ -7193,7 +7067,8 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     unsafe {
         SetTimer(Some(main), T_TICK, 1000, None);
         SetTimer(Some(main), T_LANG, 100, None);
-        if need_announce {
+        // (a test bar speaks to windows only on a hidden desktop: there are none of the user's)
+        if need_announce || tray::running() && !rtbcore::testdesk::current_desktop().eq_ignore_ascii_case("Default") {
             SetTimer(Some(main), T_ANNOUNCE, 250, None);
         }
         if let Some(sec) = quit_after {

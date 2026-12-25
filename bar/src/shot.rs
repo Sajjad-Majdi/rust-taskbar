@@ -102,12 +102,15 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     }
     let mut mo = crate::ui::Motion::default();
     let (mut maxed, mut foldk) = (false, None);
+    // what is behind the bar instead of the wallpaper: a picture's path, or a colour as RRGGBB
+    let mut behind = None;
     // the maximized test app: 0 a document editor, 1 a photo viewer (the wallpaper as its picture), 2 a dark editor
     let mut maxapp = 0u8;
     for (k, v) in &o.sets {
         let n: f32 = v.parse().unwrap_or(0.0);
         match k.as_str() {
             "transp" => m.cfg.transp = n as u8,
+            "behind" => behind = Some(v.clone()),
             // one more bar pin by its path (a folder shows its name under it)
             "pinpath" => m.cfg.pins.insert(1.min(m.cfg.pins.len()), format!("{PATH_PIN}{v}")),
             "strength" => m.cfg.strength = n as u8,
@@ -170,6 +173,9 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         }
     }
     m.cfg.blur = m.cfg.transp > 0;
+    if m.win_badges.is_empty() {
+        m.read_badges();
+    }
     // the left island turned off is away for good
     if m.cfg.left >= 2 {
         mo.fold[LEFT] = 0.0;
@@ -187,13 +193,15 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     let cv = Canvas::new(&dev).map_err(|e| e.message())?;
     // 1. the backdrop: wallpaper (or a calm gradient) at screen size
     let back = Offscreen::new(&cv, w, h).map_err(|e| e.message())?;
-    let wall = settings::wallpapers().into_iter().map(|(_, p)| p).find(|p| std::path::Path::new(p).is_file());
+    let plain = behind.as_deref().filter(|v| v.len() == 6).and_then(|v| u32::from_str_radix(v, 16).ok());
+    let wall = behind.filter(|_| plain.is_none()).or_else(|| settings::wallpapers().into_iter().map(|(_, p)| p).find(|p| std::path::Path::new(p).is_file())).filter(|_| plain.is_none());
     let pic = wall.as_deref().and_then(|p| load_picture(&cv, p, w.max(1920)));
     unsafe {
         cv.dc.BeginDraw();
         cv.clear(if t.dark { C::hex(0x0C1117) } else { C::hex(0xD9E1EA) });
         match &pic {
             Some(b) => cv.bitmap_cover(b, R::new(0.0, 0.0, w as f32, h as f32)),
+            None if plain.is_some() => cv.clear(C::hex(plain.unwrap_or(0))),
             None => cv.fill_round_vgrad(R::new(0.0, 0.0, w as f32, h as f32), 0.0, C::hex(0x3A6EA5), C::hex(0x13233A), 1.0),
         }
         cv.dc.EndDraw(None, None).map_err(|e| e.message())?;

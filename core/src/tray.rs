@@ -157,6 +157,105 @@ impl TrayIcon {
     }
 }
 
+/// Where the overlay icons are kept for the next bar (`recall`).
+static KEEP: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+/// The next bar trusts them only when it starts this soon after the last sign of life of this one.
+const KEEP_S: u64 = 90;
+
+fn keep_path() -> Option<std::path::PathBuf> {
+    KEEP.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The process of a window and when it was started (a window number can come back in another program).
+fn owner_of(hw: isize) -> Option<(u32, u64)> {
+    use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(HWND(hw as *mut _), Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut a, mut b, mut c, mut d) = Default::default();
+        let ok = GetProcessTimes(p, &mut a, &mut b, &mut c, &mut d).is_ok();
+        let _ = CloseHandle(p);
+        ok.then_some((pid, (a.dwHighDateTime as u64) << 32 | a.dwLowDateTime as u64))
+    }
+}
+
+/// Windows never tells anybody which overlay icon a window has: a bar that starts later (after an update, a crash, a
+/// restart) could not know it until the program sets it again. So they are kept in a file.
+fn save_overlays() {
+    let Some(path) = keep_path() else { return };
+    let all: Vec<(isize, Arc<crate::icons::Image>)> = host().as_ref().map(|h| h.badges.values().filter_map(|b| Some((b.hwnd, b.overlay_rgba.clone()?))).collect()).unwrap_or_default();
+    let mut out = b"RTBO1".to_vec();
+    for (hw, img) in all {
+        let Some((pid, born)) = owner_of(hw) else { continue };
+        out.extend((hw as i64).to_le_bytes());
+        out.extend(pid.to_le_bytes());
+        out.extend(born.to_le_bytes());
+        out.extend(img.w.to_le_bytes());
+        out.extend(img.h.to_le_bytes());
+        out.extend(&img.px);
+    }
+    if let Err(e) = write_atomic(&path, &out) {
+        crate::taskbar::log(&format!("overlay icons: {e}"));
+    }
+}
+
+/// Still here: what is in the file is true at this moment.
+pub fn overlays_alive() {
+    if let Some(f) = keep_path().and_then(|p| std::fs::OpenOptions::new().write(true).open(p).ok()) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// The overlay icons the last bar knew, when it ended just now; from here on they are kept in `path`.
+pub fn recall(path: std::path::PathBuf) {
+    let fresh = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() < KEEP_S);
+    let old = if fresh { std::fs::read(&path).map(|d| read_overlays(&d)).unwrap_or_default() } else { vec![] };
+    *KEEP.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    let old: Vec<_> = old.into_iter().filter(|x| owner_of(x.0) == Some((x.1, x.2))).collect();
+    let n = old.len();
+    if let Some(h) = host().as_mut() {
+        for (hw, _, _, img) in old {
+            // (what a program has said to this bar is newer)
+            h.badges.entry(hw).or_insert_with(|| WinBadge { hwnd: hw, overlay_rgba: Some(Arc::new(img)), overlay_rev: OVERLAY_REV.fetch_add(1, Ordering::Relaxed), ..Default::default() });
+        }
+    }
+    save_overlays();
+    if n > 0 {
+        crate::taskbar::log(&format!("overlay icons: {n} known from the bar before"));
+        notify_host_change();
+    }
+}
+
+fn read_overlays(d: &[u8]) -> Vec<(isize, u32, u64, crate::icons::Image)> {
+    let mut out = vec![];
+    let Some(mut d) = d.strip_prefix(b"RTBO1") else { return out };
+    while d.len() >= 28 {
+        let n = |a: usize, b: usize| d[a..b].iter().rev().fold(0u64, |v, x| v << 8 | *x as u64);
+        let (hw, pid, born, w, h) = (n(0, 8) as isize, n(8, 12) as u32, n(12, 20), n(20, 24) as u32, n(24, 28) as u32);
+        let len = w as usize * h as usize * 4;
+        if w == 0 || w > 512 || h == 0 || h > 512 || d.len() < 28 + len {
+            break;
+        }
+        out.push((hw, pid, born, crate::icons::Image { w, h, px: d[28..28 + len].to_vec() }));
+        d = &d[28 + len..];
+    }
+    out
+}
+
+/// "TaskbarButtonCreated" to each of these windows: the taskbar says it when a window's button is there, and programs
+/// that show their state on it (overlay icon, progress, buttons) say it again then. For windows that were open before
+/// this bar; a new window hears it from Windows. Returns how many got it.
+pub fn buttons_created(windows: &[isize]) -> usize {
+    let m = unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarButtonCreated")) };
+    windows.iter().filter(|h| unsafe { PostMessageW(Some(HWND(**h as *mut _)), m, WPARAM(0), LPARAM(0)) }.is_ok()).count()
+}
+
+static OVERLAY_REV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 type RectProvider = Arc<dyn Fn(isize, u32, Option<GUID>) -> Option<(i32, i32, i32, i32)> + Send + Sync>;
 
 struct Host {
@@ -460,8 +559,7 @@ fn apply_taskband(m: u32, wp: WPARAM, lp: LPARAM) -> bool {
                     entry.overlay_ref = Some(Arc::new(OwnedIcon(copied)));
                     entry.overlay_rgba = crate::icons::native_icon(HICON(copied as *mut _), 32).map(Arc::new);
                 }
-                static OREV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-                entry.overlay_rev = OREV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                entry.overlay_rev = OVERLAY_REV.fetch_add(1, Ordering::Relaxed);
                 true
             }
             _ => false,
@@ -521,6 +619,9 @@ unsafe extern "system" fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             if changed {
                 notify_host_change();
+                if m == WM_TB_OVERLAY_ICON {
+                    save_overlays();
+                }
             }
             return LRESULT(0);
         }
@@ -700,6 +801,7 @@ pub fn stop() {
 }
 
 fn stop_here() {
+    overlays_alive();
     HOST_HWND.store(0, Ordering::SeqCst);
     let Some(h) = host().as_ref().map(|x| HWND(x.hwnd as *mut _)) else { return };
     unsafe {
@@ -722,7 +824,7 @@ pub fn badges() -> std::collections::HashMap<isize, WinBadge> {
     let Some(h) = b.as_mut() else { return std::collections::HashMap::new() };
     h.badges.retain(|&hw, wb| {
         let alive = unsafe { IsWindow(Some(HWND(hw as *mut _))).as_bool() };
-        let empty = wb.progress_state == TBPF_NOPROGRESS && wb.overlay_icon == 0;
+        let empty = wb.progress_state == TBPF_NOPROGRESS && wb.overlay_icon == 0 && wb.overlay_rgba.is_none();
         alive && !empty
     });
     h.badges.clone()
@@ -836,6 +938,24 @@ mod tests {
         bad[0] = 0;
         assert!(parse(&bad).is_none());
         assert!(parse(&bytes[..10]).is_none());
+    }
+    #[test]
+    fn overlay_file() {
+        let img = |v: u8| crate::icons::Image { w: 2, h: 1, px: vec![v; 8] };
+        let mut d = b"RTBO1".to_vec();
+        for (hw, pid, born, i) in [(0x1_0000_0002i64, 7u32, 9u64, img(1)), (3, 8, u64::MAX, img(2))] {
+            d.extend(hw.to_le_bytes());
+            d.extend(pid.to_le_bytes());
+            d.extend(born.to_le_bytes());
+            d.extend(i.w.to_le_bytes());
+            d.extend(i.h.to_le_bytes());
+            d.extend(i.px);
+        }
+        let v = read_overlays(&d);
+        assert_eq!(v.iter().map(|x| (x.0, x.1, x.2, x.3.px[0])).collect::<Vec<_>>(), [(0x1_0000_0002, 7, 9, 1), (3, 8, u64::MAX, 2)]);
+        // half a file gives what is whole in it; another file nothing
+        assert_eq!(read_overlays(&d[..d.len() - 1]).len(), 1);
+        assert!(read_overlays(b"RTB").is_empty() && read_overlays(&d[1..]).is_empty());
     }
     #[test]
     fn itaskbarlist3_progress_and_overlay_captured() {

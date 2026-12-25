@@ -173,8 +173,8 @@ impl App {
         let b = self.bars.get(i)?;
         let (ox, oy) = b.origin;
         let on = |r: R| RECT { left: ox + r.x.round() as i32, top: oy + r.y.round() as i32, right: ox + r.r().round() as i32, bottom: oy + r.b().round() as i32 };
+        // it stands over the middle of the whole island, not over the Start button in it
         let isl = on(b.lay.rest[APPS]);
-        let start = b.lay.rest_hit(Hit::Start).map(on).unwrap_or(isl);
         let mon = b.mon.rect;
         let mut work = mon;
         match b.lay.edge[APPS] {
@@ -183,7 +183,7 @@ impl App {
             Edge::Left => work.left = isl.right,
             Edge::Right => work.right = isl.left,
         }
-        Some(Place { mon, work, scale: b.mon.scale(), start })
+        Some(Place { mon, work, scale: b.mon.scale(), start: isl })
     }
 
     /// The tile of an app on the bar the menu is (or was) open on.

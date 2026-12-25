@@ -3,7 +3,7 @@
 use crate::gfx::*;
 use crate::model::*;
 use crate::theme::Theme;
-use crate::ui::{Hit, IconCache, draw_dock_progress, draw_overlay_badge, glass, pop_place, to_wall, wall_mark};
+use crate::ui::{Hit, IconCache, draw_dock_progress, draw_overlay_badge, float_glass, pop_place, to_wall, wall_mark};
 
 /// Minimum readable tile size at 100% DPI (never shrinks below this while dock items are shown).
 pub const MIN_TILE: f32 = 34.0;
@@ -255,7 +255,7 @@ pub fn draw_dock_overflow(
     let (px, py) = pop_place(anchor, pw, ph, sw, sh, 10.0 * s, m.pop_edge, false, s);
     let (px, py) = to_wall(px, py, pw, ph, m.pop_isl, sw, sh, m.pop_edge, s);
     let panel = R::new(px, py, pw, ph).snap();
-    glass(cv, t, panel, 14.0 * s, s, None, true, m.cfg.blur);
+    float_glass(cv, t, panel, 14.0 * s, s, None, m.cfg.blur);
 
     let max_scroll = ((total_rows as f32 * cell) - body_h).max(0.0);
     m.ovf_scroll = m.ovf_scroll.clamp(0.0, max_scroll);
@@ -301,7 +301,6 @@ pub fn draw_dock_overflow(
             .or_else(|| if live_key != d.icon { icons.get(cv, m, &d.icon, icon_px) } else { None });
         match bmp {
             Some(b) => {
-                cv.bitmap_shadow(&b, ir, 1.4 * s, 1.3 * s, if t.dark { 0.50 } else { 0.28 });
                 cv.bitmap(&b, ir, 1.0);
             }
             None => {

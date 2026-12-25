@@ -32,7 +32,7 @@ pub struct Place {
     pub work: RECT,
     /// 1.0 = 96 dpi
     pub scale: f32,
-    /// the Start button
+    /// the island with the Start button: the menu stands over its middle
     pub start: RECT,
 }
 

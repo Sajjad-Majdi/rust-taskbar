@@ -23,7 +23,6 @@ use std::rc::Rc;
 use std::time::Instant;
 use windows::Foundation::{Size, TimeSpan};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
-use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionDrawingSurface, CompositionGraphicsDevice, CompositionNineGridBrush, CompositionObject, CompositionPropertySet, CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual,
     CubicBezierEasingFunction, RectangleClip, SpriteVisual, Visual,
@@ -32,7 +31,7 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, 
 use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
-use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop, ICompositorInterop};
+use windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorInterop};
 use windows::core::{Error, HSTRING, Interface, Result, h};
 use windows_numerics::{Vector2, Vector3};
 
@@ -380,7 +379,7 @@ enum Who {
     Act(usize),
 }
 
-/// An island's shape for this moment and all moments of its motion: glass, blur and shadow follow it.
+/// An island's shape for this moment and all moments of its motion: glass and blur follow it.
 struct Shape {
     who: Who,
     /// the plate at rest (or, in the language pop, now) and its corners
@@ -443,20 +442,6 @@ struct Tile {
     labeled: Option<Piece>,
 }
 
-struct ShadeStage {
-    target: DesktopWindowTarget,
-    base: Node,
-    base_c: ContainerVisual,
-    parts: Vec<(Who, Node, Piece)>,
-}
-
-impl Drop for ShadeStage {
-    fn drop(&mut self) {
-        let _ = self.target.SetRoot(None);
-        let _ = self.target.Close();
-    }
-}
-
 /// A command the compositor was given: the target, and when the bar decided it.
 #[derive(Clone, Copy, PartialEq)]
 struct Go(f32, Instant);
@@ -464,7 +449,6 @@ struct Go(f32, Instant);
 pub(super) struct Stage {
     l: Links,
     win: Vec<Win>,
-    shade: Option<ShadeStage>,
     tiles: Vec<Tile>,
     hover: Option<(Piece, bool)>,
     px: f32,
@@ -477,7 +461,6 @@ pub(super) struct Stage {
     end: Instant,
     /// something runs or has just run: the bar's layout is asked again for each pointer message
     loose: bool,
-    shade_key: Option<(R, Vec<(R, bool)>, bool)>,
 }
 
 impl Win {
@@ -639,7 +622,6 @@ impl Stage {
         Ok(Stage {
             l: Links { g, e, grow, total },
             win: vec![],
-            shade: None,
             tiles: vec![],
             hover: None,
             px: b.mag_x,
@@ -649,7 +631,6 @@ impl Stage {
             total: Default::default(),
             end: now,
             loose: false,
-            shade_key: None,
         })
     }
 
@@ -801,8 +782,7 @@ impl App {
         if b.stage.take().is_none() && !broken {
             return;
         }
-        b.shade_key = None;
-        for w in b.shade.take().into_iter().chain(b.isl.drain(..)) {
+        for w in b.isl.drain(..) {
             dnd::revoke(w.surf.hwnd);
             destroy_surface(w.surf);
         }
@@ -811,8 +791,6 @@ impl App {
     fn stage_sync(&mut self, i: usize, lay: &BarLayout) -> Result<()> {
         let now = Instant::now();
         let t = bar_theme(&self.m);
-        // a live window draws its glass only: the shade window draws the islands' shadows
-        let tg = Theme { glass_shadow: 0.0, ..t };
         self.m.hover_glide = None;
         self.m.page_on = page_on(self.panel.as_ref(), self.menu_on, i);
         let App { bars, m, meas, dev, .. } = self;
@@ -901,7 +879,6 @@ impl App {
 
         // ---- the windows: one per island. Only a new one changes the stacking order
         let show = if b.hidden_for_fullscreen { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
-        let mut restack = false;
         let fail = |what: &str| Error::new(windows::Win32::Foundation::E_FAIL, what);
         for (n, sh) in shapes.iter().enumerate() {
             match (n..st.win.len()).find(|&j| st.win[j].who == sh.who) {
@@ -931,7 +908,6 @@ impl App {
                     dnd::register(hwnd);
                     b.isl.insert(n, Island { surf, rect: R::default(), rgn: None });
                     st.win.insert(n, win);
-                    restack = true;
                 }
             }
         }
@@ -983,7 +959,7 @@ impl App {
         let mut glide = b.glide.take().is_some();
         let hover = b.hover;
         let dock = &b.dock;
-        let mut pt = Paint { t: &tg, m, dock, s };
+        let mut pt = Paint { t: &t, m, dock, s };
         for (n, sh) in shapes.iter().enumerate() {
             let isl = &mut b.isl[n];
             let (cv, icons) = (&isl.surf.cv, &mut isl.surf.icons);
@@ -1111,9 +1087,6 @@ impl App {
             }
         }
 
-        // ---- the shadows
-        let hidden = b.hidden_for_fullscreen;
-        self.stage_shade(i, &mut st, &shapes, &out, &t, s, mag_live, hidden, restack)?;
         let _ = st.l.g.comp.RequestCommitAsync();
         // everything at rest from `end` on: once more then, for the regions and the layout
         let left = st.end.saturating_duration_since(now).as_millis() as u32;
@@ -1126,123 +1099,6 @@ impl App {
             }
         }
         self.bars[i].stage = Some(st);
-        Ok(())
-    }
-
-    /// The islands' shadows, in one window below them all: a picture per island that follows its shape.
-    #[allow(clippy::too_many_arguments)]
-    fn stage_shade(&mut self, i: usize, st: &mut Stage, shapes: &[Shape], out: &BarLayout, t: &Theme, s: f32, mag_live: bool, hidden: bool, mut restack: bool) -> Result<()> {
-        let dev = self.dev;
-        let b = &mut self.bars[i];
-        if hidden || shapes.iter().all(|x| x.away) {
-            if let Some(sh) = b.shade.as_mut().filter(|x| x.rect != R::default()) {
-                sh.rect = R::default();
-                st.shade_key = None;
-                unsafe {
-                    let _ = ShowWindow(sh.surf.hwnd, SW_HIDE);
-                }
-            }
-            return Ok(());
-        }
-        if b.shade.is_none() || st.shade.is_none() {
-            let fail = || Error::new(windows::Win32::Foundation::E_FAIL, "no shadow window");
-            let hwnd = create_window(SHADE_CLASS, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, 0, 0, 1, 1).ok_or_else(fail)?;
-            let Ok(cv) = Canvas::new(dev) else {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-                return Err(fail());
-            };
-            // (kept by the bar from here on: an error below lets go of it with the rest)
-            b.shade = Some(Island { surf: Surface { hwnd, cv, swap: None, icons: IconCache(HashMap::new()), glass: None }, rect: R::default(), rgn: None });
-            let base = st.l.g.comp.CreateContainerVisual()?;
-            let target = unsafe { st.l.g.comp.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)? };
-            target.SetRoot(&base)?;
-            st.shade = Some(ShadeStage { target, base: Node::new(&base)?, base_c: base, parts: vec![] });
-            restack = true;
-        }
-        let (Some(sh), Some(sg)) = (b.shade.as_mut(), st.shade.as_mut()) else { return Ok(()) };
-        // its place: around the island windows, so it stays put whatever moves inside them
-        let mg = (28.0 * s).ceil();
-        let around = b.isl.iter().fold(R::default(), |a, w| both(a, w.rect));
-        // (it ends at the screen's sides and bottom; above, the full bar's shadow goes on past the bar's strip)
-        let a = around.inset(-mg, -mg);
-        let r = outer(R { y: a.y, h: a.b().min(out.bounds.1) - a.y, ..out.on_screen(a) });
-        if r != sh.rect {
-            // shown again after a full-screen app: back under the islands
-            restack |= sh.rect == R::default();
-            sh.rect = r;
-            unsafe {
-                let _ = SetWindowPos(sh.surf.hwnd, None, b.origin.0 + r.x as i32, b.origin.1 + r.y as i32, r.w as i32, r.h as i32, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
-            }
-        }
-        sg.base.at(&st.l, -r.x, -r.y)?;
-        let spread = 24.0 * s;
-        // it covers only rings around the islands: everything else on the screen stays clickable. While an island
-        // slides it covers the island's way; while the magnifier works, as far as the island can grow. It changes
-        // when a motion starts and ends, never in between
-        let apps_at = shapes.iter().filter(|x| !x.away).position(|x| x.who == Who::Isl(APPS));
-        let rings: Vec<(R, bool)> = shapes.iter().filter(|x| !x.away).map(|x| x.way.map(|w| (outer(w), true)).unwrap_or((outer(out.on_screen(x.rests)), false))).collect();
-        let key = (r, rings, mag_live);
-        if st.shade_key.as_ref() != Some(&key) {
-            unsafe {
-                let rgn = CreateRectRgn(0, 0, 0, 0);
-                for (n, (ir, way)) in key.1.iter().enumerate() {
-                    let o = R::new(ir.x - r.x, ir.y - r.y, ir.w, ir.h);
-                    let rad = (RAD * s).min(o.h / 2.0) as i32 * 2;
-                    // the magnified apps island lengthens (by its whole growth either way near a screen end)
-                    let grow = if key.2 && Some(n) == apps_at { 2.0 * mag_reach(out.tile) } else { 0.0 };
-                    let (gx, gy) = if out.edge[APPS].vertical() && Some(n) == apps_at { (0.0, grow) } else { (grow, 0.0) };
-                    let ring = CreateRoundRectRgn((o.x - gx - spread) as i32, (o.y - gy - spread * 0.5) as i32, (o.r() + gx + spread) as i32, (o.b() + gy + spread * 1.45) as i32, rad + spread as i32, rad + spread as i32);
-                    if !way {
-                        let inner = CreateRoundRectRgn(o.x as i32 + 1, o.y as i32 + 1, o.r() as i32, o.b() as i32, rad, rad);
-                        let _ = CombineRgn(Some(ring), Some(ring), Some(inner), RGN_DIFF);
-                        let _ = DeleteObject(inner.into());
-                    }
-                    let _ = CombineRgn(Some(rgn), Some(rgn), Some(ring), RGN_OR);
-                    let _ = DeleteObject(ring.into());
-                }
-                if SetWindowRgn(sh.surf.hwnd, Some(rgn), false) == 0 {
-                    let _ = DeleteObject(rgn.into());
-                }
-            }
-            st.shade_key = Some(key);
-        }
-        for (_, _, p) in sg.parts.extract_if(.., |p| shapes.iter().all(|x| x.who != p.0)) {
-            // (its own container goes with it)
-            if let Ok(c) = p.sprite.Parent() {
-                sg.base_c.Children()?.Remove(&c)?;
-            }
-        }
-        for x in shapes {
-            let at = match sg.parts.iter().position(|p| p.0 == x.who) {
-                Some(a) => a,
-                None => {
-                    let c = st.l.g.comp.CreateContainerVisual()?;
-                    let p = Piece::new(&st.l)?;
-                    c.Children()?.InsertAtTop(&p.sprite)?;
-                    sg.base_c.Children()?.InsertAtTop(&c)?;
-                    sg.parts.push((x.who, Node::new(&c)?, p));
-                    sg.parts.len() - 1
-                }
-            };
-            let (_, body, p) = &mut sg.parts[at];
-            body.place(&st.l, &x.slide.0, &x.slide.1)?;
-            let down = matches!(x.who, Who::Isl(k) if out.edge[k].vertical());
-            let alpha = t.shadow;
-            paint_plate(&st.l, p, &sh.surf.cv, x.r, mg, x.rad + spread, down, x.grows.then_some("t.x"), &mut |cv, r| cv.shadow_outside(r, x.rad, 4.0 * s, spread, alpha))?;
-            let g0 = outer(x.r.inset(-mg, -mg));
-            let (px, py) = xy(g0.x, g0.y, if x.grows { "t.b" } else { "" }, down);
-            p.n.place(&st.l, &px, &py)?;
-        }
-        // under every island: the shadow goes to the top, then each island above it again (only when a window is new)
-        if restack {
-            unsafe {
-                for w in std::iter::once(sh.surf.hwnd).chain(b.isl.iter().map(|x| x.surf.hwnd)) {
-                    let _ = SetWindowPos(w, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1419,7 +1275,7 @@ fn sync_apps(l: &Links, win: &mut Win, tiles: &mut Vec<Tile>, plate: &mut Option
             let (x, y) = xy(pr.x - o.0, pr.y - o.1, &half, down);
             p.n.place(l, &x, &y)?;
         }
-        // the icon with its shadow: its own 1:1 picture, and the sharp big one the magnifier shows smaller
+        // the icon: its own 1:1 picture, and the sharp big one the magnifier shows smaller
         let rest = icon_rect(*r, edge, icon_px, s);
         let ir = if d.folder { folder_icon(rest, s) } else { rest };
         // grown by less than half a pixel it is still the small one
@@ -1601,7 +1457,7 @@ mod tests {
         assert!(paint(340.0, "b", red));
         assert!(paint(340.0, "b", blue));
         // every kind of formula, and the way back to a plain place
-        let mut st = Stage { l, win: vec![], shade: None, tiles: vec![], hover: None, px: 0.0, k: Go(0.0, Instant::now()), f: [Go(1.0, Instant::now()); 3], grow: vec![], total: Default::default(), end: Instant::now(), loose: false, shade_key: None };
+        let mut st = Stage { l, win: vec![], tiles: vec![], hover: None, px: 0.0, k: Go(0.0, Instant::now()), f: [Go(1.0, Instant::now()); 3], grow: vec![], total: Default::default(), end: Instant::now(), loose: false };
         let tile = |n: usize| (R::new(100.0 + 44.0 * n as f32, 5.0, 44.0, 44.0), Hit::Dock(n));
         let mut lay = BarLayout { hits: (0..5).map(tile).collect(), tile: 44.0, ..Default::default() };
         lay.rest[APPS] = R::new(50.0, 0.0, 300.0, 54.0);

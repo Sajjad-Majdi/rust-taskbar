@@ -6,7 +6,7 @@
 use crate::gfx::*;
 use crate::model::*;
 use crate::theme::Theme;
-use crate::ui::{ACCENTS, Hit, g, glass, switch_fx};
+use crate::ui::{ACCENTS, Hit, g, float_glass, switch_fx};
 use windows::Win32::Graphics::Direct2D::ID2D1Image;
 
 /// The sections, top to bottom: icon, name.
@@ -173,7 +173,7 @@ pub fn draw_settings(cv: &Canvas, t: &Theme, m: &mut Model, w: f32, h: f32, s: f
     let ph = (WIN_H * s).min(h - 16.0 * s).round();
     // a little above the middle: the bar stays in sight under it and shows every change live
     let panel = R::new(((w - pw) / 2.0).round(), ((h - ph) / 2.0 - 30.0 * s).max(8.0 * s).round(), pw, ph);
-    glass(cv, t, panel, 24.0 * s, s, backdrop, true, m.cfg.blur);
+    float_glass(cv, t, panel, 24.0 * s, s, backdrop, m.cfg.blur);
     let sec = m.set_sec.min(SECTIONS.len() as u8 - 1);
     let mut hits: Vec<(R, Hit)> = vec![];
     let mut sliders = vec![R::default(); 4];
