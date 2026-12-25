@@ -23,6 +23,10 @@ pub const ACT_TRAY_FOCUS: usize = 103;
 pub const ACT_CALENDAR: usize = 104;
 pub const ACT_WINX: usize = 105;
 
+/// Marks every key the bar itself sends ("RTBD" in ASCII, in dwExtraInfo): the hook leaves those alone. Keys other
+/// programs send (on-screen keyboard, remote desktop, key remapper) count like real ones.
+pub const OWN_TAG: usize = 0x5254_4244;
+
 #[derive(Default, Debug)]
 pub struct WinKey {
     down: bool,
@@ -42,22 +46,21 @@ pub enum Decision {
 }
 
 impl WinKey {
-    /// One key event (virtual key, down?, injected?).
-    pub fn feed(&mut self, vk: u32, down: bool, injected: bool) -> Decision {
+    /// One key event (virtual key, down?, sent by the bar itself?).
+    pub fn feed(&mut self, vk: u32, down: bool, own: bool) -> Decision {
         let t = self.last;
-        self.feed_at(vk, down, injected, t)
+        self.feed_at(vk, down, own, t)
     }
 
     /// One key event at time `t` (ms, the hook's own clock). A Win key-down more than a second after the last one
     /// is a new press even when no key-up was seen (Win+L goes to the lock screen and the release is lost; the
     /// next tap used to pass through and open Windows' own Start).
-    pub fn feed_at(&mut self, vk: u32, down: bool, injected: bool, t: u32) -> Decision {
+    pub fn feed_at(&mut self, vk: u32, down: bool, own: bool, t: u32) -> Decision {
         let is_win = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
-        if injected {
-            // another program's hook ate the real key of a Win combo and sent its own key instead (Rust File
-            // Explorer's Win+E helper swallows E and sends 0xE8; Sajjad 2026-11-29: Win+E opened our Start). Any
-            // key sent while Win is held makes it a combo. Our own mask key is only sent after Win is let go, or
-            // when the press is already a combo, so it never counts wrongly. A sent Win key itself changes nothing.
+        if own {
+            // Our own mask key is only sent after Win is let go, or when the press is already a combo, so it never
+            // counts wrongly; our own Win key changes nothing. (Another program's sent keys come through below: a
+            // helper that swallows E of Win+E and sends 0xE8 still makes it a combo.)
             if !is_win && down && self.down {
                 self.other = true;
             }
@@ -120,7 +123,7 @@ pub fn classify_win_combo(vk: u32, mods: usize) -> Option<(usize, usize)> {
 }
 
 fn mask_start() {
-    let key = |flags: KEYBD_EVENT_FLAGS| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+    let key = |flags: KEYBD_EVENT_FLAGS| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: OWN_TAG } } };
     let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
     unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
 }
@@ -160,11 +163,11 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
         let m = wp.0 as u32;
         let down = m == WM_KEYDOWN || m == WM_SYSKEYDOWN;
-        let injected = k.flags.0 & LLKHF_INJECTED.0 != 0;
+        let own = k.flags.0 & LLKHF_INJECTED.0 != 0 && k.dwExtraInfo == OWN_TAG;
         let vki = (k.vkCode as usize) & 0xFF;
 
         // Swallow repeat key-downs and the matching key-up for any key we ate (never leak orphan WM_KEYUP).
-        if !injected && k.vkCode < 256 && EATEN[vki].load(Ordering::SeqCst) {
+        if !own && k.vkCode < 256 && EATEN[vki].load(Ordering::SeqCst) {
             if !down {
                 EATEN[vki].store(false, Ordering::SeqCst);
             }
@@ -172,7 +175,7 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
 
         // Ctrl+F with the desktop in front: our search (100); in any app Ctrl+F stays the app's
-        if k.vkCode == 0x46 && !injected && down && desktop_in_front() {
+        if k.vkCode == 0x46 && !own && down && desktop_in_front() {
             let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 };
             let other = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 || GetAsyncKeyState(VK_MENU.0 as i32) < 0 || GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 };
             if ctrl && !other {
@@ -185,7 +188,7 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
 
-        if down && !injected && k.vkCode < 256 {
+        if down && !own && k.vkCode < 256 {
             let win_down = STATE.lock().map(|s| s.down).unwrap_or(false)
                 && unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 };
             if win_down {
@@ -215,7 +218,7 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
             }
         }
-        let d = STATE.lock().map(|mut s| s.feed_at(k.vkCode, down, injected, k.time)).unwrap_or(Decision::Pass);
+        let d = STATE.lock().map(|mut s| s.feed_at(k.vkCode, down, own, k.time)).unwrap_or(Decision::Pass);
         if d == Decision::OpenLauncher {
             mask_start();
             let h = HWND(TARGET.load(Ordering::SeqCst) as *mut _);

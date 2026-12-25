@@ -6,7 +6,7 @@ use rtbcore::winlist::WinInfo;
 use rtbcore::*;
 use crate::gfx::R;
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A VPN app connecting or disconnecting now (its own command line runs on a worker): (its tile name, connecting
 /// (true) or disconnecting, since when). One switch at a time.
@@ -189,7 +189,23 @@ impl Config {
             }
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
+        keep_unread(&path);
         (Config::default(), false)
+    }
+
+    /// While saving is held (see `keep_unread`): the settings, once their file can be opened again. No waiting.
+    pub fn read_held() -> Option<Config> {
+        let path = cfg_path();
+        if !SAVE_HELD.load(std::sync::atomic::Ordering::SeqCst) || std::fs::read(&path).is_err() {
+            return None;
+        }
+        let v = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(|v| v.is_object());
+        if v.is_none() {
+            // it opens now but is damaged: kept aside, and saving goes on
+            let _ = std::fs::copy(&path, path.with_extension("json.damaged"));
+        }
+        SAVE_HELD.store(false, std::sync::atomic::Ordering::SeqCst);
+        v.map(|v| Config::from_json(&v))
     }
 
     /// The settings in a bar.json (older files too: what they lack keeps its default).
@@ -279,6 +295,10 @@ impl Config {
     }
 
     pub fn save(&self) {
+        if SAVE_HELD.load(std::sync::atomic::Ordering::SeqCst) {
+            rtbcore::taskbar::log("settings not saved: the file there could not be opened yet");
+            return;
+        }
         let data = serde_json::to_string_pretty(&self.to_json()).unwrap_or_default();
         let path = cfg_path();
         if ASYNC_SAVE.load(std::sync::atomic::Ordering::SeqCst) {
@@ -362,6 +382,28 @@ impl Config {
             v["island_places"] = json!(self.isl_pos.map(|p| p.map(|(e, at)| json!({"edge": e.name(), "at": at})).unwrap_or(Value::Null)));
         }
         v
+    }
+}
+
+/// The settings file is there but could not be opened: nothing is written over it.
+static SAVE_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Neither the settings file nor its copy gave settings. One that cannot be opened (another program holds it) is
+/// never written over: saving waits until it opens. A damaged one is copied aside before the defaults replace it.
+fn keep_unread(path: &std::path::Path) {
+    for (p, aside) in [(path.to_path_buf(), "json.damaged"), (path.with_extension("json.bak"), "bak.damaged")] {
+        if !p.exists() {
+            continue;
+        }
+        match std::fs::read(&p) {
+            Ok(_) => {
+                let _ = std::fs::copy(&p, path.with_extension(aside));
+            }
+            Err(e) => {
+                rtbcore::taskbar::log(&format!("settings cannot be opened ({}): {e}; not saving until it can", p.display()));
+                SAVE_HELD.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
     }
 }
 
@@ -617,22 +659,69 @@ pub struct DockMenuInfo {
 }
 
 /// Whether a path is a folder, asked of the disk once per path (the bar is laid out every frame).
+/// The disk is asked on a worker (an unreachable network share answers after many seconds); until then: no.
 pub fn is_folder(path: &str) -> bool {
-    thread_local! {
-        static SEEN: std::cell::RefCell<HashMap<String, (bool, std::time::Instant)>> = std::cell::RefCell::new(HashMap::new());
-    }
-    SEEN.with(|c| {
-        let mut c = c.borrow_mut();
-        match c.get(path) {
+    // (path, is a folder, being asked now, when last asked)
+    static SEEN: std::sync::Mutex<Vec<(String, bool, bool, std::time::Instant)>> = std::sync::Mutex::new(vec![]);
+    let Ok(mut g) = SEEN.lock() else { return false };
+    match g.iter_mut().find(|x| x.0 == path) {
+        Some(x) => {
             // a folder stays a folder; "not a folder" is asked again after 30 s (a drive or share not ready yet)
-            Some((yes, t)) if *yes || t.elapsed().as_secs() < 30 => *yes,
-            _ => {
-                let yes = std::path::Path::new(path).is_dir();
-                c.insert(path.to_string(), (yes, std::time::Instant::now()));
-                yes
+            if x.1 || x.2 || x.3.elapsed().as_secs() < 30 {
+                return x.1;
+            }
+            x.2 = true;
+        }
+        None => g.push((path.to_string(), false, true, std::time::Instant::now())),
+    }
+    let p = path.to_string();
+    std::thread::spawn(move || {
+        let yes = std::path::Path::new(&p).is_dir();
+        if let Ok(mut g) = SEEN.lock() {
+            if let Some(x) = g.iter_mut().find(|x| x.0 == p) {
+                (x.1, x.2, x.3) = (yes, false, std::time::Instant::now());
             }
         }
-    })
+        if yes {
+            crate::live::ask_repaint();
+        }
+    });
+    false
+}
+
+/// How far (at 100 %) a carried pin must be from its island before letting go unpins it (Sajjad's pins "got
+/// deleted": a click that slid a little was enough).
+pub const PULL_AWAY: f32 = 96.0;
+
+/// Was the pointer at (x, y) clearly away from the island `isl` (more than `d` from its nearest point)?
+pub fn pulled_away(isl: R, x: f32, y: f32, d: f32) -> bool {
+    let dx = (isl.x - x).max(x - (isl.x + isl.w)).max(0.0);
+    let dy = (isl.y - y).max(y - (isl.y + isl.h)).max(0.0);
+    dx.hypot(dy) > d
+}
+
+/// What "Run as administrator" starts for the button with this id: a listed app's program, or the program (or
+/// script, or shortcut) pinned by its path. None: nothing that can run so.
+pub fn admin_target(id: &str, apps: &[App]) -> Option<String> {
+    if let Some(a) = apps.iter().find(|a| a.id == id) {
+        return Some(if a.path.is_empty() { a.launch_target() } else { a.path.clone() });
+    }
+    let p = id.strip_prefix(PATH_PIN)?;
+    let l = p.to_lowercase();
+    [".exe", ".lnk", ".bat", ".cmd"].iter().any(|e| l.ends_with(e)).then(|| p.to_string())
+}
+
+#[cfg(test)]
+mod admin_tests {
+    #[test]
+    fn a_program_pinned_by_its_path_can_run_as_administrator() {
+        use super::*;
+        let pin = |p: &str| admin_target(&format!("{PATH_PIN}{p}"), &[]);
+        assert_eq!(pin(r"D:\v2rayN\v2rayN.exe").as_deref(), Some(r"D:\v2rayN\v2rayN.exe"));
+        assert!(pin(r"C:\Tools\Fix.LNK").is_some());
+        assert!(pin(r"C:\Work\plan.docx").is_none() && pin(r"C:\Work").is_none());
+        assert!(admin_target("Vendor.NotListed", &[]).is_none());
+    }
 }
 
 /// The path pin of a running program ("path:C:\\...\\x.exe"), when it is a plain program of its own (not a host of
@@ -676,10 +765,77 @@ pub fn pin_exe(path: &str) -> String {
     path.to_string()
 }
 
+/// Programs that more than one listed app runs (shortcuts with their own arguments, web apps): lower case. A
+/// window is never given to one of those apps by its exe alone.
+pub fn shared_exes(apps: &[App]) -> HashSet<String> {
+    let mut first: HashMap<String, &str> = HashMap::with_capacity(apps.len());
+    let mut shared = HashSet::new();
+    for a in apps.iter().filter(|a| !a.path.is_empty()) {
+        let path = a.path.to_lowercase();
+        if *first.entry(path.clone()).or_insert(a.id.as_str()) != a.id {
+            shared.insert(path);
+        }
+    }
+    shared
+}
+
+/// Is window `w` app `a`'s (`key` = its group key)? By its AUMID, group or exe; never a window whose AUMID is
+/// another listed app.
+pub fn app_owns(a: &App, key: &str, w: &WinInfo, by_id: &HashMap<&str, usize>, shared: &HashSet<String>) -> bool {
+    if !w.aumid.is_empty() {
+        if w.aumid == a.id {
+            return true;
+        }
+        if by_id.contains_key(w.aumid.as_str()) {
+            return false;
+        }
+    }
+    if !a.path.is_empty() && shared.contains(key) {
+        return false;
+    }
+    w.group == key || (!a.path.is_empty() && w.exe.eq_ignore_ascii_case(&a.path))
+}
+
+/// The same for a pin by path that runs `target`.
+pub fn path_owns(path: &str, target: &str, w: &WinInfo, by_id: &HashMap<&str, usize>, shared: &HashSet<String>) -> bool {
+    w.exe.eq_ignore_ascii_case(target)
+        && (w.aumid.is_empty() || !by_id.contains_key(w.aumid.as_str()))
+        && !(path.to_lowercase().ends_with(".lnk") && shared.contains(&target.to_lowercase()))
+}
+
+/// Take a pin's windows from the open ones: those on this bar's screen (true), else those on the other screens
+/// (false): the app is open, so a click goes to it instead of starting it again.
+pub fn claim<'a>(wins: &[&'a WinInfo], used: &mut [bool], monitor: Option<isize>, owns: impl Fn(&WinInfo) -> bool) -> (Vec<&'a WinInfo>, bool) {
+    let mut all = vec![];
+    for (i, w) in wins.iter().enumerate() {
+        if !used[i] && owns(w) {
+            used[i] = true;
+            all.push(*w);
+        }
+    }
+    let here: Vec<&WinInfo> = all.iter().copied().filter(|w| monitor.is_none_or(|m| w.monitor == m)).collect();
+    if here.is_empty() { (all, false) } else { (here, true) }
+}
+
+/// Put windows on a button.
+pub fn put_windows(it: &mut DockItem, wins: &[&WinInfo], fg: isize) {
+    for w in wins {
+        it.windows.push(w.hwnd);
+        it.active |= w.hwnd == fg;
+        it.attention |= w.attention;
+    }
+}
+
+/// Which of a button's windows was in front last (the first of them when none was yet).
+pub fn newest_used(windows: &[isize], all: &[WinInfo]) -> usize {
+    let used = |h: isize| all.iter().find(|w| w.hwnd == h).map_or(0, |w| w.used);
+    (0..windows.len()).rev().max_by_key(|&i| used(windows[i])).unwrap_or(0)
+}
+
 /// Pinned apps in the user's order, then open apps that are not pinned, in opening order.
-/// `monitor`: only windows on that monitor count (each bar shows its own screen's windows).
+/// `monitor`: each bar shows its own screen's windows; a pin with none there counts those of the other screens.
 pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor: Option<isize>) -> Vec<DockItem> {
-    let mut wins: Vec<&WinInfo> = wins.iter().filter(|w| monitor.is_none_or(|m| w.monitor == m)).collect();
+    let mut wins: Vec<&WinInfo> = wins.iter().collect();
     wins.sort_by_key(|w| w.seq);
     let mut used = vec![false; wins.len()];
     let mut out = vec![];
@@ -695,56 +851,37 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
             by_path.entry(a.path.to_lowercase()).or_insert(idx);
         }
     }
-    let matches_idx = |idx: usize, w: &WinInfo| {
-        let a = &apps[idx];
-        w.group == app_keys[idx] || (!w.aumid.is_empty() && w.aumid == a.id) || (!a.path.is_empty() && w.exe.eq_ignore_ascii_case(&a.path))
-    };
+    let shared = shared_exes(apps);
     for p in pins {
         let Some(&idx) = by_id.get(p.as_str()) else {
             // a file, folder or program pinned by its path (dropped on the bar)
             if let Some(path) = p.strip_prefix(PATH_PIN) {
                 let target = pin_exe(path);
                 let mut it = DockItem { key: path.to_lowercase(), name: path_pin_name(path), icon: format!("exe:{path}"), app_id: Some(p.clone()), pinned: true, folder: is_folder(path), ..Default::default() };
-                for (i, w) in wins.iter().enumerate() {
-                    if !used[i] && w.exe.eq_ignore_ascii_case(&target) {
-                        used[i] = true;
-                        it.windows.push(w.hwnd);
-                        it.active |= w.hwnd == fg;
-                        it.attention |= w.attention;
-                    }
-                }
+                let (ws, _) = claim(&wins, &mut used, monitor, |w| path_owns(path, &target, w, &by_id, &shared));
+                put_windows(&mut it, &ws, fg);
                 out.push(it);
             } else if !p.starts_with("folder:") {
                 // never dropped from sight (Sajjad 2026-11-29: pins seemed gone after a restart): the app list may
                 // not hold it yet at sign-in; it shows with the shell's icon for its id and starts the same way
                 let mut it = DockItem { key: p.clone(), name: lost_pin_name(p), icon: format!("app:{p}"), app_id: Some(p.clone()), pinned: true, ..Default::default() };
-                for (i, w) in wins.iter().enumerate() {
-                    if !used[i] && (w.group == *p || (!w.aumid.is_empty() && w.aumid == *p)) {
-                        used[i] = true;
-                        it.windows.push(w.hwnd);
-                        it.active |= w.hwnd == fg;
-                        it.attention |= w.attention;
-                    }
-                }
+                let (ws, _) = claim(&wins, &mut used, monitor, |w| w.group == *p || (!w.aumid.is_empty() && w.aumid == *p));
+                put_windows(&mut it, &ws, fg);
                 out.push(it);
             }
             continue;
         };
         let a = &apps[idx];
-        let mut it = DockItem { key: app_keys[idx].clone(), name: a.name.clone(), icon: format!("app:{}", a.id), app_id: Some(a.id.clone()), pinned: true, ..Default::default() };
-        for (i, w) in wins.iter().enumerate() {
-            if !used[i] && matches_idx(idx, w) {
-                used[i] = true;
-                it.windows.push(w.hwnd);
-                it.active |= w.hwnd == fg;
-                it.attention |= w.attention;
-            }
-        }
+        // apps sharing an exe share its group key: each keeps its own button key
+        let key = if shared.contains(&app_keys[idx]) { a.id.clone() } else { app_keys[idx].clone() };
+        let mut it = DockItem { key, name: a.name.clone(), icon: format!("app:{}", a.id), app_id: Some(a.id.clone()), pinned: true, ..Default::default() };
+        let (ws, _) = claim(&wins, &mut used, monitor, |w| app_owns(a, &app_keys[idx], w, &by_id, &shared));
+        put_windows(&mut it, &ws, fg);
         out.push(it);
     }
     let mut extra: Vec<DockItem> = vec![];
     for (i, w) in wins.iter().enumerate() {
-        if used[i] {
+        if used[i] || monitor.is_some_and(|m| w.monitor != m) {
             continue;
         }
         match extra.iter_mut().find(|d| d.key == w.group) {
@@ -757,8 +894,9 @@ pub fn dock(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor:
                 let app_idx = by_group
                     .get(w.group.as_str())
                     .copied()
+                    .filter(|_| !shared.contains(&w.group))
                     .or_else(|| (!w.aumid.is_empty()).then(|| by_id.get(w.aumid.as_str()).copied()).flatten())
-                    .or_else(|| (!w.exe.is_empty()).then(|| by_path.get(&w.exe.to_lowercase()).copied()).flatten());
+                    .or_else(|| (!w.exe.is_empty()).then(|| w.exe.to_lowercase()).filter(|e| !shared.contains(e)).and_then(|e| by_path.get(&e).copied()));
                 let app = app_idx.map(|k| &apps[k]);
                 let name = app.map(|a| a.name.clone()).unwrap_or_else(|| if w.title.is_empty() { std::path::Path::new(&w.exe).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() } else { w.title.clone() });
                 let icon = match app {
@@ -1375,10 +1513,21 @@ mod tests {
         assert_eq!(d[1].windows, vec![10, 13]);
         assert!(d[1].active && !d[0].active);
         assert!(d[2].icon.starts_with("exe:"));
-        // other monitor: pins stay, no windows
+        // other monitor: a pin counts its windows there (a click goes to them), open apps stay on their own screen
         let d = dock(&["x".into()], &apps, &wins, 0, Some(2));
         assert_eq!(d.len(), 1);
-        assert!(d[0].windows.is_empty());
+        assert_eq!(d[0].windows, vec![12]);
+    }
+    #[test]
+    fn shared_exes_and_web_apps_keep_their_own_buttons() {
+        let app = |id: &str, path: &str| App { name: id.into(), id: id.into(), path: path.into(), ..Default::default() };
+        let apps = [app("Chrome", r"C:\c\chrome.exe"), app("Web", ""), app("A", r"C:\t\cmd.exe"), app("B", r"C:\t\cmd.exe")];
+        let w = |h: isize, aumid: &str, exe: &str| WinInfo { hwnd: h, group: if aumid.is_empty() { exe.to_lowercase() } else { aumid.into() }, aumid: aumid.into(), exe: exe.into(), ..Default::default() };
+        let wins = [w(1, "Web", r"C:\c\chrome.exe"), w(2, "", r"C:\t\cmd.exe")];
+        let d = dock(&["Chrome".into(), "A".into()], &apps, &wins, 0, None);
+        assert!(d[0].windows.is_empty() && d[1].windows.is_empty());
+        assert_eq!(d.len(), 4);
+        assert_ne!(d[1].key, d[3].key);
     }
     #[test]
     fn pins_never_vanish_and_portable_programs_pin_by_path() {

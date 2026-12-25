@@ -28,8 +28,8 @@ pub struct Desk {
 }
 
 const KEY_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops";
-/// Marks every key this module sends ("RTBD" in ASCII).
-const INPUT_TAG: usize = 0x5254_4244;
+/// Marks every key this module sends.
+const INPUT_TAG: usize = crate::winkey::OWN_TAG;
 /// Pause between two desktop steps.
 const STEP_GAP: Duration = Duration::from_millis(60);
 

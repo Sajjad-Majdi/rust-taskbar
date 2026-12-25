@@ -353,24 +353,46 @@ pub fn set_appbar_state(t: &Target, state: u32) {
     }
 }
 
-/// The strip kept free at the bottom of each monitor (its rectangle, pixels), in "Reserve space" mode.
-static RESERVE: Mutex<Vec<(RECT, i32)>> = Mutex::new(vec![]);
+/// One strip to keep free: (monitor rectangle, its edge ABE_*, thickness in pixels). One per edge and monitor.
+pub type Keep = (RECT, u32, i32);
+/// The screen edges, numbered as the shell's app bars number them.
+pub const ABE_LEFT: u32 = 0;
+pub const ABE_TOP: u32 = 1;
+pub const ABE_RIGHT: u32 = 2;
+pub const ABE_BOTTOM: u32 = 3;
 
-/// The work area of the monitor `mon` while the Windows taskbar is hidden: all of it, or all but the strip of the
-/// full-width bar at its bottom.
-pub fn work_for(mon: &RECT, reserve: &[(RECT, i32)]) -> RECT {
-    match reserve.iter().find(|(m, _)| rect_eq(m, mon)) {
-        Some((_, px)) if *px > 0 && *px < mon.bottom - mon.top => RECT { bottom: mon.bottom - px, ..*mon },
-        Some((_, px)) if *px < 0 && (-*px) < mon.bottom - mon.top => RECT { top: mon.top - px, ..*mon },
-        _ => *mon,
+/// The strips kept free on each monitor, in "Reserve space" mode.
+static RESERVE: Mutex<Vec<Keep>> = Mutex::new(vec![]);
+
+/// Is `px` a sensible thickness for a strip on `edge` of `mon`?
+fn fits(mon: &RECT, edge: u32, px: i32) -> bool {
+    let room = if edge == ABE_LEFT || edge == ABE_RIGHT { mon.right - mon.left } else { mon.bottom - mon.top };
+    px > 0 && px < room / 2
+}
+
+/// The work area of the monitor `mon` while the Windows taskbar is hidden: all of it, or all but the strips of the
+/// bar on its edges.
+pub fn work_for(mon: &RECT, reserve: &[Keep]) -> RECT {
+    let mut w = *mon;
+    for &(m, edge, px) in reserve {
+        if !rect_eq(&m, mon) || !fits(mon, edge, px) {
+            continue;
+        }
+        match edge {
+            ABE_LEFT => w.left = mon.left + px,
+            ABE_TOP => w.top = mon.top + px,
+            ABE_RIGHT => w.right = mon.right - px,
+            _ => w.bottom = mon.bottom - px,
+        }
     }
+    w
 }
 
 /// The bar's strips to keep free (empty: none, the floating islands). The work areas follow at once when they
 /// changed (on the taskbar holder's thread).
-pub fn set_reserve(v: Vec<(RECT, i32)>) {
+pub fn set_reserve(v: Vec<Keep>) {
     let Ok(mut g) = RESERVE.lock() else { return };
-    let same = g.len() == v.len() && g.iter().zip(&v).all(|(a, b)| rect_eq(&a.0, &b.0) && a.1 == b.1);
+    let same = g.len() == v.len() && g.iter().zip(&v).all(|(a, b)| rect_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2);
     if same {
         return;
     }
@@ -387,8 +409,8 @@ pub fn set_reserve(v: Vec<(RECT, i32)>) {
     }
 }
 
-/// The strips asked for now (monitor, pixels): the self-test checks them.
-pub fn reserve_now() -> Vec<(RECT, i32)> {
+/// The strips asked for now (monitor, edge, pixels): the self-test checks them.
+pub fn reserve_now() -> Vec<Keep> {
     RESERVE.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
@@ -422,7 +444,8 @@ fn refit_maximized(areas: &[RECT]) {
             let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
             if let Some(w) = c.areas.iter().find(|w| cx >= w.left && cx < w.right && cy >= w.top - 64 && cy < w.bottom + 400) {
                 // the frame's overhang past the work area (0 for most modern apps, 7-8 px for classic frames)
-                let o = (w.left - r.left).clamp(0, 16);
+                // (a side whose strip just came or went differs by more than a frame: it does not count)
+                let o = [w.left - r.left, r.right - w.right, w.top - r.top].into_iter().filter(|d| (0..=16).contains(d)).min().unwrap_or(0);
                 let want = RECT { left: w.left - o, top: w.top - o, right: w.right + o, bottom: w.bottom + o };
                 if want != r {
                     c.fit.push((h, want));
@@ -497,12 +520,11 @@ const ABM_NEW: u32 = 0;
 const ABM_REMOVE: u32 = 1;
 const ABM_QUERYPOS: u32 = 2;
 const ABM_SETPOS: u32 = 3;
-const ABE_TOP: u32 = 1;
-const ABE_BOTTOM: u32 = 3;
 const ABN_POSCHANGED: usize = 1;
 
 struct Strip {
     mon: RECT,
+    edge: u32,
     px: i32,
     hwnd: isize,
     /// the shell took it (ABM_NEW answered yes)
@@ -513,16 +535,32 @@ struct Strip {
 
 static STRIPS: Mutex<Vec<Strip>> = Mutex::new(vec![]);
 
-/// The place of a strip of `px` (>0 bottom, <0 top) on `mon`, inside what the shell offered (`offered`: its answer to
+/// The place of a strip of `px` on the edge `edge` of `mon`, inside what the shell offered (`offered`: its answer to
 /// ABM_QUERYPOS, moved inward when something else already holds the edge; None: no answer).
-pub fn strip_rect(mon: &RECT, px: i32, offered: Option<RECT>) -> RECT {
-    if px < 0 {
-        let h = -px;
-        let mut rc = RECT { left: mon.left, top: mon.top, right: mon.right, bottom: mon.top + h };
+pub fn strip_rect(mon: &RECT, edge: u32, px: i32, offered: Option<RECT>) -> RECT {
+    if edge == ABE_TOP {
+        let mut rc = RECT { left: mon.left, top: mon.top, right: mon.right, bottom: mon.top + px };
         if let Some(o) = offered {
-            if o.top >= mon.top && o.top + h <= mon.top + (mon.bottom - mon.top) / 2 {
+            if o.top >= mon.top && o.top + px <= mon.top + (mon.bottom - mon.top) / 2 {
                 rc.top = o.top;
-                rc.bottom = o.top + h;
+                rc.bottom = o.top + px;
+            }
+        }
+        return rc;
+    }
+    if edge == ABE_LEFT || edge == ABE_RIGHT {
+        let left = edge == ABE_LEFT;
+        let mut rc = RECT { left: if left { mon.left } else { mon.right - px }, top: mon.top, right: if left { mon.left + px } else { mon.right }, bottom: mon.bottom };
+        if let Some(o) = offered {
+            let mid = mon.left + (mon.right - mon.left) / 2;
+            if left && o.left >= mon.left && o.left + px <= mid {
+                (rc.left, rc.right) = (o.left, o.left + px);
+            } else if !left && o.right <= mon.right && o.right - px >= mid {
+                (rc.left, rc.right) = (o.right - px, o.right);
+            }
+            // the shell shortens a side strip past the strips above and below it
+            if o.top >= mon.top && o.bottom <= mon.bottom && o.bottom > o.top {
+                (rc.top, rc.bottom) = (o.top, o.bottom);
             }
         }
         return rc;
@@ -632,17 +670,17 @@ fn strip_drop(s: &Strip) {
 
 /// The strips the shell holds as app bars follow `reserve` (real taskbar only): new ones are registered, changed
 /// ones moved, the others removed. Returns the monitors whose strip the shell holds now.
-fn strips_sync(reserve: &[(RECT, i32)]) -> Vec<RECT> {
+fn strips_sync(reserve: &[Keep]) -> Vec<RECT> {
     let Ok(mut g) = STRIPS.lock() else { return vec![] };
     let live_mons: Vec<RECT> = monitors::list().into_iter().map(|m| m.rect).collect();
-    let wanted = |m: &RECT| {
+    let wanted = |m: &RECT, edge: u32| {
         live_mons.iter().any(|lm| rect_eq(lm, m)).then(|| {
-            reserve.iter().find(|(r, px)| rect_eq(r, m) && *px != 0 && px.abs() < r.bottom - r.top).map(|x| x.1)
+            reserve.iter().find(|(r, e, px)| rect_eq(r, m) && *e == edge && fits(r, *e, *px)).map(|x| x.2)
         }).flatten()
     };
     let mut i = 0;
     while i < g.len() {
-        if wanted(&g[i].mon).is_none() {
+        if wanted(&g[i].mon, g[i].edge).is_none() {
             let s = g.remove(i);
             strip_drop(&s);
             log(&format!("work area: the strip on monitor {} given back to the shell", rect_json(&s.mon)));
@@ -650,13 +688,14 @@ fn strips_sync(reserve: &[(RECT, i32)]) -> Vec<RECT> {
             i += 1;
         }
     }
-    for (mon, _) in reserve {
-        let Some(px) = wanted(mon) else { continue };
-        if !g.iter().any(|s| rect_eq(&s.mon, mon)) {
+    for (mon, edge, _) in reserve {
+        let edge = *edge;
+        let Some(px) = wanted(mon, edge) else { continue };
+        if !g.iter().any(|s| rect_eq(&s.mon, mon) && s.edge == edge) {
             let Some(hwnd) = strip_window() else { continue };
-            g.push(Strip { mon: *mon, px: 0, hwnd, registered: false, rc: RECT::default() });
+            g.push(Strip { mon: *mon, edge, px: 0, hwnd, registered: false, rc: RECT::default() });
         }
-        let Some(s) = g.iter_mut().find(|s| rect_eq(&s.mon, mon)) else { continue };
+        let Some(s) = g.iter_mut().find(|s| rect_eq(&s.mon, mon) && s.edge == edge) else { continue };
         if !s.registered {
             s.registered = appbar_msg(ABM_NEW, s.hwnd, WM_STRIP, 0, RECT::default(), 0).is_some_and(|r| r.0 != 0);
             if !s.registered {
@@ -664,10 +703,9 @@ fn strips_sync(reserve: &[(RECT, i32)]) -> Vec<RECT> {
                 continue;
             }
         }
-        let edge = if px < 0 { ABE_TOP } else { ABE_BOTTOM };
-        let ask = strip_rect(mon, px, None);
+        let ask = strip_rect(mon, edge, px, None);
         let offered = appbar_msg(ABM_QUERYPOS, s.hwnd, 0, edge, ask, 0).map(|r| r.1);
-        let rc = strip_rect(mon, px, offered);
+        let rc = strip_rect(mon, edge, px, offered);
         if s.px != px || !rect_eq(&s.rc, &rc) {
             let _ = appbar_msg(ABM_SETPOS, s.hwnd, 0, edge, rc, 0);
             unsafe {
@@ -899,6 +937,13 @@ pub fn keep_for_next_session(t: &Target) -> bool {
     }
     st.kept = true;
     st.save(t).is_ok()
+}
+
+/// WM_ENDSESSION's lParam says only this program is asked to close (an installer through the Restart Manager), not
+/// the session: that is a normal quit, which brings the Windows taskbar back.
+pub fn closes_only_us(lparam: isize, shutting_down: bool) -> bool {
+    const ENDSESSION_CLOSEAPP: u32 = 1;
+    lparam as u32 & ENDSESSION_CLOSEAPP != 0 && !shutting_down
 }
 
 /// Is the session ending right now (sign-out, restart, shutdown)?
@@ -1334,7 +1379,8 @@ unsafe extern "system" fn owner_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
-                if wp.0 != 0 {
+                // an installer closing only us: the bar quits the normal way and its WM_CLOSE restores
+                if wp.0 != 0 && !closes_only_us(lp.0, session_ending()) {
                     QUITTING.store(true, Ordering::SeqCst);
                     // no restore: the taskbar stays hidden for the next sign-in (no flash of Windows' own)
                     SESSION_KEPT.store(true, Ordering::SeqCst);
@@ -1491,6 +1537,13 @@ mod tests {
         RECT { left: l, top: t, right: rr, bottom: b }
     }
     #[test]
+    fn an_installer_closing_us_is_not_a_sign_out() {
+        assert!(closes_only_us(1, false));
+        assert!(!closes_only_us(1, true));
+        assert!(!closes_only_us(0, false));
+        assert!(!closes_only_us(0x8000_0000u32 as isize, false));
+    }
+    #[test]
     fn target_names() {
         assert!(Target::parse("real").unwrap().is_real());
         assert_eq!(Target::parse("fake:RtbFakeTray1").unwrap(), Target::Fake("RtbFakeTray1".into()));
@@ -1508,25 +1561,28 @@ mod tests {
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let other = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
         assert!(rect_eq(&work_for(&mon, &[]), &mon));
-        assert!(rect_eq(&work_for(&mon, &[(mon, 48)]), &RECT { left: 0, top: 0, right: 1920, bottom: 1032 }));
+        assert!(rect_eq(&work_for(&mon, &[(mon, ABE_BOTTOM, 48)]), &RECT { left: 0, top: 0, right: 1920, bottom: 1032 }));
+        // a strip on every edge that holds an island
+        let all = [(mon, ABE_BOTTOM, 48), (mon, ABE_TOP, 60), (mon, ABE_LEFT, 70), (mon, ABE_RIGHT, 80)];
+        assert!(rect_eq(&work_for(&mon, &all), &RECT { left: 70, top: 60, right: 1840, bottom: 1032 }));
         // only its own monitor; nonsense sizes keep the whole monitor
-        assert!(rect_eq(&work_for(&other, &[(mon, 48)]), &other));
-        assert!(rect_eq(&work_for(&mon, &[(mon, 0)]), &mon));
-        assert!(rect_eq(&work_for(&mon, &[(mon, 2000)]), &mon));
+        assert!(rect_eq(&work_for(&other, &[(mon, ABE_BOTTOM, 48)]), &other));
+        assert!(rect_eq(&work_for(&mon, &[(mon, ABE_BOTTOM, 0)]), &mon));
+        assert!(rect_eq(&work_for(&mon, &[(mon, ABE_BOTTOM, 2000)]), &mon));
     }
 
     #[test]
     fn strip_takes_the_place_the_shell_offers() {
         let mon = r(0, 0, 1920, 1080);
         // no answer, or the same place: the monitor's own bottom
-        assert!(rect_eq(&strip_rect(&mon, 69, None), &r(0, 1011, 1920, 1080)));
-        assert!(rect_eq(&strip_rect(&mon, 69, Some(r(0, 1011, 1920, 1080))), &r(0, 1011, 1920, 1080)));
+        assert!(rect_eq(&strip_rect(&mon, ABE_BOTTOM, 69, None), &r(0, 1011, 1920, 1080)));
+        assert!(rect_eq(&strip_rect(&mon, ABE_BOTTOM, 69, Some(r(0, 1011, 1920, 1080))), &r(0, 1011, 1920, 1080)));
         // something else holds the edge (a docked taskbar of 48 px): the strip sits above it, still 69 px
-        assert!(rect_eq(&strip_rect(&mon, 69, Some(r(0, 963, 1920, 1032))), &r(0, 963, 1920, 1032)));
-        assert!(rect_eq(&strip_rect(&mon, 69, Some(r(0, 1000, 1920, 1032))), &r(0, 963, 1920, 1032)));
+        assert!(rect_eq(&strip_rect(&mon, ABE_BOTTOM, 69, Some(r(0, 963, 1920, 1032))), &r(0, 963, 1920, 1032)));
+        assert!(rect_eq(&strip_rect(&mon, ABE_BOTTOM, 69, Some(r(0, 1000, 1920, 1032))), &r(0, 963, 1920, 1032)));
         // a nonsense answer (another monitor, the top half) is not followed
-        assert!(rect_eq(&strip_rect(&mon, 69, Some(r(0, 0, 1920, 69))), &r(0, 1011, 1920, 1080)));
-        assert!(rect_eq(&strip_rect(&mon, 69, Some(r(0, 2000, 1920, 2160))), &r(0, 1011, 1920, 1080)));
+        assert!(rect_eq(&strip_rect(&mon, ABE_BOTTOM, 69, Some(r(0, 0, 1920, 69))), &r(0, 1011, 1920, 1080)));
+        assert!(rect_eq(&strip_rect(&mon, ABE_BOTTOM, 69, Some(r(0, 2000, 1920, 2160))), &r(0, 1011, 1920, 1080)));
     }
 
     #[test]

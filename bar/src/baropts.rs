@@ -43,7 +43,7 @@ pub fn strip_height(cfg: &Config, s: f32) -> i32 {
 /// Build uncombined ("never combine") dock items: unrunning pinned apps remain compact icons;
 /// every open window becomes its own dock item showing that window's title.
 pub fn dock_uncombined(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isize, monitor: Option<isize>) -> Vec<DockItem> {
-    let mut wins: Vec<&WinInfo> = wins.iter().filter(|w| monitor.is_none_or(|m| w.monitor == m)).collect();
+    let mut wins: Vec<&WinInfo> = wins.iter().collect();
     wins.sort_by_key(|w| w.seq);
     let mut used = vec![false; wins.len()];
     let mut out = vec![];
@@ -59,10 +59,7 @@ pub fn dock_uncombined(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isiz
             by_path.entry(a.path.to_lowercase()).or_insert(idx);
         }
     }
-    let matches_idx = |idx: usize, w: &WinInfo| {
-        let a = &apps[idx];
-        w.group == app_keys[idx] || (!w.aumid.is_empty() && w.aumid == a.id) || (!a.path.is_empty() && w.exe.eq_ignore_ascii_case(&a.path))
-    };
+    let shared = shared_exes(apps);
 
     let win_label = |w: &WinInfo, fallback: &str| {
         let t = w.title.trim();
@@ -72,11 +69,10 @@ pub fn dock_uncombined(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isiz
     for p in pins {
         if let Some(&idx) = by_id.get(p.as_str()) {
             let a = &apps[idx];
-            let mut matched = 0usize;
-            for (i, w) in wins.iter().enumerate() {
-                if !used[i] && matches_idx(idx, w) {
-                    used[i] = true;
-                    matched += 1;
+            let key = if shared.contains(&app_keys[idx]) { a.id.clone() } else { app_keys[idx].clone() };
+            let (ws, here) = claim(&wins, &mut used, monitor, |w| app_owns(a, &app_keys[idx], w, &by_id, &shared));
+            if here {
+                for w in &ws {
                     out.push(DockItem {
                         key: format!("win:{}", w.hwnd),
                         name: win_label(w, &a.name),
@@ -89,25 +85,25 @@ pub fn dock_uncombined(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isiz
                         folder: false,
                     });
                 }
-            }
-            if matched == 0 {
-                out.push(DockItem {
-                    key: app_keys[idx].clone(),
+            } else {
+                // none on this screen: one button for the pin, standing for the windows on the others
+                let mut it = DockItem {
+                    key,
                     name: a.name.clone(),
                     icon: format!("app:{}", a.id),
                     app_id: Some(a.id.clone()),
                     pinned: true,
                     ..Default::default()
-                });
+                };
+                put_windows(&mut it, &ws, fg);
+                out.push(it);
             }
         } else if let Some(path) = p.strip_prefix(PATH_PIN) {
             let fallback = path_pin_name(path);
             let target = pin_exe(path);
-            let mut matched = 0usize;
-            for (i, w) in wins.iter().enumerate() {
-                if !used[i] && w.exe.eq_ignore_ascii_case(&target) {
-                    used[i] = true;
-                    matched += 1;
+            let (ws, here) = claim(&wins, &mut used, monitor, |w| path_owns(path, &target, w, &by_id, &shared));
+            if here {
+                for w in &ws {
                     out.push(DockItem {
                         key: format!("win:{}", w.hwnd),
                         name: win_label(w, &fallback),
@@ -120,9 +116,8 @@ pub fn dock_uncombined(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isiz
                         folder: false,
                     });
                 }
-            }
-            if matched == 0 {
-                out.push(DockItem {
+            } else {
+                let mut it = DockItem {
                     key: path.to_lowercase(),
                     name: fallback,
                     icon: format!("exe:{path}"),
@@ -130,15 +125,15 @@ pub fn dock_uncombined(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isiz
                     pinned: true,
                     folder: is_folder(path),
                     ..Default::default()
-                });
+                };
+                put_windows(&mut it, &ws, fg);
+                out.push(it);
             }
         } else if !p.starts_with("folder:") {
             let fallback = lost_pin_name(p);
-            let mut matched = 0usize;
-            for (i, w) in wins.iter().enumerate() {
-                if !used[i] && (w.group == *p || (!w.aumid.is_empty() && w.aumid == *p)) {
-                    used[i] = true;
-                    matched += 1;
+            let (ws, here) = claim(&wins, &mut used, monitor, |w| w.group == *p || (!w.aumid.is_empty() && w.aumid == *p));
+            if here {
+                for w in &ws {
                     out.push(DockItem {
                         key: format!("win:{}", w.hwnd),
                         name: win_label(w, &fallback),
@@ -151,29 +146,31 @@ pub fn dock_uncombined(pins: &[String], apps: &[App], wins: &[WinInfo], fg: isiz
                         folder: false,
                     });
                 }
-            }
-            if matched == 0 {
-                out.push(DockItem {
+            } else {
+                let mut it = DockItem {
                     key: p.clone(),
                     name: fallback,
                     icon: format!("app:{p}"),
                     app_id: Some(p.clone()),
                     pinned: true,
                     ..Default::default()
-                });
+                };
+                put_windows(&mut it, &ws, fg);
+                out.push(it);
             }
         }
     }
 
     for (i, w) in wins.iter().enumerate() {
-        if used[i] {
+        if used[i] || monitor.is_some_and(|m| w.monitor != m) {
             continue;
         }
         let app_idx = by_group
             .get(w.group.as_str())
             .copied()
+            .filter(|_| !shared.contains(&w.group))
             .or_else(|| (!w.aumid.is_empty()).then(|| by_id.get(w.aumid.as_str()).copied()).flatten())
-            .or_else(|| (!w.exe.is_empty()).then(|| by_path.get(&w.exe.to_lowercase()).copied()).flatten());
+            .or_else(|| (!w.exe.is_empty()).then(|| w.exe.to_lowercase()).filter(|e| !shared.contains(e)).and_then(|e| by_path.get(&e).copied()));
         let app = app_idx.map(|k| &apps[k]);
         let fallback = app
             .map(|a| a.name.clone())

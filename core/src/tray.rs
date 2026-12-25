@@ -766,8 +766,9 @@ pub fn click(owner: isize, uid: u32, how: Click, x: i32, y: i32) -> Res<()> {
                 // v4: wParam = anchor point (signed 16-bit screen x,y), lParam = LOWORD event, HIWORD icon id
                 ((((y as i16 as u16) as usize) << 16) | ((x as i16 as u16) as usize), ((t.uid & 0xFFFF) << 16 | (m & 0xFFFF)) as isize)
             } else {
-                if m == NIN_SELECT || m == WM_CONTEXTMENU {
-                    continue; // old apps know only mouse messages
+                // version 3 gets these too, in the old layout, as from Explorer; older apps know only mouse messages
+                if t.version < 3 && (m == NIN_SELECT || m == WM_CONTEXTMENU) {
+                    continue;
                 }
                 (t.uid as usize, m as isize)
             };

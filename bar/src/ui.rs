@@ -3025,7 +3025,7 @@ pub fn dock_menu(d: &DockItem, m: &Model) -> Vec<(String, u32, MenuAct)> {
             v.push(row("New window", g::ADD, MenuAct::NewWindow));
         }
         // a Store app cannot be run as administrator
-        if app.is_some_and(|a| !a.path.is_empty() || a.desktop) {
+        if app.map_or_else(|| d.app_id.as_deref().is_some_and(|id| crate::model::admin_target(id, &[]).is_some()), |a| !a.path.is_empty() || a.desktop) {
             v.push(row("Run as administrator", g::ADMIN, MenuAct::RunAdmin));
         }
         if app.is_some_and(|a| !a.path.is_empty()) {

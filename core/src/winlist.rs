@@ -32,6 +32,8 @@ pub struct WinInfo {
     pub attention: bool,
     /// opening order (smaller = opened earlier); windows found at start keep Z order
     pub seq: u64,
+    /// when it was last in front (a rising number, 0: not yet seen there)
+    pub used: u64,
 }
 
 impl WinInfo {
@@ -161,7 +163,7 @@ pub fn info(h: HWND, seq: u64) -> WinInfo {
         format!("pid:{app_pid}")
     };
     let monitor = unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST).0 as isize };
-    WinInfo { hwnd: h.0 as isize, pid: app_pid, title: window_text(h), class, aumid, exe, group, monitor, minimized: unsafe { IsIconic(h).as_bool() }, maximized: unsafe { IsZoomed(h).as_bool() }, attention: false, seq }
+    WinInfo { hwnd: h.0 as isize, pid: app_pid, title: window_text(h), class, aumid, exe, group, monitor, minimized: unsafe { IsIconic(h).as_bool() }, maximized: unsafe { IsZoomed(h).as_bool() }, attention: false, seq, used: 0 }
 }
 
 /// All app windows now, in Z order (top first).
@@ -234,6 +236,7 @@ pub fn snapshot_default_relay() -> Vec<WinInfo> {
                     maximized: w["maximized"].as_bool().unwrap_or(false),
                     attention: w["attention"].as_bool().unwrap_or(false),
                     seq: w["seq"].as_u64().unwrap_or(0),
+                    used: 0,
                 })
                 .collect()
         })
@@ -285,6 +288,10 @@ impl Change {
 struct Tracker {
     wins: HashMap<isize, WinInfo>,
     next_seq: u64,
+    /// each window's place in the opening order and when it was last in front, kept while the window exists: a
+    /// hidden one (another desktop or workspace) comes back where it was
+    seqs: HashMap<isize, u64>,
+    used: HashMap<isize, u64>,
     cb: Box<dyn FnMut(&Change)>,
     shell_msg: u32,
     hooks: Vec<HWINEVENTHOOK>,
@@ -296,6 +303,62 @@ struct Tracker {
     busy: bool,
     /// windows whose flashing Windows took back, and when (a blinking one is lit again within half a second)
     calm: HashMap<isize, std::time::Instant>,
+}
+
+fn root_owner(h: isize) -> isize {
+    unsafe { GetAncestor(HWND(h as *mut _), GA_ROOTOWNER) }.0 as isize
+}
+
+/// The listed window that window `h` belongs to: itself, an owner up its chain (a dialog), else one hanging on the
+/// same root owner.
+fn listed_owner(h: isize, listed: impl Fn(isize) -> bool, all: impl Iterator<Item = isize>) -> Option<isize> {
+    let mut o = HWND(h as *mut _);
+    while !o.is_invalid() {
+        if listed(o.0 as isize) {
+            return Some(o.0 as isize);
+        }
+        o = unsafe { GetWindow(o, GW_OWNER) }.unwrap_or_default();
+    }
+    let root = root_owner(h);
+    if root == 0 {
+        return None;
+    }
+    let mut all = all;
+    all.find(|&w| root_owner(w) == root)
+}
+
+/// The window of `wins` that the front window `fg` stands for (a dialog stands for its app); `fg` when none.
+pub fn front_of(fg: isize, wins: &[WinInfo]) -> isize {
+    listed_owner(fg, |h| wins.iter().any(|w| w.hwnd == h), wins.iter().map(|w| w.hwnd)).unwrap_or(fg)
+}
+
+/// Window `h` is in front now.
+fn mark_used(h: HWND) {
+    TRACKER.with(|t| {
+        if let Some(t) = t.borrow_mut().as_mut() {
+            let h = h.0 as isize;
+            if h == 0 {
+                return;
+            }
+            let key = listed_owner(h, |k| t.wins.contains_key(&k), t.wins.keys().copied()).unwrap_or(h);
+            t.next_seq += 1;
+            let n = t.next_seq;
+            t.used.insert(key, n);
+            if let Some(w) = t.wins.get_mut(&key) {
+                w.used = n;
+            }
+        }
+    });
+}
+
+/// A window is gone: its handle may be given to another.
+fn forget(key: isize) {
+    TRACKER.with(|t| {
+        if let Some(t) = t.borrow_mut().as_mut() {
+            t.seqs.remove(&key);
+            t.used.remove(&key);
+        }
+    });
 }
 
 thread_local! {
@@ -345,8 +408,18 @@ fn recheck(h: HWND) {
     let known = TRACKER.with(|t| t.borrow().as_ref().and_then(|t| t.wins.get(&key).cloned()));
     match (known, is_app) {
         (None, true) => {
-            let seq = TRACKER.with(|t| t.borrow_mut().as_mut().map(|t| { t.next_seq += 1; t.next_seq }).unwrap_or(0));
-            let w = info(h, seq);
+            let (seq, used) = TRACKER.with(|t| {
+                t.borrow_mut().as_mut().map(|t| {
+                    let next = &mut t.next_seq;
+                    let seq = *t.seqs.entry(key).or_insert_with(|| {
+                        *next += 1;
+                        *next
+                    });
+                    (seq, t.used.get(&key).copied().unwrap_or(0))
+                })
+                .unwrap_or((0, 0))
+            });
+            let w = WinInfo { used, ..info(h, seq) };
             TRACKER.with(|t| {
                 if let Some(t) = t.borrow_mut().as_mut() {
                     t.wins.insert(key, w.clone());
@@ -365,7 +438,7 @@ fn recheck(h: HWND) {
         }
         // a Store app's frame came before its app: it was taken for the frame host; the app is there now
         (Some(old), true) if old.class == "ApplicationFrameWindow" && old.exe.to_lowercase().ends_with("applicationframehost.exe") && frame_child_pid(h, old.pid).is_some() => {
-            let w = WinInfo { attention: old.attention, ..info(h, old.seq) };
+            let w = WinInfo { attention: old.attention, used: old.used, ..info(h, old.seq) };
             if w.group != old.group || w.title != old.title || w.minimized != old.minimized || w.maximized != old.maximized || w.monitor != old.monitor {
                 TRACKER.with(|t| {
                     if let Some(t) = t.borrow_mut().as_mut() {
@@ -437,6 +510,10 @@ unsafe extern "system" fn win_event(_hk: HWINEVENTHOOK, ev: u32, h: HWND, id_obj
     if h.is_invalid() || id_obj != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
         return;
     }
+    // before the top-level check: a destroyed window has no ancestor left
+    if ev == EVENT_OBJECT_DESTROY {
+        forget(h.0 as isize);
+    }
     // only top-level windows matter
     let top = unsafe { GetAncestor(h, GA_ROOT) };
     if top != h {
@@ -459,12 +536,20 @@ unsafe extern "system" fn win_event(_hk: HWINEVENTHOOK, ev: u32, h: HWND, id_obj
         EVENT_SYSTEM_FOREGROUND => {
             follow_places(h);
             recheck(h);
+            mark_used(h);
             set_attention(h.0 as isize, false);
             emit(Change::Foreground(h.0 as isize));
         }
         EVENT_OBJECT_LOCATIONCHANGE => {
             // frequent while dragging: only known windows, only minimize/maximize/monitor changes (no WM_GETTEXT)
             recheck_pos(h);
+        }
+        EVENT_SYSTEM_MOVESIZEEND => {
+            recheck(h);
+            // a move alone changes nothing tracked, but the bar decides now whether the window lies under an island
+            if let Some(w) = TRACKER.with(|t| t.borrow().as_ref().and_then(|t| t.wins.get(&(h.0 as isize)).cloned())) {
+                emit(Change::Updated(w));
+            }
         }
         _ => recheck(h),
     }
@@ -689,7 +774,11 @@ unsafe extern "system" fn shell_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 });
                 set_attention(target, true)
             }
-            4 | 0x8004 => set_attention(target, false), // HSHELL_WINDOWACTIVATED / RUDEAPPACTIVATED
+            4 | 0x8004 => {
+                // HSHELL_WINDOWACTIVATED / RUDEAPPACTIVATED (also for administrator apps, which send no WinEvent)
+                mark_used(HWND(target as *mut _));
+                set_attention(target, false)
+            }
             6 => {
                 // HSHELL_REDRAW: title OR dynamic window icon (WM_SETICON) changed, or the window stopped flashing
                 // (the same title as before; `resync` ends it when no new flash comes)
@@ -728,7 +817,7 @@ pub fn start(cb: impl FnMut(&Change) + 'static) -> Res<()> {
         RegisterClassW(&wc);
         let shell_wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls, cls, WS_POPUP, 0, 0, 0, 0, None, None, Some(inst.into()), None).map_err(|e| e.message())?;
         let shell_msg = RegisterWindowMessageW(windows::core::w!("SHELLHOOK"));
-        TRACKER.with(|t| *t.borrow_mut() = Some(Tracker { wins: HashMap::new(), next_seq: 0, cb: Box::new(cb), shell_msg, hooks: vec![], places: None, shell_wnd, queue: VecDeque::new(), busy: false, calm: HashMap::new() }));
+        TRACKER.with(|t| *t.borrow_mut() = Some(Tracker { wins: HashMap::new(), next_seq: 0, seqs: HashMap::new(), used: HashMap::new(), cb: Box::new(cb), shell_msg, hooks: vec![], places: None, shell_wnd, queue: VecDeque::new(), busy: false, calm: HashMap::new() }));
         let _ = RegisterShellHookWindow(shell_wnd);
         SHELL_WND.store(shell_wnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -751,7 +840,10 @@ pub fn start(cb: impl FnMut(&Change) + 'static) -> Res<()> {
     now.reverse();
     for w in now {
         recheck(HWND(w.hwnd as *mut _));
+        // bottom first: the upper window counts as used later
+        mark_used(HWND(w.hwnd as *mut _));
     }
+    mark_used(unsafe { GetForegroundWindow() });
     Ok(())
 }
 
@@ -777,6 +869,14 @@ pub fn resync() {
     for k in known {
         recheck(HWND(k as *mut _));
     }
+    // closed windows whose destroy event never came
+    TRACKER.with(|t| {
+        if let Some(t) = t.borrow_mut().as_mut() {
+            let alive = |h: &isize| unsafe { IsWindow(Some(HWND(*h as *mut _))).as_bool() };
+            t.seqs.retain(|k, _| alive(k));
+            t.used.retain(|k, _| alive(k));
+        }
+    });
     // a flash that Windows ended over a second ago
     let over: Vec<isize> = TRACKER.with(|t| {
         let mut b = t.borrow_mut();

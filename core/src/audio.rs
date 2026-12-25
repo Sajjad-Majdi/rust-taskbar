@@ -58,7 +58,12 @@ pub fn set_volume(level: u32, mode: Mode) -> Res<Value> {
     if mode == Mode::DryRun {
         return Ok(json!({"dry_run": true, "would": format!("set volume of {} from {} to {level}", cur.device, cur.level)}));
     }
-    unsafe { endpoint_volume()?.SetMasterVolumeLevelScalar(level as f32 / 100.0, std::ptr::null()) }.map_err(|e| e.message())?;
+    let v = endpoint_volume()?;
+    unsafe { v.SetMasterVolumeLevelScalar(level as f32 / 100.0, std::ptr::null()) }.map_err(|e| e.message())?;
+    // raising the level is asking to hear it
+    if cur.muted && level > cur.level {
+        unsafe { v.SetMute(false, std::ptr::null()) }.map_err(|e| e.message())?;
+    }
     Ok(json!({"volume": level}))
 }
 

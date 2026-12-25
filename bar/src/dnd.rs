@@ -24,6 +24,10 @@ thread_local! {
     static LEFT: RefCell<Option<(usize, String)>> = const { RefCell::new(None) };
     /// the pin our own drag carries now (it may come back onto the bar)
     static OWN: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// the carried pin's island on the screen and how far counts as pulled away (while our drag runs)
+    static KEEP: Cell<Option<(R, f32)>> = const { Cell::new(None) };
+    /// a bar of ours takes the drop where the pointer is now
+    static OVER: Cell<bool> = const { Cell::new(false) };
     /// our own drag ended on our bar
     static CAME_BACK: Cell<bool> = const { Cell::new(false) };
     /// a pin whose data object could not be made: it keeps the plain in-bar drag
@@ -78,6 +82,17 @@ pub fn classify_bar_drop(own_drag: bool, running_hit: Option<(usize, usize)>, ha
         }
     }
     if has_pin_slot { BarDrop::Pin } else { BarDrop::None }
+}
+
+/// A program that hosts other things (file manager, shell, terminal, script runner): a file on its command line is
+/// opened or run, not viewed, so a drop on its button only brings it forward.
+fn is_host_program(exe: &str) -> bool {
+    let l = exe.to_lowercase();
+    let name = l.rsplit(['\\', '/']).next().unwrap_or(&l);
+    let stem = name.strip_suffix(".exe").unwrap_or(name);
+    const HOSTS: [&str; 33] = ["explorer", "cmd", "powershell", "pwsh", "windowsterminal", "wt", "conhost", "openconsole", "mintty", "bash", "git-bash", "sh", "wsl", "conemu", "conemu64", "alacritty", "wezterm-gui", "tabby", "node", "deno", "bun", "ruby", "rubyw", "perl", "php", "java", "javaw", "wscript", "cscript", "mshta", "rundll32", "py", "pyw"];
+    // python.exe, pythonw.exe, python3.13.exe
+    HOSTS.contains(&stem) || (name.ends_with(".exe") && stem.starts_with("python"))
 }
 
 /// Hand dropped files to a running application executable off the UI thread (never blocks, never pins).
@@ -347,7 +362,9 @@ impl App {
         let effect = match classify_bar_drop(carried.is_some(), running_hit, place.is_some()) {
             BarDrop::HandToApp(bar, i) => {
                 // Raise the app window and pass the dropped files to it — never pin!
-                if let Some(hw) = self.bars.get(bar).and_then(|b| b.dock.get(i)).and_then(|d| d.windows.first().copied()) {
+                let wins = self.bars.get(bar).and_then(|b| b.dock.get(i)).map(|d| d.windows.clone()).unwrap_or_default();
+                let host = self.m.windows.iter().any(|w| wins.contains(&w.hwnd) && is_host_program(&w.exe));
+                if let Some(&hw) = wins.get(newest_used(&wins, &self.m.windows)) {
                     let target = HWND(hw as *mut _);
                     unsafe {
                         if IsIconic(target).as_bool() {
@@ -358,7 +375,7 @@ impl App {
                         }
                     }
                 }
-                if let Some(exe) = self.running_exe(bar, i) {
+                if let Some(exe) = self.running_exe(bar, i).filter(|e| !host && !is_host_program(e)) {
                     hand_files_to_app(exe, paths.to_vec());
                     DROPEFFECT_COPY
                 } else {
@@ -458,6 +475,8 @@ impl App {
                 let (bar, i) = self.panel.as_ref().and_then(|p| match p.kind { PanelKind::Preview(i) => Some((p.bar, i)), _ => None })?;
                 self.running_exe(bar, i)
             });
+        let host = self.m.windows.iter().any(|w| w.hwnd == hw && is_host_program(&w.exe));
+        let exe = exe.filter(|e| !host && !is_host_program(e));
         self.close_panel();
         let target = HWND(hw as *mut _);
         unsafe {
@@ -505,6 +524,7 @@ impl Target {
         } else {
             DROPEFFECT_NONE
         };
+        OVER.set(eff != DROPEFFECT_NONE);
         if !effect.is_null() {
             unsafe { *effect = eff };
         }
@@ -523,6 +543,7 @@ impl IDropTarget_Impl for Target_Impl {
         Ok(())
     }
     fn DragLeave(&self) -> windows::core::Result<()> {
+        OVER.set(false);
         with_app(|a| a.dnd_leave());
         Ok(())
     }
@@ -603,7 +624,8 @@ impl IDropSource_Impl for Source_Impl {
         if esc.as_bool() {
             DRAGDROP_S_CANCEL
         } else if keys.0 & MK_LBUTTON.0 == 0 {
-            DRAGDROP_S_DROP
+            // let go only a little off the island: nothing happens (no shortcut on the desktop, the pin stays)
+            if !OVER.get() && released_near() { DRAGDROP_S_CANCEL } else { DRAGDROP_S_DROP }
         } else {
             S_OK
         }
@@ -611,6 +633,12 @@ impl IDropSource_Impl for Source_Impl {
     fn GiveFeedback(&self, _effect: DROPEFFECT) -> HRESULT {
         DRAGDROP_S_USEDEFAULTCURSORS
     }
+}
+
+/// Is the pointer still close to the island the carried pin came from?
+fn released_near() -> bool {
+    let mut pt = POINT::default();
+    KEEP.get().is_some_and(|(isl, d)| unsafe { GetCursorPos(&mut pt) }.is_ok() && !crate::model::pulled_away(isl, pt.x as f32, pt.y as f32, d))
 }
 
 /// The shell's own data object of a pin: the app (an item of the Apps folder) or the pinned file / folder.
@@ -694,6 +722,10 @@ pub fn drag_out(h: HWND) {
         a.drag_pin = None;
         a.m.ddrag = Some((id.clone(), f32::NAN, true));
         a.paint_bar(bar);
+        let b = &a.bars[bar];
+        let r = b.lay.rest[APPS];
+        KEEP.set(Some((R { x: b.origin.0 as f32 + r.x, y: b.origin.1 as f32 + r.y, ..r }, crate::model::PULL_AWAY * b.mon.scale())));
+        OVER.set(false);
         a.bars[bar].lay.icon().round() as u32
     })
     .unwrap_or(32);
@@ -707,17 +739,29 @@ pub fn drag_out(h: HWND) {
     let mut effect = DROPEFFECT_NONE;
     let hr = unsafe { DoDragDrop(&data, &src, DROPEFFECT_LINK, &mut effect) };
     OWN.with(|o| *o.borrow_mut() = None);
+    KEEP.set(None);
     let out = out_result(hr, CAME_BACK.get());
-    with_app(|a| a.dnd_out_done(&id, out));
+    with_app(|a| a.dnd_out_done(bar, &id, out));
     let _ = h;
 }
 
 impl App {
-    fn dnd_out_done(&mut self, id: &str, out: Out) {
+    fn dnd_out_done(&mut self, bar: usize, id: &str, out: Out) {
         self.drag_pin = None;
         self.m.ddrag = None;
         self.m.dock_drop = None;
-        if out == Out::Gone {
+        // let go only a little off its island: the pin stays
+        let near = self.bars.get(bar).is_some_and(|b| {
+            let mut pt = POINT::default();
+            let (x, y) = unsafe {
+                if GetCursorPos(&mut pt).is_err() {
+                    return false;
+                }
+                ((pt.x - b.origin.0) as f32, (pt.y - b.origin.1) as f32)
+            };
+            !crate::model::pulled_away(b.lay.rest[APPS], x, y, crate::model::PULL_AWAY * b.mon.scale())
+        });
+        if out == Out::Gone && !near {
             self.m.cfg.pins.retain(|p| p != id);
             self.m.cfg.pins_set = true;
             self.m.cfg.save();
@@ -849,6 +893,15 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_is_unpinned_only_well_away_from_its_island() {
+        let isl = R { x: 100.0, y: 1000.0, w: 400.0, h: 56.0 };
+        assert!(!crate::model::pulled_away(isl, 300.0, 1020.0, 96.0));
+        assert!(!crate::model::pulled_away(isl, 300.0, 940.0, 96.0));
+        assert!(crate::model::pulled_away(isl, 300.0, 880.0, 96.0));
+        assert!(crate::model::pulled_away(isl, 700.0, 1020.0, 96.0));
+    }
+
+    #[test]
     fn how_a_drag_out_ends() {
         assert_eq!(out_result(DRAGDROP_S_DROP, false), Out::Gone);
         assert_eq!(out_result(DRAGDROP_S_DROP, true), Out::CameBack);
@@ -922,6 +975,11 @@ mod tests {
 
     #[test]
     fn running_app_drop_hands_to_app_and_never_pins() {
+        // shells, the file manager and script runners never get a dropped file
+        for p in [r"C:\Windows\explorer.exe", r"C:\Windows\System32\cmd.exe", "pwsh.exe", r"C:\Py\python3.13.exe", r"C:\n\node.exe"] {
+            assert!(is_host_program(p), "{p}");
+        }
+        assert!(!is_host_program(r"C:\Windows\notepad.exe") && !is_host_program("aumid:Microsoft.Paint_8wekyb3d8bbwe!App"));
         // External file over a running app -> HandToApp (even if a pin slot also matched)
         assert_eq!(classify_bar_drop(false, Some((0, 2)), true), BarDrop::HandToApp(0, 2));
         // Own pin drag back onto the bar -> Pin (reorder)

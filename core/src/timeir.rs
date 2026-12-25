@@ -105,6 +105,12 @@ pub fn merge(official: Vec<Event>, extra: &[Event]) -> Vec<Event> {
     out
 }
 
+/// What the month's cache becomes: the new list when the official year came and it is no shorter than what is
+/// kept, else the new events merged into the kept ones (a partial read never drops occasions).
+fn keep_full(kept: Vec<Event>, new: Vec<Event>, official: bool) -> Vec<Event> {
+    if official && new.len() >= kept.len() { new } else { merge(kept, &new) }
+}
+
 /// The first number after `"key":` in `s`.
 fn num_after(s: &str, key: &str) -> Option<i64> {
     let pat = format!("\"{key}\":");
@@ -241,7 +247,8 @@ pub fn refresh_year(year: i64) -> Res<usize> {
     for jm in months {
         let base: Vec<Event> = official.iter().filter(|e| e.jm == jm).cloned().collect();
         let extra: Vec<Event> = timeir.iter().filter(|e| e.jm == jm).cloned().collect();
-        let mut all = merge(base, &extra);
+        let all = merge(base, &extra);
+        let mut all = keep_full(month(jy, jm).unwrap_or_default(), all, !official.is_empty());
         all.sort_by_key(|e| e.jd);
         n += all.len();
         let list: Vec<Value> = all.iter().map(|e| json!({"day": e.jd, "title": e.title, "holiday": e.holiday})).collect();
@@ -275,6 +282,16 @@ mod tests {
         let m = merge(official, &extra);
         assert_eq!(m.len(), 3, "{m:?}");
         assert!(m.iter().any(|e| e.title == "روز جهانی ایدز"));
+    }
+
+    #[test]
+    fn a_partial_read_keeps_the_full_month() {
+        let ev = |t: &str, d: i64| Event { title: t.into(), holiday: false, jy: 1405, jm: 9, jd: d };
+        let kept = vec![ev("روز نیروی دریایی", 7), ev("روز دانشجو", 16)];
+        let m = keep_full(kept.clone(), vec![ev("روز جهانی ایدز", 10)], false);
+        assert_eq!(m.len(), 3, "{m:?}");
+        assert_eq!(keep_full(kept.clone(), vec![], true), kept);
+        assert_eq!(keep_full(kept.clone(), kept.clone(), true), kept);
     }
 
     // two events cut from the real page (2026-11-28), quotes escaped as in the page data

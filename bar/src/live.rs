@@ -315,6 +315,74 @@ fn probe_window(hw: isize) -> MaxProbe {
     }
 }
 
+/// left, top, right, bottom in screen pixels
+type ScreenRect = (i32, i32, i32, i32);
+
+/// Does a window's frame lie over some of an island? (touching edges do not count)
+fn reaches(win: ScreenRect, isl: ScreenRect) -> bool {
+    win.0 < isl.2 && win.2 > isl.0 && win.1 < isl.3 && win.3 > isl.1
+}
+
+/// The monitor and visible frame (without the invisible resize border) of a window that is on the screen now.
+fn shown_frame(hw: isize) -> Option<(isize, ScreenRect)> {
+    use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    let h = HWND(hw as *mut _);
+    unsafe {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || winlist::cloaked(h) {
+            return None;
+        }
+        let mut r = windows::Win32::Foundation::RECT::default();
+        if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as *mut _, 16).is_err() && GetWindowRect(h, &mut r).is_err() {
+            return None;
+        }
+        let mon = windows::Win32::Graphics::Gdi::MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST).0 as isize;
+        Some((mon, (r.left, r.top, r.right, r.bottom)))
+    }
+}
+
+/// Is the window in front being moved or sized by hand right now?
+fn window_in_move() -> bool {
+    let mut gi = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    unsafe { GetGUIThreadInfo(0, &mut gi) }.is_ok() && gi.flags.0 & GUI_INMOVESIZE.0 != 0
+}
+
+/// The screen edges (ABE_*) that hold an island: the edge each was dragged to, else the bottom.
+fn island_edges(left_off: bool, pos: &[Option<(Edge, f32)>; 3]) -> Vec<u32> {
+    let mut out = vec![];
+    for k in [LEFT, APPS, STATUS] {
+        if k == LEFT && left_off {
+            continue;
+        }
+        let edge = match pos[k].map(|p| p.0) {
+            None | Some(Edge::Bottom) => taskbar::ABE_BOTTOM,
+            Some(Edge::Top) => taskbar::ABE_TOP,
+            Some(Edge::Left) => taskbar::ABE_LEFT,
+            Some(Edge::Right) => taskbar::ABE_RIGHT,
+        };
+        if !out.contains(&edge) {
+            out.push(edge);
+        }
+    }
+    out
+}
+
+/// Is an app window of this monitor above `h` in the stacking order?
+fn covered(h: HWND, monitor: isize) -> bool {
+    let mut w = h;
+    for _ in 0..500 {
+        let Ok(above) = (unsafe { GetWindow(w, GW_HWNDPREV) }) else { return false };
+        if above.0.is_null() {
+            return false;
+        }
+        w = above;
+        let same = unsafe { !IsIconic(w).as_bool() && windows::Win32::Graphics::Gdi::MonitorFromWindow(w, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST).0 as isize == monitor };
+        if same && winlist::is_app_window(w) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The monitors with a maximized app on them (pure rule, for tests).
 fn maxed_monitors(probes: &[MaxProbe]) -> Vec<isize> {
     let mut v: Vec<isize> = probes.iter().filter(|p| p.maximized && !p.minimized && p.visible && !p.cloaked && p.monitor != 0).map(|p| p.monitor).collect();
@@ -543,6 +611,8 @@ struct Bar {
     /// a maximized app is on this monitor (Full screen: its islands go away; Reserve space: the strip under them
     /// shows the app's colours)
     maxed: bool,
+    /// islands a window reaches under (snapped, tall or dragged there): they step aside as for a maximized one
+    under: [bool; 3],
     /// a motion of this bar is running (one more frame after it ends)
     moving: bool,
     /// "Reserve space" with a maximized app: the window under the islands that fills the strip (fill.rs), and
@@ -617,6 +687,12 @@ fn panel_from(kind: PanelKind) -> Option<Hit> {
 }
 
 struct App {
+    /// the windows seen full screen, one per monitor: (monitor, window)
+    full_wins: Vec<(isize, isize)>,
+    /// the open preview was missed by the pointer at the last look: it closes at the second miss
+    preview_miss: bool,
+    /// the window that had the keys before the bar took them (Win+T, Win+B): Esc gives them back
+    focus_back: isize,
     dev: &'static Dev,
     /// text measuring for layout (no target)
     meas: Canvas<'static>,
@@ -750,7 +826,15 @@ fn create_window(class: &str, ex: WINDOW_EX_STYLE, x: i32, y: i32, w: i32, h: i3
     unsafe {
         let inst = GetModuleHandleW(None).ok()?;
         let cls = rtbcore::util::wide(class);
-        CreateWindowExW(ex | WS_EX_NOREDIRECTIONBITMAP, PCWSTR(cls.as_ptr()), PCWSTR(cls.as_ptr()), WS_POPUP, x, y, w, h, None, None, Some(inst.into()), None).ok()
+        // the shadow and magnifier windows only show a picture. WS_EX_TRANSPARENT alone does not let a click through
+        // to another program: that takes a layered window too (which shows once its alpha is set)
+        let through = class == SHADE_CLASS || class == MAG_CLASS;
+        let ex = if through { ex | WS_EX_LAYERED } else { ex };
+        let hw = CreateWindowExW(ex | WS_EX_NOREDIRECTIONBITMAP, PCWSTR(cls.as_ptr()), PCWSTR(cls.as_ptr()), WS_POPUP, x, y, w, h, None, None, Some(inst.into()), None).ok()?;
+        if through {
+            let _ = SetLayeredWindowAttributes(hw, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
+        }
+        Some(hw)
     }
 }
 
@@ -999,13 +1083,13 @@ impl App {
 
     fn build_bars(&mut self) {
         // each monitor's islands go on where they were in the new windows (out, away, or sliding)
-        let old: Vec<(isize, [(f32, f32, std::time::Instant); 3], bool)> = self.bars.iter().map(|b| (b.mon.handle, b.fold, b.maxed)).collect();
+        let old: Vec<(isize, [(f32, f32, std::time::Instant); 3], bool, [bool; 3])> = self.bars.iter().map(|b| (b.mon.handle, b.fold, b.maxed, b.under)).collect();
         self.destroy_bars();
         for mon in monitors::list() {
             let now = std::time::Instant::now();
             // a new monitor: the left island turned off starts away, with no motion
             let first = |k: usize| if k == LEFT && self.m.cfg.left >= 2 { 0.0 } else { 1.0 };
-            let (fold, maxed) = old.iter().find(|o| o.0 == mon.handle).map(|o| (o.1, o.2)).unwrap_or(([0, 1, 2].map(|k| (first(k), first(k), now)), false));
+            let (fold, maxed, under) = old.iter().find(|o| o.0 == mon.handle).map(|o| (o.1, o.2, o.3)).unwrap_or(([0, 1, 2].map(|k| (first(k), first(k), now)), false, [false; 3]));
             let s = mon.scale();
             let strip = crate::baropts::strip_height(&self.m.cfg, s);
             let (x, w) = (mon.rect.left, mon.rect.right - mon.rect.left);
@@ -1019,7 +1103,7 @@ impl App {
             } else {
                 (mon.rect.bottom - strip, strip)
             };
-            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold, maxed, moving: false, fill: None, fill_new: false, stage: None, paints: false });
+            self.bars.push(Bar { isl: vec![], mon, origin: (x, y), size: (w, h), lay: BarLayout::default(), dock: vec![], hover: None, hidden_for_fullscreen: false, glide: None, preview_wait: None, mag_x: 0.0, mag: (0.0, 0.0, std::time::Instant::now()), magwin: None, shade: None, shade_key: None, fold, maxed, under, moving: false, fill: None, fill_new: false, stage: None, paints: false });
         }
         self.last_rebuild = Some(std::time::Instant::now());
         self.reserve_strip();
@@ -1050,8 +1134,23 @@ impl App {
         self.raise_panel();
     }
 
-    /// The strip each monitor keeps free in "Reserve space" (pixels at its bottom): the full-width bar's height, or
-    /// the islands' band when one of them is in the bottom row. None: no strip.
+    /// Every edge of its monitor the bar keeps free in "Reserve space": (ABE_* edge, pixels).
+    fn keeps(&self, b: &Bar) -> Vec<(u32, i32)> {
+        let c = &self.m.cfg;
+        if !c.reserves() || self.m.standalone {
+            return vec![];
+        }
+        if c.full {
+            return self.strip_px(b).map(|p| (if p < 0 { taskbar::ABE_TOP } else { taskbar::ABE_BOTTOM }, p.abs())).into_iter().collect();
+        }
+        // an upright island is as wide as a lying one is tall
+        let px = ((crate::baropts::size_metrics(c.icon_size).isl_h + EDGE * 2.0) * b.mon.scale()).ceil() as i32;
+        island_edges(c.left >= 2, &c.isl_pos).into_iter().map(|e| (e, px)).collect()
+    }
+
+    /// The strip on the bar's main edge in "Reserve space" (pixels at the bottom, negative: at the top): the
+    /// full-width bar's height, or the islands' band when one of them is in the bottom row. None: no strip there.
+    /// The strip window under the islands follows it.
     fn strip_px(&self, b: &Bar) -> Option<i32> {
         let c = &self.m.cfg;
         if !c.reserves() || self.m.standalone {
@@ -1139,7 +1238,7 @@ impl App {
     /// Applied by the taskbar holder (only while it hides Windows' taskbar), once quick changes settle; every
     /// restore gives the strip back.
     fn reserve_strip(&self) {
-        let v = self.bars.iter().filter_map(|b| self.strip_px(b).map(|px| (b.mon.rect, px))).collect();
+        let v = self.bars.iter().flat_map(|b| self.keeps(b).into_iter().map(|(edge, px)| (b.mon.rect, edge, px))).collect();
         rtbcore::taskbar::set_reserve(v);
     }
 
@@ -1161,6 +1260,8 @@ impl App {
     }
 
     fn paint_bar_now(&mut self, i: usize) {
+        // a dialog in front stands for its app's window
+        let front = winlist::front_of(self.m.fg, &self.m.windows);
         let t = bar_theme(&self.m);
         let multi = self.bars.len() > 1;
         self.m.bar_i = i;
@@ -1175,9 +1276,9 @@ impl App {
         let old_keys: Vec<String> = b.dock.iter().map(|d| d.key.clone()).collect();
         let mut lost = false;
         b.dock = if self.m.cfg.never_combine {
-            crate::baropts::dock_uncombined(&self.m.cfg.pins, &self.m.apps, &self.m.windows, self.m.fg, monitor)
+            crate::baropts::dock_uncombined(&self.m.cfg.pins, &self.m.apps, &self.m.windows, front, monitor)
         } else {
-            dock(&self.m.cfg.pins, &self.m.apps, &self.m.windows, self.m.fg, monitor)
+            dock(&self.m.cfg.pins, &self.m.apps, &self.m.windows, front, monitor)
         };
         dnd::apply_run_order(&mut b.dock, &self.m.run_order);
         crate::signs::forget_gone(&mut self.m);
@@ -1544,6 +1645,7 @@ impl App {
 
     /// What follows once bar `i` shows `lay` (`moved`: its tiles are others than before).
     fn bar_painted(&mut self, i: usize, lay: BarLayout, moved: bool) {
+        let multi = self.bars.len() > 1;
         let b = &mut self.bars[i];
         // where each window's button is on the screen: Windows minimizes the window into it and brings it back out
         // of it (the tile's resting place, also while its island is away)
@@ -1552,7 +1654,9 @@ impl App {
             if let Some(r) = lay.rest_hit(Hit::Dock(k)) {
                 let (x, y) = (b.origin.0 as f32 + r.x, b.origin.1 as f32 + r.y);
                 let rc = [x.round() as i16, y.round() as i16, (x + r.w).round() as i16, (y + r.h).round() as i16];
-                mins.extend(d.windows.iter().map(|w| (*w, rc)));
+                // a pin may stand for windows of another screen: those minimize into their own bar
+                let here = |w: &&isize| !multi || self.m.windows.iter().any(|x| x.hwnd == **w && x.monitor == b.mon.handle);
+                mins.extend(d.windows.iter().filter(here).map(|w| (*w, rc)));
             }
         }
         winlist::set_min_rects(b.mon.handle, mins);
@@ -1746,6 +1850,7 @@ impl App {
             } else if matches!(kind, PanelKind::Preview(_)) {
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
                 let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+                self.preview_miss = false;
                 SetTimer(Some(main), T_PREVIEW_CLOSE, 250, None);
             } else {
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
@@ -2226,6 +2331,15 @@ impl App {
             self.rebuild_device();
         }
         self.shell_check();
+        // the settings file was held by another program at the start: taken up as soon as it opens
+        if let Some(mut c) = Config::read_held() {
+            c.blur = blur_now(c.transp);
+            self.m.cfg = c;
+            if self.m.ws.list.len() == 1 {
+                self.m.ws = crate::workspaces::Workspaces::new(&self.m.cfg.workspaces);
+            }
+            self.request_rebuild();
+        }
         menuhost::follow_look(&self.m);
         // a window of an admin app that hid or closed sends us nothing: look again every second (cheap)
         winlist::resync();
@@ -2303,8 +2417,19 @@ impl App {
     fn check_fullscreen(&mut self) {
         let fg = unsafe { GetForegroundWindow() };
         let full = fullscreen::fullscreen_monitor(fg);
+        if let Some(mon) = full {
+            self.full_wins.retain(|x| x.0 != mon);
+            self.full_wins.push((mon, fg.0 as isize));
+        }
+        self.full_wins.retain(|&(mon, h)| {
+            let h = HWND(h as *mut _);
+            fullscreen::fullscreen_monitor(h) == Some(mon) && !unsafe { IsIconic(h).as_bool() }
+        });
+        let fg_mon = monitors::of_window(fg).map(|m| m.handle);
         for b in &mut self.bars {
-            let hide = full == Some(b.mon.handle);
+            // a film on this screen stays without the bar while the user works on another one, until something
+            // comes over it or takes the keys on its own screen
+            let hide = full == Some(b.mon.handle) || self.full_wins.iter().any(|&(mon, h)| mon == b.mon.handle && fg_mon != Some(mon) && !covered(HWND(h as *mut _), mon));
             if hide != b.hidden_for_fullscreen {
                 b.hidden_for_fullscreen = hide;
                 for i in &b.isl {
@@ -2322,7 +2447,7 @@ impl App {
     fn hiding(&self, i: usize, k: usize) -> bool {
         let c = &self.m.cfg;
         let Some(b) = self.bars.get(i) else { return false };
-        (k == LEFT && c.left >= 2) || c.auto_hide || (b.maxed && c.gives_way(k))
+        (k == LEFT && c.left >= 2) || c.auto_hide || ((b.maxed || b.under[k]) && c.gives_way(k))
     }
 
     /// The pointer reached island `k` (its handle, or the island on its way out): it slides in.
@@ -2395,7 +2520,13 @@ impl App {
 
     /// Which monitors have a maximized app now (a window of the bar's list, or the self-test's own window,
     /// that is maximized, shown, not minimized and on this virtual desktop). Its islands go away (option).
+    /// The same pass finds the islands a window reaches under. While a window is being moved or sized nothing
+    /// changes (the islands would come and go under it): it is decided when the move ends.
     fn check_maximized(&mut self) {
+        if window_in_move() {
+            return;
+        }
+        let frames: Vec<(isize, ScreenRect)> = self.m.windows.iter().map(|w| w.hwnd).chain((self.test_win != 0).then_some(self.test_win)).filter_map(shown_frame).collect();
         let mut probes: Vec<MaxProbe> = self.m.windows.iter().map(|w| probe_window(w.hwnd)).collect();
         if self.test_win != 0 {
             probes.push(probe_window(self.test_win));
@@ -2406,6 +2537,25 @@ impl App {
             let m = on.contains(&b.mon.handle);
             if m != b.maxed {
                 b.maxed = m;
+                changed = true;
+            }
+            // each island's resting place on the screen (the same while it is away)
+            let mut under = [0, 1, 2].map(|k| {
+                let r = b.lay.rest[k];
+                let (x, y) = (b.origin.0 as f32 + r.x, b.origin.1 as f32 + r.y);
+                let mut isl = (x as i32, y as i32, (x + r.w) as i32, (y + r.h) as i32);
+                // the full-width bar reaches from side to side, also between its groups
+                if self.m.cfg.full {
+                    (isl.0, isl.2) = (b.mon.rect.left, b.mon.rect.right);
+                }
+                r.w > 0.0 && r.h > 0.0 && frames.iter().any(|f| f.0 == b.mon.handle && reaches(f.1, isl))
+            });
+            // the full-width bar is one bar: under any part of it, all of it goes
+            if self.m.cfg.full {
+                under = [under.contains(&true); 3];
+            }
+            if under != b.under {
+                b.under = under;
                 changed = true;
             }
         }
@@ -2439,8 +2589,25 @@ impl App {
         }
     }
 
+    /// The app that was in front before the bar took the keys gets them again.
+    fn give_focus_back(&mut self) {
+        let h = HWND(std::mem::take(&mut self.focus_back) as *mut _);
+        unsafe {
+            if !h.0.is_null() && IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
+                let _ = SetForegroundWindow(h);
+            }
+        }
+    }
+
     /// Focus a bar island (`Win+T` -> APPS, `Win+B` -> STATUS); pressing `Win+T` again cycles items.
     fn focus_bar(&mut self, bar: usize, island: usize) {
+        let fg = unsafe { GetForegroundWindow() };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+        // a second Win+T, or one of our own pages in front: the app remembered before stays
+        if pid != 0 && pid != std::process::id() {
+            self.focus_back = fg.0 as isize;
+        }
         self.close_panel();
         let Some(b) = self.bars.get(bar) else { return };
         let next_hit = if let Some((bi, cur)) = self.m.bar_focus {
@@ -2543,7 +2710,7 @@ impl App {
     /// Run a dock item's app as administrator (Windows asks first).
     fn run_dock_admin(&mut self, bar: usize, d: usize) {
         let id = self.bars.get(bar).and_then(|b| b.dock.get(d)).and_then(|x| x.app_id.clone());
-        if let Some(tg) = id.and_then(|id| self.m.apps.iter().find(|a| a.id == id)).map(|a| if a.path.is_empty() { a.launch_target() } else { a.path.clone() }) {
+        if let Some(tg) = id.and_then(|id| crate::model::admin_target(&id, &self.m.apps)) {
             shell_bg("runas", util::wide(&tg));
         }
     }
@@ -2661,8 +2828,8 @@ impl App {
                 }
                 return;
             }
-            let fg = unsafe { GetForegroundWindow().0 as isize };
-            let pos = d.windows.iter().position(|w| *w == fg).map(|p| (p + 1) % d.windows.len()).unwrap_or(0);
+            let fg = winlist::front_of(unsafe { GetForegroundWindow().0 as isize }, &self.m.windows);
+            let pos = d.windows.iter().position(|w| *w == fg).map(|p| (p + 1) % d.windows.len()).unwrap_or_else(|| newest_used(&d.windows, &self.m.windows));
             let h = HWND(d.windows[pos] as *mut _);
             unsafe {
                 if IsIconic(h).as_bool() {
@@ -2819,13 +2986,13 @@ impl App {
             }
             return;
         }
-        let fg = unsafe { GetForegroundWindow().0 as isize };
+        let fg = winlist::front_of(unsafe { GetForegroundWindow().0 as isize }, &self.m.windows);
         unsafe {
             if d.windows.len() == 1 && d.windows[0] == fg && !page_was_open {
                 let _ = ShowWindowAsync(HWND(fg as *mut _), SW_MINIMIZE);
                 return;
             }
-            let pos = d.windows.iter().position(|w| *w == fg).map(|p| if page_was_open { p } else { (p + 1) % d.windows.len() }).unwrap_or(0);
+            let pos = d.windows.iter().position(|w| *w == fg).map(|p| if page_was_open { p } else { (p + 1) % d.windows.len() }).unwrap_or_else(|| newest_used(&d.windows, &self.m.windows));
             let h = HWND(d.windows[pos] as *mut _);
             if IsIconic(h).as_bool() {
                 let _ = ShowWindowAsync(h, SW_RESTORE);
@@ -3637,7 +3804,7 @@ impl App {
             }
             MenuAct::RunAdmin => {
                 if let Some(d) = &item {
-                    let target = self.m.apps.iter().find(|a| Some(&a.id) == d.app_id.as_ref()).map(|a| if a.path.is_empty() { a.launch_target() } else { a.path.clone() });
+                    let target = d.app_id.as_deref().and_then(|id| crate::model::admin_target(id, &self.m.apps));
                     if let Some(tg) = target {
                         let w = util::wide(&tg);
                         shell_bg("runas", w);
@@ -3669,7 +3836,7 @@ impl App {
                 // every window of the app stays above the others (or stops); none takes the focus
                 for hw in item.map(|d| d.windows).unwrap_or_default() {
                     unsafe {
-                        let _ = SetWindowPos(HWND(hw as *mut _), Some(if on { HWND_NOTOPMOST } else { HWND_TOPMOST }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        let _ = SetWindowPos(HWND(hw as *mut _), Some(if on { HWND_NOTOPMOST } else { HWND_TOPMOST }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
                     }
                 }
             }
@@ -3826,7 +3993,8 @@ impl App {
 
     /// Switch workspace: hide the old one's windows, show the new one's (crash-safe list on disk).
     fn switch_ws(&mut self, to: usize) {
-        let (hide, show) = self.m.ws.switch(to);
+        // only what is on screen now is hidden (a window closed to the tray stays closed), only that comes back
+        let (hide, show) = self.m.ws.switch(to, |h| unsafe { IsWindowVisible(HWND(h as *mut _)).as_bool() });
         // the list is written first, so a crash between the two steps still shows everything again
         taskbar::save_hidden_windows(&self.m.ws.hidden());
         unsafe {
@@ -4350,9 +4518,11 @@ impl App {
             let Some(tr) = p.sliders.get(i).copied() else { return };
             let v = (((x - tr.x) / tr.w).clamp(0.0, 1.0) * 100.0).round() as u32;
             if i == 0 {
+                self.m.status.muted &= v <= self.m.status.volume;
                 self.m.status.volume = v;
                 set_level(None, Some(v));
             } else if let Some(ss) = self.m.qdata.sessions.get_mut(i - 1) {
+                ss.muted &= v <= ss.volume;
                 ss.volume = v;
                 mix(ss.pid, v, ss.muted);
             }
@@ -4366,6 +4536,7 @@ impl App {
             self.m.status.brightness = Some(v);
             set_level(Some(v), None);
         } else {
+            self.m.status.muted &= v <= self.m.status.volume;
             self.m.status.volume = v;
             set_level(None, Some(v));
         }
@@ -4688,7 +4859,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let k = VIRTUAL_KEY(wp.0 as u16);
             let (_, shift) = key_mods();
             match k {
-                VK_ESCAPE => a.unfocus_bar(),
+                VK_ESCAPE => {
+                    a.unfocus_bar();
+                    a.give_focus_back();
+                }
                 VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
                     let delta = if matches!(k, VK_LEFT | VK_UP) { -1 } else { 1 };
                     if let Some(b) = a.bars.get(bi) {
@@ -4942,7 +5116,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             // carried along the bar; well above it, dropping unpins (Sajjad 2026-11-28: drag in, out, around)
             let s = a.bars[i].mon.scale();
-            let off = a.bars[i].lay.off_apps(x, y, 36.0 * s);
+            let off = a.bars[i].lay.off_apps(x, y, crate::model::PULL_AWAY * s);
             a.m.ddrag = Some((id.clone(), along, off));
             // the magnifier steps aside while an icon is carried
             {
@@ -5317,6 +5491,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 match a.bars[i].lay.hit(pt.x as f32 + ox, pt.y as f32 + oy) {
                     Some(Hit::Quick) => {
                         let v = (a.m.status.volume as i32 + delta.signum() * 2).clamp(0, 100) as u32;
+                        a.m.status.muted &= v <= a.m.status.volume;
                         a.m.status.volume = v;
                         set_level(None, Some(v));
                         a.paint_bar(i);
@@ -5324,8 +5499,8 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     Some(Hit::Dock(d)) => {
                         // Scroll wheel over a multi-window dock icon cycles through that app's windows
                         if let Some(wins) = a.bars[i].dock.get(d).filter(|x| x.windows.len() > 1).map(|x| x.windows.clone()) {
-                            let fg = unsafe { GetForegroundWindow().0 as isize };
-                            let cur = wins.iter().position(|&w| w == fg).unwrap_or(0);
+                            let fg = winlist::front_of(unsafe { GetForegroundWindow().0 as isize }, &a.m.windows);
+                            let cur = wins.iter().position(|&w| w == fg).unwrap_or_else(|| newest_used(&wins, &a.m.windows));
                             let next = if delta < 0 { (cur + 1) % wins.len() } else { (cur + wins.len() - 1) % wins.len() };
                             let target = HWND(wins[next] as *mut _);
                             unsafe {
@@ -5520,7 +5695,9 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_QUERYENDSESSION if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) => return LRESULT(1),
         WM_ENDSESSION if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) => {
             if wp.0 != 0 {
-                taskbar::mark_session_ending();
+                if !taskbar::closes_only_us(lp.0, taskbar::session_ending()) {
+                    taskbar::mark_session_ending();
+                }
                 crate::model::flush_config();
                 unsafe { PostQuitMessage(0) };
             }
@@ -5691,7 +5868,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let on_panel = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
             let on_tile = a.bars.iter().any(|b| matches!(b.hover, Some(Hit::Dock(d)) if b.dock.get(d).is_some_and(|x| !x.windows.is_empty())));
             let dnd_active = a.m.dnd_hover_dock.is_some() || a.m.dnd_hover_preview.is_some();
-            if !on_panel && !on_tile && !dnd_active {
+            // one miss can be the pointer on its way across the gap between the tile and the preview
+            if on_panel || on_tile || dnd_active {
+                a.preview_miss = false;
+            } else if std::mem::replace(&mut a.preview_miss, true) {
+                a.preview_miss = false;
                 a.close_panel();
                 unsafe {
                     let _ = KillTimer(Some(h), T_PREVIEW_CLOSE);
@@ -6079,7 +6260,9 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     a.m.windows.retain(|w| rtbcore::vdesk::on_current(w.hwnd));
                 }
                 let visible: Vec<isize> = a.m.windows.iter().map(|w| w.hwnd).collect();
-                a.m.ws.sync(&visible, |h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() });
+                if a.m.ws.sync(&visible, |h| unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() }) {
+                    taskbar::save_hidden_windows(&a.m.ws.hidden());
+                }
                 a.m.fg = unsafe { GetForegroundWindow().0 as isize };
                 // the apps that ask for attention, and since when (a new call pulses and brings a hidden bar back)
                 let calling: Vec<isize> = a.m.windows.iter().filter(|w| w.attention).map(|w| w.hwnd).collect();
@@ -6115,6 +6298,16 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(h, m, wp, lp) }
+}
+
+/// A worker learned something the bars show: lay them out again.
+pub fn ask_repaint() {
+    let main = MAIN_HWND.load(Ordering::SeqCst);
+    if main != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(main as *mut _)), WM_WINS, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -6896,7 +7089,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
             }
         });
     }
-    let app = App { dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), ai_slot: Arc::new(Mutex::new(None)), device_lost: false, setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, jump_tx, jump_slot, jump_seq: 0, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_run: None, drag_tray: None, overflow_tip: crate::trayui::OverflowTip::default(), drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), tray_on: target.is_some(), show_desk: crate::showdesk::ShowDesktop::default(), secs_on: false, tray_dbl: false, focus_hwnd: 0, shell_seen: taskbar::shell_came(), apps_again: false, menu_on: None };
+    let app = App { full_wins: vec![], preview_miss: false, focus_back: 0, dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), ai_slot: Arc::new(Mutex::new(None)), device_lost: false, setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, jump_tx, jump_slot, jump_seq: 0, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_run: None, drag_tray: None, overflow_tip: crate::trayui::OverflowTip::default(), drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), tray_on: target.is_some(), show_desk: crate::showdesk::ShowDesktop::default(), secs_on: false, tray_dbl: false, focus_hwnd: 0, shell_seen: taskbar::shell_came(), apps_again: false, menu_on: None };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();
@@ -7242,8 +7435,8 @@ impl App {
                 format!("max {} out {:?} windows {} glass {} strip {:?} fill {}", b.maxed, b.fold.map(|f| f.1), b.isl.len(), if shaped { format!("{glass}/{}", b.isl.len()) } else { "dwm".into() }, self.strip_px(b), b.fill.is_some())
             })
             .collect();
-        let asked: Vec<i32> = rtbcore::taskbar::reserve_now().iter().map(|x| x.1).collect();
-        let want: Vec<i32> = self.bars.iter().filter_map(|b| self.strip_px(b)).collect();
+        let asked: Vec<(u32, i32)> = rtbcore::taskbar::reserve_now().iter().map(|x| (x.1, x.2)).collect();
+        let want: Vec<(u32, i32)> = self.bars.iter().flat_map(|b| self.keeps(b)).collect();
         format!(
             "full {} maximized {} left {} places {:?} rebuild due {} | {} | strip asked {:?} {}",
             c.full,
@@ -7444,6 +7637,12 @@ mod island_tests {
     #[test]
     fn maximized_apps_per_monitor() {
         let p = |monitor: isize, maximized: bool| MaxProbe { monitor, maximized, minimized: false, visible: true, cloaked: false };
+        // a snapped window over the right half reaches the island there; one that ends above it does not
+        assert!(reaches((960, 0, 1920, 1080), (1500, 1012, 1910, 1070)));
+        assert!(!reaches((0, 0, 960, 1080), (1500, 1012, 1910, 1070)));
+        assert!(!reaches((960, 0, 1920, 1012), (1500, 1012, 1910, 1070)));
+        assert_eq!(island_edges(false, &[None, None, Some((Edge::Top, 1.0))]), vec![taskbar::ABE_BOTTOM, taskbar::ABE_TOP]);
+        assert_eq!(island_edges(true, &[Some((Edge::Top, 0.0)), Some((Edge::Left, 0.5)), Some((Edge::Right, 0.5))]), vec![taskbar::ABE_LEFT, taskbar::ABE_RIGHT]);
         assert!(maxed_monitors(&[]).is_empty());
         assert_eq!(maxed_monitors(&[p(1, false), p(2, true), p(2, true)]), vec![2]);
         // minimized, hidden (workspaces), on another virtual desktop (cloaked), or gone: not there

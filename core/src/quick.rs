@@ -658,7 +658,7 @@ fn stop_tool(exe: &str) -> Res<()> {
         if vk == VK_LWIN {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
-        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, ..Default::default() } } }
+        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: flags, dwExtraInfo: crate::winkey::OWN_TAG, ..Default::default() } } }
     };
     let seq: Vec<INPUT> = keys.iter().map(|k| key(*k, false)).chain(keys.iter().rev().map(|k| key(*k, true))).collect();
     unsafe { SendInput(&seq, size_of::<INPUT>() as i32) };
