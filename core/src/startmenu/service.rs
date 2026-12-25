@@ -5,6 +5,7 @@
 use super::cats::{self, Answer, Others};
 use super::installs::{self, Times};
 use super::recent::{self, OpenedFile};
+use super::pc;
 use super::sets::{self, States};
 use super::store::{self, Seen, State, Store};
 use super::usage::Usage;
@@ -56,6 +57,7 @@ enum Look {
     Recent,
     Sort,
     State(&'static str),
+    Facts(pc::Part),
 }
 
 enum Answered {
@@ -64,6 +66,7 @@ enum Answered {
     /// (id, answer, keep it for good)
     Sort(Vec<(String, Answer, bool)>),
     State(Option<Ctl>),
+    Facts(pc::Facts),
     /// it failed or broke
     Nothing,
 }
@@ -263,6 +266,7 @@ struct Core {
     files: Vec<OpenedFile>,
     starts: Vec<(String, u64)>,
     states: States,
+    facts: HashMap<&'static str, Fact>,
     recents: Arc<Mutex<recent::Files>>,
     lanes: Lanes,
     last: Option<Arc<Snapshot>>,
@@ -315,6 +319,7 @@ impl Core {
             files: vec![],
             starts: vec![],
             states: States::new(),
+            facts: HashMap::new(),
             recents: Default::default(),
             lanes: Default::default(),
             last: None,
@@ -342,6 +347,7 @@ impl Core {
         self.look(Look::Recent);
         self.look(Look::State("bright"));
         self.look(Look::State("bt"));
+        self.look_facts();
         loop {
             let next = self.due.values().min().copied();
             let first = match next {
@@ -472,6 +478,7 @@ impl Core {
                 Box::new(move || Answered::Recent(r.lock().map(|mut r| r.read()).unwrap_or_default(), recent::started()))
             }
             Look::State(id) => Box::new(move || Answered::State(sets::read(id).map(|x| x.1))),
+            Look::Facts(p) => Box::new(move || Answered::Facts(pc::read(p))),
             Look::Sort => {
                 let known = |a: &App| self.store.cats.contains_key(&a.id);
                 let new: Vec<App> = self.apps.iter().filter(|a| !known(a)).cloned().collect();
@@ -494,15 +501,26 @@ impl Core {
         self.due.insert(d, Instant::now() + Duration::from_millis(ms));
     }
 
+    fn look_facts(&mut self) {
+        pc::PARTS.into_iter().for_each(|p| self.look(Look::Facts(p)));
+    }
+
+    /// The settings as they are now: switches, sliders, and what the page says about the PC.
+    fn look_settings(&mut self) {
+        let now: Vec<_> = sets::quick_states().into_iter().filter(|(id, _)| !self.dry && !self.busy(id)).collect();
+        self.states.extend(now);
+        self.look(Look::State("bright"));
+        self.look(Look::State("bt"));
+        self.look_facts();
+    }
+
     fn take(&mut self, m: Msg) {
         match m {
             Msg::Act(a) => self.act(a),
             Msg::Started(id) => self.count_start(&id),
             Msg::Opened => {
-                self.states.extend(sets::quick_states().into_iter().filter(|(id, _)| !self.dry && !self.busy(id)).collect::<Vec<_>>());
                 self.look(Look::Recent);
-                self.look(Look::State("bright"));
-                self.look(Look::State("bt"));
+                self.look_settings();
                 if self.apps.is_empty() {
                     self.look(Look::Apps);
                 }
@@ -538,9 +556,14 @@ impl Core {
                 }
             }
             Msg::State(id, c) => {
+                // (told again even when it is as before: the menu may show a wish that Windows refused)
+                self.last = None;
                 if let Some(c) = c.filter(|_| !self.busy(id)) {
                     self.states.insert(id, c);
                     self.later(Due::Cache, 2000);
+                }
+                if id == "bt" {
+                    self.look(Look::Facts(pc::Part::Bt));
                 }
             }
             Msg::Flush(_) | Msg::Stop(_) => {}
@@ -565,6 +588,14 @@ impl Core {
                     } else {
                         self.loose.insert(id, a);
                     }
+                }
+            }
+            Answered::Facts(v) => {
+                for (id, f) in v {
+                    match f {
+                        Some(f) => self.facts.insert(id, f),
+                        None => self.facts.remove(id),
+                    };
                 }
             }
             Answered::State(c) => {
@@ -744,7 +775,7 @@ impl Core {
         let favs = store::shown(&self.store.favs, |id| there.contains(id));
         let starts = recent::last_starts(&apps, self.starts.iter().map(|(k, t)| (k.as_str(), *t)).chain(self.usage.last()));
         let recent = recent::list(&apps, &starts, &self.store.seen, &self.files, &self.store.hidden, |id| favs::has(&favs, id), now);
-        Snapshot { apps, favs, recent, sets: sets::list(&self.states), all_cats: self.store.all_cats, split: self.store.split, icon: super::icon_step(self.store.icon as u64) }
+        Snapshot { apps, favs, recent, sets: sets::list(&self.states), facts: self.facts.clone(), all_cats: self.store.all_cats, split: self.store.split, icon: super::icon_step(self.store.icon as u64) }
     }
 
     /// Tell the menu when something shown changed. Before the first list of apps, or while the file is held, there is
@@ -936,6 +967,7 @@ impl Core {
             }),
             Act::Switch { id, on } => self.set(a, id, Wish::On(on), Ctl::Switch(on)),
             Act::Slider { id, v } => self.set(a, id, Wish::To(v), Ctl::Slider(v.clamp(0.0, 1.0))),
+            Act::Facts => self.look_settings(),
             Act::Page(id) => match sets::page(id) {
                 Some(p) => {
                     let mode = self.mode();
@@ -979,9 +1011,11 @@ impl Core {
             _ => false,
         };
         if !fits {
+            // the menu showed the wish already: it gets the truth again
+            self.last = None;
             return self.failed(act, "This PC does not offer it");
         }
-        self.states.insert(id, shown);
+        let before = self.states.insert(id, shown);
         let Ok(mut l) = self.lanes.lock() else { return };
         let lane = l.entry(id).or_insert((None, false));
         lane.0 = Some(w);
@@ -1009,7 +1043,7 @@ impl Core {
                 .err();
             }
             // what Windows made of it; a monitor answers with the old value for a moment, so it is asked only on failure
-            let state = if mode == Mode::DryRun || (bad.is_none() && id == "bright") { None } else { sets::read(id).map(|x| x.1) };
+            let state = if mode == Mode::DryRun || (bad.is_none() && id == "bright") { None } else { sets::read(id).map(|x| x.1).or(before.filter(|_| bad.is_some())) };
             let _ = tx.send(Msg::State(id, state));
             if let Some(why) = bad {
                 tell(News::Failed { act, why });

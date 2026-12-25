@@ -1,12 +1,18 @@
-//! The settings of the menu, in the design page's order: the first 14 stand on its settings page, the rest only search
-//! finds. Real states; a change is made only with `Mode::Apply`.
+//! The settings of the menu. Search finds them all; some stand on the settings page. Real states; a change is made only
+//! with `Mode::Apply`.
 use super::{Ctl, Set};
 use crate::settings::{self, Mode};
 use crate::util::Res;
 use std::collections::HashMap;
 
-/// How many stand on the settings page.
-pub const ON_PAGE: usize = 14;
+/// What stands on the settings page. The tiles: switched every day.
+pub const TILES: [&str; 4] = ["dark", "night", "bt", "dnd"];
+/// The sliders (the menu adds its own icon size).
+pub const SLIDERS: [&str; 2] = ["bright", "mspeed"];
+/// The cells that open Windows' own page: first what he sees, hears and types with, then the PC itself.
+pub const CELLS: [&str; 8] = ["display", "wall", "sound", "keyb", "disk", "start", "defs", "upd"];
+/// The taskbar's own settings: the menu opens them, not Windows.
+pub const BAR: &str = "bar";
 
 struct Def {
     id: &'static str,
@@ -44,6 +50,7 @@ const DEFS: &[Def] = &[
     d("defs", "Default apps", "browser open with برنامه پیش‌فرض مرورگر", Page, "ms-settings:defaultapps"),
     d("disk", "Storage", "space disk clean فضای ذخیره‌سازی دیسک حافظه پاکسازی", Page, "ms-settings:storagesense"),
     d("upd", "Windows Update", "restart version آپدیت به‌روزرسانی بروزرسانی ویندوز", Page, "ms-settings:windowsupdate"),
+    d(BAR, "Taskbar settings", "start bar islands icons نوار وظیفه تسک‌بار تنظیمات نوار", Page, ""),
     d("all", "All settings", "control system همه تنظیمات سیستم", Page, "ms-settings:"),
     d("clock", "Date and time", "timezone calendar تاریخ ساعت زمان منطقه تقویم", Page, "ms-settings:dateandtime"),
     d("user", "Your account", "sign in password picture حساب کاربری رمز عکس اکانت", Page, "ms-settings:yourinfo"),
@@ -203,9 +210,12 @@ mod tests {
             assert_eq!((m.id, m.name, c), (t[0].as_str().unwrap(), t[1].as_str().unwrap(), t[2].as_str().unwrap()));
             assert!(m.words.starts_with(t[3].as_str().unwrap()), "{}: the page's words first", m.id);
             assert!(m.words.chars().any(|c| c > '\u{0600}'), "{}: Persian words too", m.id);
-            assert_eq!(page(m.id).is_none(), m.ctl == Ctl::Power);
+            assert_eq!(page(m.id).is_none(), m.ctl == Ctl::Power || m.id == BAR);
         }
-        assert_eq!(mine[ON_PAGE - 1].id, "all");
+        // what stands on the page is there, each of its kind
+        let is = |id: &str, f: fn(&Ctl) -> bool| mine.iter().any(|s| s.id == id && f(&s.ctl));
+        assert!(TILES.iter().all(|i| is(i, |c| matches!(c, Ctl::Switch(_)))) && SLIDERS.iter().all(|i| is(i, |c| matches!(c, Ctl::Slider(_)))));
+        assert!(CELLS.iter().chain(&[BAR, "all"]).all(|i| is(i, |c| *c == Ctl::Page)));
         // not known here: a row that opens its page
         assert!(list(&States::new()).iter().all(|s| matches!(s.ctl, Ctl::Page | Ctl::Power)));
     }

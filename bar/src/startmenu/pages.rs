@@ -3,6 +3,7 @@
 use super::edit::Edit;
 use super::icons::{Icon, Pict, sign_icon};
 use super::parts::*;
+use super::setview::SetPage;
 use super::popup::{shade_around, shade_picture};
 use super::respage::ResPage;
 use super::scene::*;
@@ -16,7 +17,7 @@ use windows::core::{HSTRING, Interface, Result, h};
 
 pub const BACK: BtnLook = BtnLook { h: 30.0, pad: (11.0, 11.0), gap: 7.0, sign: 17.0, weight: 600, rad: 9.0, ink: |t| (t.tx, t.tx) };
 const UNDO: BtnLook = BtnLook { h: 30.0, pad: (11.0, 11.0), gap: 7.0, sign: 17.0, weight: 600, rad: 9.0, ink: |t| (t.acc, t.acc) };
-const SHOWALL: BtnLook = BtnLook { h: 30.0, pad: (11.0, 11.0), gap: 7.0, sign: 17.0, weight: 500, rad: 9.0, ink: |t| (t.tx2, t.tx2) };
+pub const SHOWALL: BtnLook = BtnLook { h: 30.0, pad: (11.0, 11.0), gap: 7.0, sign: 17.0, weight: 500, rad: 9.0, ink: |t| (t.tx2, t.tx2) };
 const DONE: BtnLook = BtnLook { h: 30.0, pad: (16.0, 16.0), gap: 7.0, sign: 17.0, weight: 600, rad: 9.0, ink: |t| (t.acc_ink, t.acc_ink) };
 const ALLB: BtnLook = BtnLook { h: 36.0, pad: (12.0, 13.0), gap: 9.0, sign: 17.0, weight: 600, rad: 11.0, ink: |t| (t.acc, t.tx) };
 
@@ -114,6 +115,9 @@ impl Bar {
             self.hot = on;
             self.look(cx);
         }
+    }
+    pub fn tint(&mut self, cx: &Cx, ms: f32) {
+        self.shape.fill.go(&cx.k, cx.t.tx2, ms);
     }
     /// The thumb when the list is scrolled by `part` of its way, in the page.
     pub fn thumb(&self, cx: &Cx, part: f32) -> R {
@@ -1541,98 +1545,13 @@ pub fn set_sign(id: &str) -> &'static str {
         "battery" => "bat",
         "start" | "p-off" => "power",
         "p-lock" => "lock",
+        "bar" => "bar",
+        "iconsize" => "grid",
         "p-sleep" => "moon",
         "p-restart" => "restart",
         "p-out" => "out",
         _ => "gear",
     }
-}
-
-pub struct SetRow {
-    pub id: &'static str,
-    pub root: Node,
-    icon: Icon,
-    label: Label,
-    pub knob: Option<Knob>,
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-}
-
-pub struct SetPage {
-    pub p: Page,
-    pub back: Btn,
-    pub rows: Vec<SetRow>,
-}
-
-impl SetPage {
-    fn new(cx: &Cx, into: &VisualCollection) -> Result<SetPage> {
-        let z = &cx.z;
-        let p = Page::new(cx, z.p(16.0), into)?;
-        let mut back = Btn::new(cx, Some("back"), Some("Settings"), &BACK, None, &p.c)?;
-        back.at(cx, 0.0, ((z.hd - z.p(30.0)) / 2.0).round());
-        Ok(SetPage { p, back, rows: vec![] })
-    }
-    /// The first 14 settings and the menu's own icon size, two columns of eight.
-    pub fn fill(&mut self, cx: &Cx, d: &Snapshot, size: &rtbcore::startmenu::Set) -> Result<()> {
-        let (k, z) = (&cx.k, &cx.z);
-        let w = ((z.bw - z.gap) / 2.0).round();
-        let rh = z.gh / 8.0;
-        for (i, s) in d.sets.iter().take(14).chain([size]).enumerate() {
-            if let Some(r) = self.rows.get_mut(i).filter(|r| r.id == s.id) {
-                if let Some(n) = &mut r.knob {
-                    n.set(cx, s.ctl, 200.0);
-                }
-                continue;
-            }
-            let (c, r) = ((i / 8) as f32, i % 8);
-            let y = z.hd + (rh * r as f32).round();
-            let h = z.hd + (rh * (r + 1) as f32).round() - y;
-            let x = c * (w + z.gap);
-            let (mut root, kids) = Node::group(k)?;
-            p_insert(&self.p.c, &root.v)?;
-            root.at(k, x, y);
-            root.pivot(w / 2.0, h / 2.0);
-            let icon = sign_icon(k, &cx.ic, set_sign(s.id), cx.t.tx2)?;
-            let n = z.p(20.0);
-            icon.place(z.p(14.0) + n / 2.0, ((h - n) / 2.0).round() + n / 2.0, n, How::Now);
-            kids.InsertAtTop(&icon.visual())?;
-            let mut knob = Knob::new(cx, s.ctl, w - z.p(14.0), h, &kids)?;
-            if let Some(n) = knob.as_mut().filter(|_| s.id == size.id) {
-                n.in_px(cx);
-            }
-            let lx = z.p(14.0) + n + z.p(13.0);
-            let room = w - lx - z.p(14.0) - knob.as_ref().map(|k| k.width(cx) + z.p(13.0)).unwrap_or(0.0);
-            let mut label = Label::new(k, cx.t.tx)?;
-            let lh = (1.33 * z.fs).round();
-            label.set(k, s.name, &Sty::new(z.fs, 400, lh), room);
-            label.place(k, lx, ((h - lh) / 2.0).round(), How::Now);
-            kids.InsertAtTop(&label.pic.sprite)?;
-            let row = SetRow { id: s.id, root, icon, label, knob, x, y, w, h };
-            if i < self.rows.len() {
-                let o = std::mem::replace(&mut self.rows[i], row);
-                o.root.off();
-            } else {
-                self.rows.push(row);
-            }
-        }
-        Ok(())
-    }
-    fn tint(&mut self, cx: &Cx, ms: f32) {
-        self.back.tint(cx, ms);
-        for r in &mut self.rows {
-            r.icon.ink(cx.t.tx2, ms);
-            r.label.pic.color(&cx.k, cx.t.tx, ms);
-            if let Some(k) = &mut r.knob {
-                k.tint(cx, ms);
-            }
-        }
-    }
-}
-
-fn p_insert(c: &VisualCollection, v: &Visual) -> Result<()> {
-    c.InsertAtTop(v)
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -512,6 +512,7 @@ impl Menu {
                 self.back();
                 return true;
             }
+            0x20 if empty && !ctrl && on_key && self.view == View::Set => return self.key(VK_RETURN, false, false, can_paste),
             0x20 if empty && !ctrl => {
                 if !self.seek {
                     self.close();

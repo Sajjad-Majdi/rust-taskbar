@@ -5,7 +5,7 @@ use super::look::{Sz, Ton};
 use super::scene::*;
 use super::text::{Label, Sty};
 use crate::gfx::C;
-use rtbcore::startmenu::{Ctl, ICONS};
+use rtbcore::startmenu::Ctl;
 use std::rc::Rc;
 use windows::UI::Composition::{ContainerVisual, VisualCollection};
 use windows::core::{Interface, Result};
@@ -1061,7 +1061,7 @@ impl Btn {
 
 pub enum Knob {
     Switch { root: Node, plate: Shape, dot: Shape, on: bool, down: bool },
-    Slider { root: Node, all: Shape, part: Shape, dot: Shape, halo: Shape, num: Label, v: f32, hot: u8, px: bool },
+    Slider { root: Node, all: Shape, part: Shape, dot: Shape, halo: Shape, num: Label, v: f32, hot: u8 },
     Page(Icon, f32, f32),
 }
 
@@ -1113,7 +1113,7 @@ impl Knob {
                 c.InsertAtTop(&num.pic.sprite)?;
                 let mut root = root;
                 root.at(k, right - w, ((h - z.p(32.0)) / 2.0).round());
-                let mut s = Knob::Slider { root, all, part, dot, halo, num, v, hot: 0, px: false };
+                let mut s = Knob::Slider { root, all, part, dot, halo, num, v, hot: 0 };
                 s.show(cx, 0.0);
                 s
             }
@@ -1133,7 +1133,7 @@ impl Knob {
         let z = &cx.z;
         match self {
             Knob::Switch { .. } => z.p(40.0),
-            Knob::Slider { px, .. } => z.p(150.0) + z.p(13.0) + (if *px { 3.4 } else { 2.6 } * z.fs).round(),
+            Knob::Slider { .. } => z.p(150.0) + z.p(13.0) + (2.6 * z.fs).round(),
             Knob::Page(..) => z.p(15.0),
         }
     }
@@ -1163,7 +1163,7 @@ impl Knob {
                 dot.n.go(k, P::X, z.p(x), h(POP));
                 dot.n.go(k, P::W, z.p(if *down { 16.0 } else { 12.0 }), h(ease(120.0)));
             }
-            Knob::Slider { part, dot, halo, num, v, hot, px, .. } => {
+            Knob::Slider { part, dot, halo, num, v, hot, .. } => {
                 let (w, d) = (z.p(150.0), z.p(18.0));
                 // under the hand it follows at once
                 let how = if still || *hot == 2 { How::Now } else { ease(100.0) };
@@ -1177,26 +1177,15 @@ impl Knob {
                 let how = if still { How::Now } else { bez(200.0, 0.3, 1.6, 0.5, 1.0) };
                 dot.n.go(k, P::S, s, how);
                 halo.n.go(k, P::S, s, how);
-                let nw = (if *px { 3.4 } else { 2.6 } * z.fs).round();
+                let nw = (2.6 * z.fs).round();
                 let lh = (1.33 * z.fs).round();
                 let mut st = Sty::new(z.fs, 400, lh).right();
                 st.tab = true;
-                let words = match *px {
-                    true => format!("{} px", ICONS[((*v * 7.0).round() as usize).min(7)]),
-                    false => format!("{}", (*v * 100.0).round() as i32),
-                };
-                num.set(k, &words, &st, nw);
+                num.set(k, &format!("{}", (*v * 100.0).round() as i32), &st, nw);
                 num.place(k, -z.p(13.0) - nw, ((z.p(32.0) - lh) / 2.0).round(), How::Now);
             }
             Knob::Page(..) => {}
         }
-    }
-    /// This slider chooses the icon size: it says pixels, not percent.
-    pub fn in_px(&mut self, cx: &Cx) {
-        if let Knob::Slider { px, .. } = self {
-            *px = true;
-        }
-        self.show(cx, 0.0);
     }
     /// The slider: 0 at rest, 1 under the mouse, 2 held.
     pub fn hot(&mut self, cx: &Cx, h: u8) {

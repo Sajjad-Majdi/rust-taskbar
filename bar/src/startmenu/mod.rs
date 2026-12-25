@@ -15,6 +15,7 @@ mod parts;
 mod popup;
 mod respage;
 mod scene;
+mod setview;
 pub mod shots;
 mod signs;
 mod text;
@@ -55,6 +56,8 @@ pub struct Look {
 pub enum Tell {
     Opened,
     Closed,
+    /// the taskbar's own settings are asked for
+    Settings,
     /// an app was opened: its picture flies to its place in the bar; the bar answers with `fly_to`
     Launched(String),
     /// an open window was chosen: it comes in front

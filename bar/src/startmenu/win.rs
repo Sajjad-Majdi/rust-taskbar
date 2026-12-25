@@ -118,13 +118,18 @@ fn outside(o: Out) {
         match o {
             Out::Act(a) => {
                 // something else is opened now: that comes in front, not the window from before
-                if !matches!(a, Act::Favs(_) | Act::AllCats(_) | Act::MoveCat { .. } | Act::UnmoveCat { .. } | Act::DropRecent(_) | Act::KeepRecent(_) | Act::Switch { .. } | Act::Slider { .. }) {
+                if !matches!(a, Act::Favs(_) | Act::AllCats(_) | Act::MoveCat { .. } | Act::UnmoveCat { .. } | Act::DropRecent(_) | Act::KeepRecent(_) | Act::Switch { .. } | Act::Slider { .. } | Act::Facts | Act::IconSize(_) | Act::Split(_)) {
                     BEFORE.set(0);
                 }
                 (h.act)(a)
             }
             Out::Files(a) => (h.files)(a),
-            Out::Tell(t) => (h.tell)(t),
+            Out::Tell(t) => {
+                if t == Tell::Settings {
+                    BEFORE.set(0);
+                }
+                (h.tell)(t)
+            }
             Out::Show => {
                 let Some(p) = read(|m| m.place) else { return };
                 let r = p.mon;
