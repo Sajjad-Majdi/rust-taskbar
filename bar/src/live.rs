@@ -1624,9 +1624,6 @@ impl App {
     fn open_panel(&mut self, kind: PanelKind, bar: usize) {
         let t_open = std::time::Instant::now();
         self.drop_drag_state();
-        if kind == PanelKind::Settings && self.kind() != Some(PanelKind::Settings) {
-            self.m.set_scroll = 0.0;
-        }
         self.open_panel_inner(kind, bar);
         if page_island(kind).is_some() {
             self.fold_check();
@@ -1710,12 +1707,12 @@ impl App {
                 m.fx.snap(&format!("qdot:{k}"), if k == 0 { 1.0 } else { 0.0 });
             }
         }
-        if matches!(kind, PanelKind::Quick | PanelKind::Settings) {
+        if kind == PanelKind::Quick {
             m.ai_on = rtbcore::aiwall::enabled();
             m.ai_key = rtbcore::aiwall::has_key();
             m.ai_gemini = rtbcore::aiwall::use_gemini();
         }
-        if matches!(kind, PanelKind::Quick | PanelKind::Settings) {
+        if kind == PanelKind::Quick {
             let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
             unsafe {
                 SetTimer(Some(main), T_CARET, 530, None);
@@ -1812,14 +1809,6 @@ impl App {
                 self.m.ai_prompt = b;
                 self.ai_create();
             }
-            EditField::Key => {
-                if !b.trim().is_empty() {
-                    match rtbcore::aiwall::set_key(&b) {
-                        Ok(()) => self.m.ai_key = true,
-                        Err(e) => taskbar::log(&format!("gemini key: {e}")),
-                    }
-                }
-            }
             EditField::WifiPass => self.m.qpass = b,
             EditField::WifiSsid => self.m.qssid = b,
             EditField::BtPin => self.m.qbt_pin = b,
@@ -1880,9 +1869,6 @@ impl App {
         }
         crate::model::STATUS_FULL.store(false, Ordering::SeqCst);
         self.drop_drag_state();
-        if self.kind() == Some(PanelKind::Settings) && self.panel.as_ref().is_some_and(|p| p.drag.is_some()) {
-            self.m.cfg.save();
-        }
         if let Some(mut p) = self.panel.take() {
             if matches!(p.kind, PanelKind::Preview(_) | PanelKind::Tip(_)) || self.m.standalone || self.device_lost {
                 destroy_panel(p);
@@ -2344,7 +2330,7 @@ impl App {
     fn hiding(&self, i: usize, k: usize) -> bool {
         let c = &self.m.cfg;
         let Some(b) = self.bars.get(i) else { return false };
-        (k == LEFT && c.left >= 2) || c.auto_hide || ((b.maxed || b.under[k]) && c.gives_way(k))
+        (k == LEFT && c.left >= 2) || c.auto_hide || ((b.maxed || b.under[k]) && c.gives_way())
     }
 
     /// The pointer reached island `k` (its handle, or the island on its way out): it slides in.
@@ -2582,7 +2568,7 @@ impl App {
             Hit::DeskAdd => {
                 std::thread::spawn(|| { let _ = rtbcore::vdesk::create(Mode::Apply); });
             }
-            Hit::QSettings => self.open_panel(PanelKind::Settings, i),
+            Hit::QSettings => self.settings_menu(i, None),
             _ => {}
         }
     }
@@ -2791,8 +2777,6 @@ impl App {
                         let at = if kind == PanelKind::Quick && self.m.qpage == QPage::None && self.m.status.brightness.is_none() { 0 } else { idx };
                         if let Some(sr) = self.panel.as_ref().and_then(|p| p.sliders.get(at).copied()).filter(|r| r.w > 1.0) {
                             let cur = match (kind, idx) {
-                                (PanelKind::Settings, 0) => self.m.cfg.strength as f32 / 100.0,
-                                (PanelKind::Settings, 1) => self.m.cfg.transp as f32 / 100.0,
                                 (PanelKind::Quick, 0) if self.m.qpage == QPage::Sound => self.m.status.volume as f32 / 100.0,
                                 (PanelKind::Quick, k) if self.m.qpage == QPage::Sound => self.m.qdata.sessions.get(k - 1).map(|x| x.volume).unwrap_or(50) as f32 / 100.0,
                                 (PanelKind::Quick, 0) => self.m.status.brightness.unwrap_or(50) as f32 / 100.0,
@@ -2801,9 +2785,6 @@ impl App {
                             };
                             let next = (cur + if k == VK_RIGHT { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
                             self.panel_click(Hit::QSlider(idx), sr.x + sr.w * next);
-                            if kind == PanelKind::Settings {
-                                self.m.cfg.save();
-                            }
                             return true;
                         }
                     }
@@ -2913,7 +2894,6 @@ impl App {
     fn field_hit(&self, hit: Option<Hit>) -> Option<Option<EditField>> {
         match hit? {
             Hit::QAiField => Some(Some(EditField::AiPrompt)),
-            Hit::SetField(0) => Some(Some(EditField::Key)),
             Hit::QField(0) => Some(Some(EditField::WifiPass)),
             Hit::QField(1) => Some(Some(EditField::WifiSsid)),
             Hit::QField(2) => Some(Some(EditField::BtPin)),
@@ -2942,7 +2922,6 @@ impl App {
         self.leave_edit();
         let start = match which {
             EditField::AiPrompt => self.m.ai_prompt.clone(),
-            EditField::Key => String::new(),
             EditField::WifiPass => self.m.qpass.clone(),
             EditField::WifiSsid => self.m.qssid.clone(),
             EditField::BtPin => self.m.qbt_pin.clone(),
@@ -3353,20 +3332,9 @@ impl App {
             Hit::QAiError => {
                 // the fix is in Settings > AI (switch, key)
                 if !(self.m.ai_on && (self.m.ai_key || !self.m.ai_gemini)) {
-                    self.m.set_sec = crate::setpage::SEC_AI;
-                    self.open_panel(PanelKind::Settings, bar);
+                    self.settings_menu(bar, Some(crate::startmenu::AI_PART));
                     return;
                 }
-            }
-            Hit::SetNav(k) => {
-                self.settings_section(k);
-                return;
-            }
-            Hit::SetField(_) => self.focus_edit(EditField::Key),
-            Hit::SetClear(_) => {
-                rtbcore::aiwall::clear_key();
-                self.m.ai_key = false;
-                self.m.edit = None;
             }
             Hit::QMore(i) => {
                 if let Some(p) = quick_tiles(&self.m).get(i).and_then(|t| t.page) {
@@ -3593,7 +3561,7 @@ impl App {
                 }
             }
             Hit::QSettings => {
-                self.open_panel(PanelKind::Settings, bar);
+                self.settings_menu(bar, None);
                 return;
             }
             Hit::Menu(k) => {
@@ -3883,7 +3851,7 @@ impl App {
             MenuAct::TaskManager => shell_open("taskmgr.exe"),
             MenuAct::ShowDesktop => self.show_desk.toggle(&self.m.windows),
             MenuAct::BarSettings => {
-                self.open_panel(PanelKind::Settings, bar);
+                self.settings_menu(bar, None);
                 return;
             }
             MenuAct::NewDesk => {
@@ -4109,22 +4077,6 @@ impl App {
         taskbar::save_hidden_windows(&[]);
     }
 
-    /// The Settings window opens section `k`: its plate glides there and its page slides in from that side.
-    fn settings_section(&mut self, k: u8) {
-        let k = k.min(crate::setpage::SECTIONS.len() as u8 - 1);
-        if k == self.m.set_sec {
-            return;
-        }
-        // a text box on the page that goes keeps what was typed
-        self.leave_edit();
-        self.m.set_dir = if k > self.m.set_sec { 1.0 } else { -1.0 };
-        self.m.set_sec = k;
-        self.m.set_scroll = 0.0;
-        self.m.fx.snap("set:pg", 0.0);
-        start_anim();
-        self.paint_panel();
-    }
-
     /// The settings page: option `o` set to `v`.
     fn set_option(&mut self, o: u8, v: u8) {
         let c = &mut self.m.cfg;
@@ -4249,6 +4201,22 @@ impl App {
                 // the on/off switch: the bar quits (off) or starts (on, from the Settings-only window)
                 switch_bar(self.m.standalone);
                 return;
+            }
+            // the Gemini key: the one in the clipboard is taken, or the saved one is deleted
+            90 => {
+                let t = clipboard_text();
+                let key = t.trim();
+                // (a whole sentence or a link is no key)
+                let ok = (20..=300).contains(&key.len()) && key.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+                if ok && rtbcore::aiwall::set_key(key).is_ok() {
+                    self.m.ai_key = true;
+                } else {
+                    crate::startmenu::say_at_setting("b:key", "Copy the key first, then paste it here");
+                }
+            }
+            91 => {
+                rtbcore::aiwall::clear_key();
+                self.m.ai_key = false;
             }
             9 => {
                 if let Err(e) = rtbcore::aiwall::set_gemini(v == 1) {
@@ -4492,27 +4460,6 @@ impl App {
 
     fn slider_to(&mut self, i: usize, x: f32) {
         let Some(p) = self.panel.as_ref() else { return };
-        // the settings page: colour strength (0) and transparency (1), live while dragging; saved on release
-        if p.kind == PanelKind::Settings {
-            let Some(tr) = p.sliders.get(i).copied().filter(|r| r.w > 0.0) else { return };
-            let v = (((x - tr.x) / tr.w).clamp(0.0, 1.0) * 100.0).round() as u8;
-            if i == 0 {
-                self.m.cfg.strength = v;
-            } else {
-                // 0 % is solid: no blur behind any window (and back on above 0)
-                self.m.cfg.transp = v;
-                self.blur_changed();
-            }
-            if self.panel.as_ref().is_some_and(|p| p.drag.is_none()) {
-                self.m.cfg.save();
-                self.paint_all();
-            } else {
-                // dragging: the motion timer repaints (one frame per tick, not one per mouse move)
-                self.look_dirty = true;
-                start_anim();
-            }
-            return;
-        }
         if self.m.qpage == QPage::Sound {
             let Some(tr) = p.sliders.get(i).copied() else { return };
             let v = (((x - tr.x) / tr.w).clamp(0.0, 1.0) * 100.0).round() as u32;
@@ -4820,7 +4767,7 @@ fn round_corners(h: HWND) {
 /// Is the thing under the pointer a text box (the I-beam shows there)? A group's or folder's name is one only while
 /// it is being typed.
 fn is_text_hit(hit: Option<Hit>) -> bool {
-    matches!(hit, Some(Hit::QAiField | Hit::SetField(_) | Hit::QField(_)))
+    matches!(hit, Some(Hit::QAiField | Hit::QField(_)))
 }
 
 fn panel_xy(a: &App, lp: LPARAM) -> (f32, f32) {
@@ -5382,11 +5329,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 }
                 Hit::QSettings => {
                     // a toggle, like the other buttons on the bar
-                    if open == Some((PanelKind::Settings, i)) {
-                        a.close_panel();
-                    } else {
-                        a.open_panel(PanelKind::Settings, i);
-                    }
+                    a.settings_menu(i, None);
                 }
                 Hit::Lang => {
                     // Sajjad: no list; a click switches the app in front to the next language at once
@@ -5549,7 +5492,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let fg = unsafe { GetForegroundWindow() };
             let mon = monitors::of_window(fg).map(|m| m.handle);
             let bar = a.bars.iter().position(|b| Some(b.mon.handle) == mon).unwrap_or(0);
-            a.open_panel(PanelKind::Settings, bar);
+            a.settings_menu(bar, None);
         })
         .is_some(),
         // the hidden main window lies on the first screen: another screen's new scaling comes only to the islands on
@@ -6520,10 +6463,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     f.end_drag();
                 }
             }
-            let dragged = a.panel.as_mut().and_then(|p| p.drag.take());
-            if dragged.is_some() && a.kind() == Some(PanelKind::Settings) {
-                a.m.cfg.save();
-            }
+            a.panel.as_mut().and_then(|p| p.drag.take());
             // a carried Quick Settings tile whose capture was taken away: it lands where it would have
             if let Some(d) = a.m.qdrag.take().filter(|d| d.moved) {
                 a.drop_qdrag(d);
@@ -6626,10 +6566,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 return;
             }
-            let dragged = a.panel.as_mut().and_then(|p| p.drag.take());
-            if dragged.is_some() && a.kind() == Some(PanelKind::Settings) {
-                a.m.cfg.save();
-            }
+            a.panel.as_mut().and_then(|p| p.drag.take());
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -6757,13 +6694,6 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             a.paint_panel();
         })
         .is_some(),
-        WM_MOUSEWHEEL if with_app(|a| a.kind() == Some(PanelKind::Settings)).unwrap_or(false) => with_app(|a| {
-            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
-            let s = a.panel.as_ref().and_then(|p| a.bars.get(p.bar)).map(|b| b.mon.scale()).unwrap_or(1.0);
-            a.m.set_scroll -= delta / 120.0 * 60.0 * s;
-            a.paint_panel();
-        })
-        .is_some(),
         WM_MOUSEWHEEL if with_app(|a| a.kind() == Some(PanelKind::Quick) && a.m.qpage == QPage::None).unwrap_or(false) => with_app(|a| {
             // the wheel's place comes in screen pixels
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -6810,7 +6740,6 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         WM_KEYDOWN => with_app(|a| {
             let k = VIRTUAL_KEY(wp.0 as u16);
             let (ctrl, shift) = key_mods();
-            let kind = a.kind();
             a.m.caret = true;
             // a page's text box: Enter keeps it (the AI prompt makes the picture), Esc drops it, the rest edits
             if let Some(which) = a.m.edit.as_ref().map(|e| e.0) {
@@ -6848,12 +6777,6 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             }
             // Keyboard navigation for in-page menus, all bar/dock menus, and all panels (G6)
             if a.handle_panel_kb(k, shift) {
-                return;
-            }
-            // the Settings window: Up and Down move through its sections
-            if kind == Some(PanelKind::Settings) && matches!(k, VK_UP | VK_DOWN) {
-                let to = if k == VK_UP { a.m.set_sec.saturating_sub(1) } else { a.m.set_sec + 1 };
-                a.settings_section(to);
                 return;
             }
             if k == VK_ESCAPE {
@@ -7300,10 +7223,11 @@ enum Step {
     /// the Start menu: open (true) or closed
     Menu(bool),
     Key(VIRTUAL_KEY),
-    Wheel(i32),
     /// a wheel turn over a thing (the wheel's place in screen pixels, like Windows sends it)
     WheelAt(fn(&Hit) -> bool, i32),
     Click(fn(&Hit) -> bool),
+    /// an option of the bar gets this value, as from the settings page
+    Opt(u8, u8),
     Check(&'static str),
     /// 20 settings flipped as fast as a hand can (Bar, Maximized apps, Magnify), ending as they were
     Flip,
@@ -7368,66 +7292,40 @@ fn selftest_steps() -> Vec<Step> {
         Check("bar menu"),
         Key(VK_ESCAPE),
         // round 6: the new settings (test data only; never the on/off switch, never a desktop button)
-        Open(PanelKind::Settings),
-        Check("settings open"),
-        // the Settings window's sections (Appearance, Layout, Status, AI)
-        Click(|h| matches!(h, Hit::SetNav(0))),
-        Click(|h| matches!(h, Hit::QSlider(1))),
-        Check("transparency slider"),
-        Click(|h| matches!(h, Hit::QSlider(0))),
-        Click(|h| matches!(h, Hit::SetOpt(0, 2))),
-        Click(|h| matches!(h, Hit::SetOpt(0, 0))),
-        Click(|h| matches!(h, Hit::SetNav(1))),
+        Opt(0, 2),
+        Opt(0, 0),
         Check("settings layout"),
-        Click(|h| matches!(h, Hit::SetOpt(12, 1))),
+        Opt(12, 1),
         Check("left desktops"),
-        Click(|h| matches!(h, Hit::SetOpt(30, 2))),
+        Opt(30, 2),
         Check("left off"),
-        Click(|h| matches!(h, Hit::SetOpt(12, 0))),
+        Opt(12, 0),
         // maximized apps (Sajjad 2026-12-01): Reserve space keeps the islands with a strip under them, Full screen
         // sends them away; one choice for the islands and the full-width bar
-        Click(|h| matches!(h, Hit::SetOpt(39, 1))),
+        Opt(39, 1),
         MaxWin(true),
         Check("maximized, reserve space"),
-        // the test window took the focus: the settings page closed
-        Open(PanelKind::Settings),
-        Click(|h| matches!(h, Hit::SetNav(1))),
-        Click(|h| matches!(h, Hit::SetOpt(39, 0))),
+        Opt(39, 0),
         Check("maximized, full screen"),
         MinWin,
-        // a page of an island keeps it out over the maximized app (the test window took the focus: the
-        // settings page closed)
+        // a page of an island keeps it out over the maximized app
         Menu(true),
         Check("the menu keeps the apps island out"),
         Menu(false),
-        Open(PanelKind::Settings),
-        Click(|h| matches!(h, Hit::SetNav(1))),
-        Click(|h| matches!(h, Hit::SetOpt(35, 1))),
+        Opt(35, 1),
         Check("full width, maximized, full screen"),
-        Click(|h| matches!(h, Hit::SetOpt(39, 1))),
+        Opt(39, 1),
         Check("full width, maximized, reserve space"),
         MaxWin(false),
         Check("full width, app gone"),
-        Click(|h| matches!(h, Hit::SetOpt(39, 0))),
-        Click(|h| matches!(h, Hit::SetOpt(35, 0))),
+        Opt(39, 0),
+        Opt(35, 0),
         Check("islands again"),
         // quick flips (shot 107: the bar lagged, lost its glass and its strip): every window still has its glass
         // and the strip asked for is the one the settings mean once they settle
         Flip,
         Check("right after quick flips"),
         Check("quick flips settled"),
-        // the keys move through the sections; the Status page (meter, VPN tiles) and the AI page
-        Key(VK_DOWN),
-        Check("settings start"),
-        Key(VK_DOWN),
-        Check("settings status"),
-        Key(VK_DOWN),
-        Check("settings ai"),
-        Wheel(-240),
-        Wheel(240),
-        Check("settings scrolled"),
-        Key(VK_UP),
-        Key(VK_ESCAPE),
         // calendar, tray panel, and previews
         Open(PanelKind::Calendar),
         Check("calendar open"),
@@ -7552,6 +7450,11 @@ impl App {
                 }
                 format!("menu {on}: open {}", crate::startmenu::is_open())
             }
+            Step::Opt(o, v) => with_app(|a| {
+                a.set_option(o, v);
+                format!("option {o} = {v}")
+            })
+            .unwrap_or_default(),
             Step::Flip => {
                 let t0 = std::time::Instant::now();
                 let mut slow = 0.0f32;
@@ -7614,10 +7517,6 @@ impl App {
                     Step::Key(k) => {
                         post(h, WM_KEYDOWN, k.0 as usize, 0);
                         format!("key {}", k.0)
-                    }
-                    Step::Wheel(d) => {
-                        post(h, WM_MOUSEWHEEL, (d as i16 as u16 as usize) << 16, 0);
-                        format!("wheel {d}")
                     }
                     Step::WheelAt(f, d) => match at(&hits, rect, f) {
                         Some((x, y)) => {

@@ -172,7 +172,7 @@ pub enum Hold {
     /// text of the search field (false) or of the name (true)
     Text(bool),
     /// pressed, not yet moved
-    Press { key: Key, x: f32, y: f32, hero: Option<HeroAction> },
+    Press { key: Key, x: f32, y: f32, hero: Option<HeroAction>, at: Instant },
     /// the line between Recent and the favourites: where it was taken, and how wide Recent was
     Line { x: f32, rw: f32, was: f32 },
     /// an edge or a corner of a group, pressed or pulled (`on`): where it was taken, the cells of the block then, how
@@ -890,6 +890,17 @@ impl Menu {
     pub fn open_search(&mut self, at: Place, key: bool) {
         self.come(at, key, true);
     }
+    /// The settings page, from the bar: the menu opens on it, or turns to it.
+    pub fn open_settings(&mut self, at: Place, tab: Option<usize>) {
+        if !self.open {
+            self.come(at, false, false);
+        }
+        self.go(View::Set, false, None);
+        if let Some(t) = tab {
+            let cx = self.cx.clone();
+            self.s.set.turn(&cx, t);
+        }
+    }
     /// It is open: the search page takes the place of what is there.
     pub fn go_seek(&mut self) {
         if !self.open || self.seek {
@@ -1478,10 +1489,11 @@ impl Menu {
             }
             View::Set => {
                 add(Key::Back, btn(&s.set.back), None, 14, 0, 10);
+                for (id, r) in s.set.heads() {
+                    add(Key::Set(id), R::new(z.bx + r.x, z.by + r.y, r.w, r.h), None, 23, 0, 10);
+                }
                 let (ox, oy) = off(List::Set);
-                for (id, r, stop) in s.set.places() {
-                    // (the light glides inside the tiles, inside the lines and inside the cells)
-                    let g = [15, 20, 20, 15, 20, 22, 15][stop as usize];
+                for (id, r, stop, g) in s.set.places() {
                     add(Key::Set(id), R::new(ox + r.x, oy + r.y, r.w, r.h), Some(List::Set), g, 8, 1 + stop);
                 }
             }
@@ -2155,6 +2167,16 @@ impl Menu {
 
     // ---- settings
 
+    /// Words over a line of the settings page, for a moment.
+    pub fn say_at(&mut self, id: &'static str, words: &str) {
+        let Some(i) = self.item(&Key::Set(id)).filter(|_| self.open) else { return };
+        let (cx, (lo, hi)) = (self.cx.clone(), self.sides());
+        self.tip.show(&cx, words, i.r.cx(), i.r.y - cx.z.p(6.0), lo, hi);
+        self.later(3.0, |m| {
+            let cx = m.cx.clone();
+            m.tip.hide(&cx)
+        });
+    }
     fn set_of(&self, id: &str) -> Option<&rtbcore::startmenu::Set> {
         if id == SIZE {
             return Some(&self.size_set);
@@ -2176,7 +2198,11 @@ impl Menu {
         }
     }
     pub fn use_set(&mut self, id: &str) {
-        // a tile of the taskbar's own settings: the bar makes the change (the page shows it at once)
+        if let Some(i) = super::setview::TABS.iter().position(|t| t.0 == id) {
+            let cx = self.cx.clone();
+            return self.s.set.turn(&cx, i);
+        }
+        // one of the taskbar's own settings: the bar makes the change (the page shows it at once)
         if let Some((o, v)) = super::setview::tile_opt(id, &self.bar_conf) {
             super::setview::tile_flip(id, &mut self.bar_conf);
             let (cx, c) = (self.cx.clone(), self.bar_conf);
@@ -2191,8 +2217,7 @@ impl Menu {
                 self.out.push(Out::Act(Act::Switch { id, on: !on }));
             }
             Ctl::Page if id == rtbcore::startmenu::sets::BAR => {
-                self.close();
-                self.out.push(Out::Tell(Tell::Settings));
+                self.go(View::Set, false, None);
             }
             Ctl::Page => {
                 self.out.push(Out::Act(Act::Page(id)));
@@ -2784,19 +2809,10 @@ impl Menu {
         let path = self.data.apps.iter().find(|a| a.app.id == id).map_or("", |a| a.app.path.as_str());
         app_lines(id, source, favs::has(&self.favs, id), self.is_bar_pinned(id), path)
     }
+    /// The one line a group's size is chosen on: squares, as many as the apps it shows.
     fn size_menu(&self, g: u32) -> Vec<Option<Line>> {
-        let Some(now) = self.span_of(g) else { return vec![] };
-        if now == (1, 1) {
-            return vec![line("Bigger", "z4", Do::Size(g, (2, 2)))];
-        }
-        let mut v = vec![line("Small", "z1", Do::Size(g, (1, 1)))];
-        for (words, sign, dw, dh) in [("Wider", "wider", 1, 0), ("Narrower", "narrow", -1, 0), ("Taller", "taller", 0, 1), ("Shorter", "shorter", 0, -1)] {
-            let to = favs::stretch(now, dw, dh, self.cx.z.cols);
-            if to != now && to != (1, 1) {
-                v.push(line(words, sign, Do::Size(g, to)));
-            }
-        }
-        v
+        let (Some((w, h)), Some(x)) = (self.span_of(g), favs::group(&self.favs, g)) else { return vec![] };
+        vec![line("Size", "z4", Do::Grid(g, favs::shown(x, w, h)))]
     }
     /// The cells a group covers on this page.
     pub fn span_of(&self, g: u32) -> Option<(usize, usize)> {
@@ -2880,6 +2896,7 @@ impl Menu {
         }
         let at = self.pop.at;
         let from = self.pop_for.clone();
+        let chosen = self.pop.chosen();
         self.hide_pop();
         match l.act {
             Do::Launch(id) => self.launch(&id, from.as_ref()),
@@ -2936,7 +2953,15 @@ impl Menu {
             Do::SetCat(id, c) => self.move_cat(&id, c),
             Do::OpenGroup(g) => self.open_group(g, false),
             Do::Rename(g) => self.open_group(g, true),
-            Do::Size(g, to) => self.resize(g, to),
+            Do::Grid(g, _) => {
+                if let Some(to) = chosen {
+                    let v = favs::set_grid(&self.favs, g, to, self.cx.z.cols);
+                    if v != self.favs {
+                        self.keep(0, None, None);
+                        self.change_favs(v, None);
+                    }
+                }
+            }
             Do::Ungroup(g) => {
                 self.keep(0, None, None);
                 let v = favs::ungroup(&self.favs, g);

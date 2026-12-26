@@ -152,9 +152,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             // the magnifier with the pointer at x (a row) / y (an upright apps island), in 100 % pixels
             "magx" | "magy" => mo.mag = Some((n * o.scale, 1.0)),
             "desks" => m.vdesks = (1..=(n as usize).max(1)).map(|i| i.to_string()).collect(),
-            // the Settings window: the open section; an island
-            // dragged away (the Reset row); islands kept over a maximized app
-            "sec" => m.set_sec = n as u8,
+            // an island dragged away
             "moved" => m.cfg.isl_pos[APPS] = (n > 0.0).then_some((Edge::Top, 0.5)),
             // VPN tiles as if these apps were here (nothing is read or switched): Windscribe on, OpenVPN
             // connecting, WireGuard (opens its app), NordVPN off; "vpn=2" puts the VPN tiles on the first page
@@ -181,7 +179,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
         mo.fold[LEFT] = 0.0;
     }
     for k in 0..3 {
-        if maxed && m.cfg.gives_way(k) {
+        if maxed && m.cfg.gives_way() {
             mo.fold[k] = foldk.unwrap_or(0.0);
         }
     }
@@ -343,11 +341,8 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
                 let anchor = lay.hits.iter().find(|(_, x)| *x == Hit::Clock).map(|(r, _)| *r).unwrap_or(lay.status_isl);
                 let _ = crate::calpage::draw_calendar(&cv, &t, &m, anchor, w as f32, h as f32, s, None);
             }
-            "settings" | "settings-off" | "settings-ai" | "settings-gemini" => {
-                // off: the Settings-only window (the bar is off); ai: AI on with the free maker; gemini: own key
-                m.standalone = o.panel == "settings-off";
-                m.ai_on = matches!(o.panel.as_str(), "settings-ai" | "settings-gemini");
-                m.ai_gemini = o.panel == "settings-gemini";
+            "settings-off" => {
+                m.standalone = true;
                 let _ = crate::setpage::draw_settings(&cv, &t, &mut m, w as f32, h as f32, s, None, Some(&blurred));
             }
             "q-wifi" | "q-wifi-open" | "q-bt" | "q-sound" | "q-project" | "q-a11y" | "q-bg" => {

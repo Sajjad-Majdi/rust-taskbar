@@ -58,8 +58,6 @@ pub struct Look {
 pub enum Tell {
     Opened,
     Closed,
-    /// the taskbar's own settings are asked for
-    Settings,
     /// an app was opened: its picture flies to its place in the bar; the bar answers with `fly_to`
     Launched(String),
     /// an open window was chosen: it comes in front
@@ -68,32 +66,28 @@ pub enum Tell {
     Calendar,
     /// pin or unpin an app on the taskbar dock
     PinBar(String, bool),
-    /// a tile of the settings page: the bar's option and its value (the numbers of its Settings window)
+    /// a click on the settings page: the bar's option and its value
     BarOpt(u8, u8),
     /// a slider of the settings page: 0 transparency, 1 colour strength; 0.0..=1.0
     BarSlide(u8, f32),
 }
 
 /// The taskbar's own settings, as the menu's settings page shows them (the bar tells them with `set_bar_conf`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BarConf {
-    /// 0 Windows, 1 dark, 2 light
-    pub theme: u8,
-    pub liquid: bool,
+    /// what each option of the bar is set to, at its own number (a switch: 0 or 1). The left island stands at 12 (2:
+    /// off), at 37 whether an island was moved (2: the apps' own), at 90 whether there is a key for pictures
+    pub v: [u8; 96],
     pub transp: f32,
     pub strength: f32,
-    pub full: bool,
-    pub left: bool,
-    pub autohide: bool,
-    pub magnify: bool,
-    pub clip: bool,
-    pub switcher: bool,
-    pub codes: bool,
-    pub shots: bool,
-    pub media: bool,
-    pub showdesk: bool,
-    pub secs: bool,
-    pub greg: bool,
+    /// Windows' own accent colour
+    pub win_accent: u32,
+}
+
+impl Default for BarConf {
+    fn default() -> BarConf {
+        BarConf { v: [0; 96], transp: 0.0, strength: 0.0, win_accent: 0x4CC2FF }
+    }
 }
 
 /// The bar's settings changed (or the bar started): the settings page shows them.
@@ -160,6 +154,20 @@ pub fn open(at: Place, key: bool) {
 /// Open for a search of everything: the filters and the last used files are there before a letter is typed.
 pub fn open_search(at: Place, key: bool) {
     win::with(|m| m.open_search(at, key))
+}
+/// Words at a line of the settings page (what was asked for cannot be done now).
+pub fn say_at_setting(id: &'static str, words: &str) {
+    win::with(|m| m.say_at(id, words))
+}
+/// Open with the settings page (`tab`: a part of it).
+pub fn open_settings(at: Place, tab: Option<usize>) {
+    win::with(|m| m.open_settings(at, tab))
+}
+/// The part of the settings page with the AI wallpapers.
+pub const AI_PART: usize = setview::TOOLS;
+/// It is open and shows the settings page.
+pub fn is_settings() -> bool {
+    win::read(|m| m.open && m.view == menu::View::Set).unwrap_or(false)
 }
 /// It is open and shows the search page of the magnifier.
 pub fn is_seeking() -> bool {

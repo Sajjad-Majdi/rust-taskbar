@@ -488,6 +488,16 @@ fn copied() {
         paint(Kind::Clip);
     }
     if let (Some(p), true, true) = (pic, shot_on, snapped) {
+        // Snipping Tool says the same a moment later (or did just now): its notification is taken away as it comes
+        std::thread::spawn(|| {
+            let _com = util::Com::init();
+            // (ticks are 100 ns)
+            let since = rtbcore::notifs::ticks_now() - 5 * 10_000_000;
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(8) && !rtbcore::notifs::drop_snip(since) {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
         show_shot(p);
     }
 }

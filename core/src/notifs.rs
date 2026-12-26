@@ -1,5 +1,5 @@
-//! How many notifications wait unread in Windows' own notification centre (G1, small form). Only their number and
-//! time are read, never an app's name or a text; the centre itself is Windows' own. Takes some ms: call it on a
+//! How many notifications wait unread in Windows' own notification centre (G1, small form), the words of new ones for
+//! login codes, and Snipping Tool's own one that the bar's picture makes useless; the centre itself is Windows' own. Takes some ms: call it on a
 //! worker.
 use crate::util::data_dir;
 use std::sync::Mutex;
@@ -88,6 +88,24 @@ pub fn since(since: i64) -> Option<Vec<Toast>> {
     }
     out.sort_by_key(|x| x.time);
     Some(out)
+}
+
+/// Snipping Tool's own "Screenshot copied" goes away, for the ones that came after `since` (ticks): the bar shows the
+/// picture itself (Sajjad 2026-12-26). True: there was one. No other app's notification is ever touched.
+pub fn drop_snip(since: i64) -> bool {
+    let Ok(l) = UserNotificationListener::Current() else { return false };
+    if l.GetAccessStatus().ok() != Some(UserNotificationListenerAccessStatus::Allowed) {
+        return false;
+    }
+    let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|op| op.get()) else { return false };
+    let mut gone = false;
+    for n in list {
+        let snip = n.AppInfo().and_then(|a| a.AppUserModelId()).is_ok_and(|id| id.to_string().starts_with("Microsoft.ScreenSketch_"));
+        if snip && n.CreationTime().is_ok_and(|t| t.UniversalTime > since) {
+            gone |= n.Id().and_then(|id| l.RemoveNotification(id)).is_ok();
+        }
+    }
+    gone
 }
 
 /// Now, in the notifications' own ticks.

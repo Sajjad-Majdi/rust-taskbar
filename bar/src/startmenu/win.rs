@@ -125,9 +125,6 @@ fn outside(o: Out) {
             }
             Out::Files(a) => (h.files)(a),
             Out::Tell(t) => {
-                if t == Tell::Settings {
-                    BEFORE.set(0);
-                }
                 (h.tell)(t)
             }
             Out::Show => {

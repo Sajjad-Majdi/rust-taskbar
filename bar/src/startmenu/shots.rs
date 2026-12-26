@@ -4,7 +4,7 @@
 //! Steps, one after the other, parted by ";": `open`, `search` (as the magnifier opens it), `text=..`, `kind=N` (the
 //! filter's place), `wait=ms`, `key=name*n` (down, up, left, right, plus, minus, pgdn, pgup, home, end, tab, esc; `^` in
 //! front: with Ctrl, `^+`: and Shift), `wheel=n`, `menu`, `shot=name`; `mouse=x,y` (from the menu's corner), `down`,
-//! `up`, `right`; `tiles` writes where the favourites stand and what the pointer
+//! `up`, `right`; `settings=part` (the settings page), `conf=option:value,..`; `tiles` writes where the favourites stand and what the pointer
 //! looks like.
 use super::{Look, Place, Tell};
 use crate::gfx::Dev;
@@ -61,6 +61,16 @@ pub fn run(dev: &'static Dev, dir: &str, steps: &str, dark: bool, scale: f32) ->
         match k.trim() {
             "open" => super::open(place, false),
             "search" => super::open_search(place, false),
+            "settings" => super::open_settings(place, v.parse().ok()),
+            // options of the bar as the settings page is told them: conf=35:1,41:1
+            "conf" => super::win::with(|m| {
+                let mut c = m.bar_conf;
+                (c.transp, c.strength) = (0.76, 1.0);
+                for (o, x) in v.split(',').filter_map(|x| x.split_once(':')).filter_map(|(o, x)| Some((o.parse::<usize>().ok()?, x.parse().ok()?))) {
+                    c.v[o.min(95)] = x;
+                }
+                m.set_bar_conf(c);
+            }),
             "text" => super::win::with(|m| {
                 m.act(&super::menu::Key::Clear);
                 m.letter(v);

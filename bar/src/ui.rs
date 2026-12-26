@@ -188,9 +188,6 @@ pub enum Hit {
     QLink,
     QMixMute(usize),
     QLocation,
-    /// settings page: a text field (0 the Gemini key) / clear it
-    SetField(u8),
-    SetClear(u8),
     Workspace(usize),
     WsAdd,
     /// a Windows virtual desktop (left island "Desktops"), and its "+"
@@ -208,9 +205,6 @@ pub enum Hit {
     Menu(usize),
     /// settings page: (option, value)
     SetOpt(u8, u8),
-    /// the Settings window: a section in its list / a button on a page (0 reset island positions, 1 sign in with
-    /// DeepSeek, 2 sign in with Mistral, 3 sign out)
-    SetNav(u8),
     /// preview thumbnail k: open / close
     Thumb(usize),
     ThumbClose(usize),

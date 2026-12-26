@@ -84,7 +84,7 @@ pub fn plan(bar: &Value, apps: &[App]) -> Plan {
         Some(why) => {
             key += 1;
             made.push(json!([ids.len(), why]));
-            out.push(Fav::Group(Group { key, name: name.trim().to_string(), size: favs::fit(ids.len()), ids: ids.to_vec() }));
+            out.push(Fav::Group(Group { key, name: name.trim().to_string(), size: favs::fit(ids.len()), grid: 0, ids: ids.to_vec() }));
         }
         None => left.push(json!(ids.len())),
     };
@@ -187,7 +187,7 @@ mod tests {
             ],
         });
         let p = plan(&bar, &all());
-        let g = |key, name: &str, n: &[&str]| Fav::Group(Group { key, name: name.into(), size: 1, ids: ids(n) });
+        let g = |key, name: &str, n: &[&str]| Fav::Group(Group { key, name: name.into(), size: 1, grid: 0, ids: ids(n) });
         assert_eq!(p.favs, [one("Firefox"), one("Zorb"), g(1, "Uni", &["GIMP", "Eclipse"]), one("Slack"), g(2, "Weekend", &["Cubase", "Krita"]), one("Discord")]);
         assert_eq!(p.names["id.Zorb"], "Zed");
         assert_eq!(p.kept["hidden_apps"], json!(["id.Opera"]));

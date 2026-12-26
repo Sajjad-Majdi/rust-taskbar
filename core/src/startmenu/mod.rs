@@ -72,6 +72,8 @@ pub struct Group {
     pub name: String,
     /// 1 (small), or the cells of its block (`favs::size_of`)
     pub size: u8,
+    /// the places it shows: 10 x columns + rows, chosen for it (0: small, or not yet chosen)
+    pub grid: u8,
     /// app ids
     pub ids: Vec<String>,
 }

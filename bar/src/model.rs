@@ -85,7 +85,7 @@ pub struct Config {
     pub icon_size: u8,
     /// each island (LEFT, APPS, STATUS) where the user dragged it: the screen edge it touches and its centre along
     /// that edge, as a part of the edge's length (None: its usual place in the bottom row). At the left or right
-    /// edge it stands upright (Sajjad 2026-11-30). A moved island stays out, also over a maximized app
+    /// edge it stands upright (Sajjad 2026-11-30).
     pub isl_pos: [Option<(Edge, f32)>; 3],
     /// the clock's form, the small signs, an app's call (barmore.rs)
     pub more: crate::barmore::BarMore,
@@ -159,9 +159,10 @@ impl Config {
         !self.auto_hide && self.max_mode == MAX_RESERVE
     }
 
-    /// Does island `k` go away while an app is maximized on its monitor ("Full screen") or in always-auto-hide?
-    pub fn gives_way(&self, k: usize) -> bool {
-        self.auto_hide || (self.max_mode == MAX_FULL && (self.full || self.isl_pos[k].is_none()))
+    /// Do the islands go away while an app is maximized on their monitor ("Auto-hide") or in always-auto-hide? All of
+    /// them, also one that was dragged somewhere: the bar never lies over a maximized app (Sajjad 2026-12-26).
+    pub fn gives_way(&self) -> bool {
+        self.auto_hide || self.max_mode == MAX_FULL
     }
 
     /// Remember a slideshow folder (newest first, case-insensitive dedupe, max 3). Returns true if the list changed.
@@ -689,7 +690,6 @@ pub enum AiState {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EditField {
     AiPrompt,
-    Key,
     /// Quick Settings Wi-Fi page: the security key / a hidden network's name
     WifiPass,
     WifiSsid,
@@ -700,7 +700,7 @@ pub enum EditField {
 impl EditField {
     /// A key or password: drawn as bullets, never copied out.
     pub fn secret(self) -> bool {
-        matches!(self, EditField::Key | EditField::WifiPass)
+        matches!(self, EditField::WifiPass)
     }
     /// The most UTF-16 units it takes.
     pub fn max(self) -> usize {
@@ -708,7 +708,6 @@ impl EditField {
             EditField::AiPrompt => 300,
             EditField::WifiSsid => 32,
             EditField::WifiPass => 63,
-            EditField::Key => 300,
             EditField::BtPin => 16,
         }
     }
@@ -1326,8 +1325,6 @@ pub struct Model {
     pub bg_folders: Vec<String>,
     /// how far the page's list is scrolled (pixels)
     pub qscroll: f32,
-    /// the Settings window: the open section's page scrolls when it is taller than the window
-    pub set_scroll: f32,
     /// the dock overflow panel scroll offset (pixels)
     pub ovf_scroll: f32,
     /// window preview grid scroll offset (pixels)
@@ -1337,9 +1334,6 @@ pub struct Model {
     pub bar_focus_snap: bool,
     pub panel_focus: Option<crate::ui::Hit>,
     pub panel_focus_snap: bool,
-    /// the open Settings section (setpage::SECTIONS), and the way its page came in (1 from below, -1 from above)
-    pub set_sec: u8,
-    pub set_dir: f32,
     /// height of the monitor the open panel is on (tall pages fit under a top status area), and its width
     pub scr_h: f32,
     pub scr_w: f32,
@@ -1484,15 +1478,12 @@ impl Model {
             media_idx: 0,
             media_seek_r: crate::gfx::R::default(),
             qscroll: 0.0,
-            set_scroll: 0.0,
             ovf_scroll: 0.0,
             prev_scroll: 0.0,
             bar_focus: None,
             bar_focus_snap: true,
             panel_focus: None,
             panel_focus_snap: true,
-            set_sec: 0,
-            set_dir: 1.0,
             scr_h: 0.0,
             scr_w: 0.0,
             pop_edge: Edge::Bottom,
@@ -1767,15 +1758,13 @@ mod tests {
         let l = Config::from_json(&j);
         assert_eq!(l.max_mode, MAX_RESERVE);
         assert_eq!((l.left, l.left_was), (2, 1), "off, and it comes back with the desktops");
-        // what each mode means: Reserve keeps the strip; Full screen sends the islands away (not one the user dragged
-        // to another edge), the full-width bar as a whole
-        assert!(l.reserves() && !l.gives_way(APPS));
+        // what each mode means: Reserve keeps the strip; Full screen sends every island away, also one the
+        // user dragged somewhere
+        assert!(l.reserves() && !l.gives_way());
         let mut f = Config::default();
-        assert!(!f.reserves() && f.gives_way(LEFT) && f.gives_way(APPS) && f.gives_way(STATUS));
+        assert!(!f.reserves() && f.gives_way());
         f.isl_pos[STATUS] = Some((Edge::Right, 0.5));
-        assert!(!f.gives_way(STATUS) && f.gives_way(APPS));
-        f.full = true;
-        assert!(f.gives_way(STATUS), "the full-width bar goes as one");
+        assert!(f.gives_way());
         // island places: saved, read back; none saved = the usual places; nonsense is ignored
         let c = Config { isl_pos: [None, Some((Edge::Top, 0.5)), Some((Edge::Right, 0.4))], ..Default::default() };
         assert_eq!(Config::from_json(&c.to_json()).isl_pos, [None, Some((Edge::Top, 0.5)), Some((Edge::Right, 0.4))]);

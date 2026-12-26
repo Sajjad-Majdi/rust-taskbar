@@ -122,6 +122,7 @@ impl Store {
                     key: g["key"].as_u64().unwrap_or(0) as u32,
                     name: text(&g["name"]),
                     size: g["size"].as_u64().and_then(|z| u8::try_from(z).ok()).unwrap_or(1),
+                    grid: g["grid"].as_u64().filter(|z| (1..=6).contains(&(z / 10)) && (1..=4).contains(&(z % 10))).unwrap_or(0) as u8,
                     ids: g["apps"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect(),
                 })),
                 _ => None,
@@ -156,7 +157,7 @@ impl Store {
             .iter()
             .map(|f| match f {
                 Fav::App(id) => json!(id),
-                Fav::Group(g) => json!({"key": g.key, "name": g.name, "size": g.size, "apps": g.ids}),
+                Fav::Group(g) => json!({"key": g.key, "name": g.name, "size": g.size, "grid": g.grid, "apps": g.ids}),
             })
             .collect();
         v.insert("v".into(), json!(1));
@@ -324,7 +325,7 @@ mod tests {
         Fav::App(n.into())
     }
     fn g(key: u32, ids: &[&str]) -> Fav {
-        Fav::Group(Group { key, name: "G".into(), size: 1, ids: ids.iter().map(|x| x.to_string()).collect() })
+        Fav::Group(Group { key, name: "G".into(), size: 1, grid: 0, ids: ids.iter().map(|x| x.to_string()).collect() })
     }
 
     #[test]
@@ -332,7 +333,7 @@ mod tests {
         let mut s = Store { favs: vec![a("x"), g(3, &["y", "z"])], all_cats: true, split: 180.5, table: 1, migrated: json!({"at": 5}), ..Default::default() };
         // a big dense group is as big when it is read again
         let Fav::Group(mut big) = g(9, &["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14"]) else { unreachable!() };
-        big.size = favs::size_of(4, 3);
+        (big.size, big.grid) = (favs::size_of(4, 3), 42);
         s.favs.push(Fav::Group(big));
         s.move_cat("x", Some(Cat::Game));
         s.move_cat("y", Some(Cat::Net));

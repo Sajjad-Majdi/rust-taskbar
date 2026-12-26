@@ -46,7 +46,7 @@ pub fn places(w: usize, h: usize, n: usize) -> (usize, usize) {
     if (w, h) == (1, 1) {
         return (1, 1);
     }
-    let most = if h == 1 { (2 * w, 1) } else { ([2, 3, 4, 6][w.clamp(1, WIDE) - 1], [1, 3, 4][h.clamp(1, HIGH) - 1]) };
+    let most = most(w, h);
     let need = n.max(1) + 1;
     let (mut best, mut least) = (most, f32::MAX);
     // (more columns first: they win when two ways are as good)
@@ -65,6 +65,43 @@ pub fn places(w: usize, h: usize, n: usize) -> (usize, usize) {
         }
     }
     best
+}
+
+/// The closest grid a block of `w` x `h` cells holds.
+fn most(w: usize, h: usize) -> (usize, usize) {
+    if h == 1 { (2 * w, 1) } else { ([2, 3, 4, 6][w.clamp(1, WIDE) - 1], [1, 3, 4][h.clamp(1, HIGH) - 1]) }
+}
+
+/// The most columns and rows of apps that can be chosen for a group.
+pub const GRID: (usize, usize) = (6, 4);
+
+/// The places a group shows in a block of `w` x `h` cells: what was chosen for it (Sajjad 2026-12-26: it does not
+/// change with the number of apps; what has no place stands in the stack).
+pub fn shown(g: &Group, w: usize, h: usize) -> (usize, usize) {
+    if (w, h) == (1, 1) || g.grid == 0 {
+        return places(w, h, g.ids.len());
+    }
+    let (c, r) = most(w, h);
+    (((g.grid / 10) as usize).clamp(1, c), ((g.grid % 10) as usize).clamp(1, r))
+}
+
+/// `c` columns and `r` rows of apps for a group. The block stays as large as it was pulled when they fit in it (four
+/// apps in a narrow one: Sajjad 2026-12-26); else it gets a cell for each of them, as far as there are cells.
+pub fn set_grid(favs: &[Fav], key: u32, (c, r): (usize, usize), cols: usize) -> Vec<Fav> {
+    let (c, r) = (c.clamp(1, GRID.0), r.clamp(1, GRID.1));
+    let Some(i) = index_of_group(favs, key) else { return favs.to_vec() };
+    let (w, h) = span_in(&favs[i], cols);
+    let (mc, mr) = most(w, h);
+    let stays = (w, h) != (1, 1) && (c, r) != (1, 1) && c <= mc && r <= mr && w <= c && h <= r;
+    let mut v = if stays { favs.to_vec() } else { set_span(favs, key, (c.min(WIDE), r.min(HIGH)), false, cols) };
+    for f in &mut v {
+        if let Fav::Group(g) = f
+            && g.key == key
+        {
+            g.grid = if (c, r) == (1, 1) { 0 } else { (10 * c + r) as u8 };
+        }
+    }
+    v
 }
 
 /// The size for a group that comes with this many apps.
@@ -185,6 +222,13 @@ pub fn tidy(favs: Vec<Fav>) -> Vec<Fav> {
                 _ => {
                     let (w, h) = span(g.size);
                     g.size = size_of(w, h);
+                    // (from an older version, or just made big: what it shows now is what it goes on showing)
+                    if (w, h) == (1, 1) {
+                        g.grid = 0;
+                    } else if g.grid == 0 {
+                        let (c, r) = places(w, h, g.ids.len());
+                        g.grid = (10 * c + r) as u8;
+                    }
                     Some(Fav::Group(g))
                 }
             },
@@ -324,7 +368,15 @@ pub fn set_span(favs: &[Fav], key: u32, (w, h): (usize, usize), left: bool, cols
         return v;
     }
     let at = pack(favs, cols).0[i];
-    let new = Fav::Group(Group { size: size_of(w, h), ..g.clone() });
+    // another block: a small group gets as many places as suit it and its apps; a big one keeps its own as far as they
+    // fit, and has one for each cell at least
+    let (c, r) = if g.grid == 0 || (w, h) == (1, 1) {
+        places(w, h, g.ids.len())
+    } else {
+        let (mc, mr) = most(w, h);
+        (((g.grid / 10) as usize).max(w).min(mc), ((g.grid % 10) as usize).max(h).min(mr))
+    };
+    let new = Fav::Group(Group { size: size_of(w, h), grid: if (w, h) == (1, 1) { 0 } else { (10 * c + r) as u8 }, ..g.clone() });
     let col = if left { (at.col + at.w).saturating_sub(w) } else { at.col.min(cols - w) };
     v.remove(i);
     let k = best_index(&v, &new, col as f32, at.row as f32, i as f32, cols);
@@ -360,7 +412,7 @@ pub fn join(favs: &[Fav], id: &str, onto: &Onto, at: Option<usize>) -> Vec<Fav> 
                 return f;
             }
             match f {
-                Fav::App(x) => Fav::Group(Group { key, name: "Group".into(), size: 1, ids: vec![x, id.to_string()] }),
+                Fav::App(x) => Fav::Group(Group { key, name: "Group".into(), size: 1, grid: 0, ids: vec![x, id.to_string()] }),
                 Fav::Group(mut g) => {
                     let i = at.unwrap_or(g.ids.len()).min(g.ids.len());
                     g.ids.insert(i, id.to_string());
@@ -379,7 +431,7 @@ pub fn move_inside(favs: &[Fav], key: u32, id: &str, at: usize, cols: usize) -> 
             Fav::Group(g) if g.key == key && g.ids.iter().any(|x| x == id) => {
                 let mut ids: Vec<String> = g.ids.iter().filter(|x| *x != id).cloned().collect();
                 let (w, h) = span_in(f, cols);
-                let (c, r) = places(w, h, g.ids.len());
+                let (c, r) = shown(g, w, h);
                 let most = (c * r).saturating_sub(if g.ids.len() > c * r { 2 } else { 1 });
                 ids.insert(at.min(most).min(ids.len()), id.to_string());
                 Fav::Group(Group { ids, ..g.clone() })
@@ -442,7 +494,7 @@ mod tests {
         Fav::App(n.into())
     }
     fn g(key: u32, size: u8, n: usize) -> Fav {
-        Fav::Group(Group { key, name: format!("G{key}"), size, ids: (0..n).map(|i| format!("g{key}-{i}")).collect() })
+        Fav::Group(Group { key, name: format!("G{key}"), size, grid: 0, ids: (0..n).map(|i| format!("g{key}-{i}")).collect() })
     }
     fn at(v: &[Fav]) -> Vec<(usize, usize)> {
         pack(v, COLS).0.iter().map(|c| (c.col, c.row)).collect()
@@ -547,10 +599,39 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_grid_stays_whatever_comes_in() {
+        let v = [g(1, 1, 3), a("x")];
+        let w = set_grid(&v, 1, (2, 2), COLS);
+        let of = |v: &[Fav]| { let g = group(v, 1).unwrap(); let (w, h) = span(g.size); (w, h, shown(g, w, h)) };
+        assert_eq!(of(&w), (2, 2, (2, 2)));
+        let w = add(&add(&add(&w, "a", Some(1)), "b", Some(1)), "c", Some(1));
+        assert_eq!(of(&tidy(w.clone())), (2, 2, (2, 2)));
+        assert_eq!(of(&remove_app(&w, "a")), (2, 2, (2, 2)));
+        assert_eq!(of(&set_grid(&w, 1, (6, 4), 6)), (4, 3, (6, 4)));
+        assert_eq!(of(&set_grid(&w, 1, (4, 1), COLS)), (4, 1, (4, 1)));
+        // a page with fewer columns: a narrower block, and only what fits in it
+        assert_eq!(shown(group(&set_grid(&w, 1, (6, 2), 6), 1).unwrap(), 3, 2), (4, 2));
+        // small again: nothing is left of it
+        assert_eq!(group(&set_grid(&w, 1, (1, 1), COLS), 1).map(|g| (g.size, g.grid)), Some((1, 0)));
+        // one from an older version keeps what it shows
+        let old = clean(vec![g(1, 122, 5)]);
+        assert_eq!(of(&add(&old, "n", Some(1))), (2, 2, (3, 2)));
+        // pulled at an edge: a place for each cell at least, and the four stay four in a narrow block
+        let four = set_grid(&[g(1, 1, 7)], 1, (2, 2), COLS);
+        assert_eq!(of(&set_span(&four, 1, (3, 2), false, COLS)), (3, 2, (3, 2)));
+        assert_eq!(of(&set_span(&four, 1, (1, 2), false, COLS)), (1, 2, (2, 2)));
+        // a narrow one with six places: four chosen, as narrow as before
+        let narrow = clean(vec![g(1, 112, 4)]);
+        assert_eq!(of(&narrow), (1, 2, (2, 3)));
+        assert_eq!(of(&set_grid(&narrow, 1, (2, 2), COLS)), (1, 2, (2, 2)));
+        assert_eq!(of(&set_grid(&narrow, 1, (3, 2), COLS)), (3, 2, (3, 2)));
+    }
+
+    #[test]
     fn join_take_out_and_ungroup() {
         let v = vec![a("1"), a("2"), a("3")];
         let v = join(&v, "3", &Onto::App("1".into()), None);
-        assert_eq!(v, [Fav::Group(Group { key: 1, name: "Group".into(), size: 1, ids: vec!["1".into(), "3".into()] }), a("2")]);
+        assert_eq!(v, [Fav::Group(Group { key: 1, name: "Group".into(), size: 1, grid: 0, ids: vec!["1".into(), "3".into()] }), a("2")]);
         let v = join(&v, "2", &Onto::Group(1), Some(1));
         assert_eq!(group(&v, 1).unwrap().ids, ["1", "2", "3"]);
         // onto itself or onto something gone: nothing is lost
@@ -624,7 +705,7 @@ mod tests {
 
     #[test]
     fn a_broken_list_is_put_right() {
-        let v = clean(vec![a("x"), a("x"), Fav::Group(Group { key: 1, name: "A".into(), size: 4, ids: vec!["x".into(), "y".into(), "z".into()] }), g(1, 1, 2), a("")]);
+        let v = clean(vec![a("x"), a("x"), Fav::Group(Group { key: 1, name: "A".into(), size: 4, grid: 0, ids: vec!["x".into(), "y".into(), "z".into()] }), g(1, 1, 2), a("")]);
         assert_eq!(v.len(), 3);
         assert_eq!(group(&v, 1).unwrap().ids, ["y", "z"]);
         assert_eq!(group(&v, 1).unwrap().size, 121);

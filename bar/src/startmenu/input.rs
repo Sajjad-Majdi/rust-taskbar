@@ -7,6 +7,8 @@ use crate::gfx::R;
 use rtbcore::startmenu::Fav;
 
 const VK_BACK: u16 = 0x08;
+/// So long an app of a group is held until the whole group comes up.
+const HELD: f32 = 0.35;
 const VK_TAB: u16 = 0x09;
 const VK_RETURN: u16 = 0x0D;
 const VK_ESCAPE: u16 = 0x1B;
@@ -102,7 +104,7 @@ impl Menu {
                 e.drag(&cx, x - dx);
                 return;
             }
-            Some(Hold::Press { key, x: sx, y: sy, hero }) => {
+            Some(Hold::Press { key, x: sx, y: sy, hero, .. }) => {
                 if matches!(key, Key::Res(_)) {
                     if !self.same_result_target(key, *hero, x, y) {
                         let key = key.clone();
@@ -162,8 +164,9 @@ impl Menu {
             None => {}
         }
         if self.pop.open {
-            if let Some(i) = self.pop.hit(&cx, x, y) {
+            if let Some(i) = self.pop.hit(x, y) {
                 self.pop.pick(&cx, i);
+                self.pop.over(&cx, x, y);
             }
             return;
         }
@@ -224,9 +227,10 @@ impl Menu {
         self.last_key = false;
         let cx = self.cx.clone();
         if self.pop.open {
-            match self.pop.hit(&cx, x, y) {
+            match self.pop.hit(x, y) {
                 Some(i) => {
                     self.pop.pick(&cx, i);
+                    self.pop.over(&cx, x, y);
                     self.pop.press(&cx, true);
                 }
                 // a click beside the small menu only closes it
@@ -304,8 +308,24 @@ impl Menu {
         }
         let hero = self.hero_at(&i, x, y);
         self.hero_hover(hero);
-        self.hold = Some(Hold::Press { key: i.key.clone(), x, y, hero });
+        self.hold = Some(Hold::Press { key: i.key.clone(), x, y, hero, at: std::time::Instant::now() });
         self.press_look(&i.key, true);
+        // an app of a big group: moved at once it is the app that is carried, held for a moment first it is the whole
+        // group (Sajjad 2026-12-26: its apps cover all of it, so there was no place left to take it by)
+        if let Key::Place(g, _) = i.key {
+            self.later(HELD, move |m| m.held(g));
+        }
+    }
+    fn held(&mut self, g: u32) {
+        let (key, x, y) = match &self.hold {
+            Some(Hold::Press { key: key @ Key::Place(k, _), x, y, at, .. }) if *k == g && at.elapsed().as_secs_f32() >= HELD - 0.03 => (key.clone(), *x, *y),
+            _ => return,
+        };
+        if self.lift(&Key::Name(g), x, y) {
+            self.press_look(&key, false);
+            let (x, y) = self.mouse;
+            self.carry_to(x, y);
+        }
     }
     fn slide_to(&mut self, k: &Key, x: f32) {
         if let Some((id, r)) = self.slider_of(k) {
@@ -321,7 +341,7 @@ impl Menu {
         }
         if self.pop.open {
             self.pop.press(&cx, false);
-            if let Some(i) = self.pop.hit(&cx, x, y) {
+            if let Some(i) = self.pop.hit(x, y) {
                 self.run_line(i);
             }
             return;
@@ -479,6 +499,10 @@ impl Menu {
         if self.pop.open {
             let n = self.pop.lines.len();
             match vk {
+                VK_LEFT | VK_RIGHT => {
+                    self.pop.step(&cx, (vk == VK_RIGHT) as i32 - (vk == VK_LEFT) as i32, 0);
+                }
+                VK_UP | VK_DOWN if self.pop.step(&cx, 0, (vk == VK_DOWN) as i32 - (vk == VK_UP) as i32) => {}
                 VK_DOWN | VK_TAB if n > 0 => {
                     let i = self.pop.sel.map(|i| (i + 1) % n).unwrap_or(0);
                     self.pop.pick(&cx, i);

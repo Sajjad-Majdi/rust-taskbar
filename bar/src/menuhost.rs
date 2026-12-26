@@ -114,28 +114,56 @@ thread_local! {
 /// The taskbar's settings as the menu's settings page shows them.
 fn conf(m: &Model) -> menu::BarConf {
     let c = &m.cfg;
-    menu::BarConf {
-        theme: match c.theme {
-            ThemeMode::Auto => 0,
-            ThemeMode::Dark => 1,
-            ThemeMode::Light => 2,
-        },
-        liquid: c.liquid,
-        transp: c.transp as f32 / 100.0,
-        strength: c.strength as f32 / 100.0,
-        full: c.full,
-        left: c.apps_left,
-        autohide: c.auto_hide,
-        magnify: c.magnify,
-        clip: c.more.clip_list,
-        switcher: c.more.switcher,
-        codes: c.more.codes,
-        shots: c.more.shot_linger,
-        media: c.more.sign_media,
-        showdesk: c.show_desktop,
-        secs: c.more.clock_secs,
-        greg: c.more.clock_greg,
+    let mut b = menu::BarConf { transp: c.transp as f32 / 100.0, strength: c.strength as f32 / 100.0, win_accent: m.status.accent.unwrap_or(0x4CC2FF), ..Default::default() };
+    let mut put = |o: usize, v: u8| b.v[o] = v;
+    put(0, match c.theme {
+        ThemeMode::Auto => 0,
+        ThemeMode::Dark => 1,
+        ThemeMode::Light => 2,
+    });
+    // (0: Windows' own colour; one that is none of them: nothing is chosen)
+    put(1, c.accent.map_or(0, |a| ACCENTS.iter().position(|x| *x == a).map_or(255, |i| i as u8 + 1)));
+    put(12, c.left.min(2));
+    put(37, if c.isl_pos[APPS].is_some() { 2 } else { c.isl_pos.iter().any(Option::is_some) as u8 });
+    put(39, c.max_mode);
+    put(44, c.icon_size.min(2));
+    let x = &c.more;
+    for (o, on) in [
+        (2, c.meter),
+        (3, c.meter_gpu),
+        (7, m.ai_on),
+        (8, true),
+        (9, m.ai_gemini),
+        (14, c.magnify),
+        (20, c.meter_cpu),
+        (21, c.meter_ram),
+        (35, c.full),
+        (36, c.apps_left),
+        (40, c.show_desktop),
+        (41, c.auto_hide),
+        (42, c.full_top),
+        (43, c.never_combine),
+        (45, x.clock_12h),
+        (46, x.clock_latin),
+        (47, x.clock_greg),
+        (48, x.clock_secs),
+        (70, x.sign_notifs),
+        (71, x.sign_usb),
+        (72, x.sign_restart),
+        (73, x.sign_print),
+        (74, x.sign_dnd),
+        (75, x.call_shows),
+        (76, x.sign_media),
+        (77, x.clip_list),
+        (78, x.switcher),
+        (79, x.codes),
+        (80, x.shot_linger),
+        (81, c.liquid),
+        (90, m.ai_key),
+    ] {
+        put(o, on as u8);
     }
+    b
 }
 
 /// The bar's settings changed: the menu's settings page is told (only what is new).
@@ -174,6 +202,13 @@ pub(super) fn said() {
                 if let Some(s) = service() {
                     s.opened();
                 }
+                // (the settings page shows them: they may have been changed from outside)
+                with_app(|a| {
+                    a.m.ai_on = rtbcore::aiwall::enabled();
+                    a.m.ai_key = rtbcore::aiwall::has_key();
+                    a.m.ai_gemini = rtbcore::aiwall::use_gemini();
+                    follow_conf(&a.m);
+                });
             }
             Msg::Tell(Tell::Closed) => {
                 // (it may stand open again already, on another bar: then that one stays)
@@ -185,12 +220,6 @@ pub(super) fn said() {
                         }
                     });
                 }
-            }
-            Msg::Tell(Tell::Settings) => {
-                with_app(|a| {
-                    let i = a.menu_on.unwrap_or(0);
-                    a.open_panel(PanelKind::Settings, i)
-                });
             }
             Msg::Tell(Tell::Launched(id)) => {
                 let at = with_app(|a| a.tile_on_screen(&id)).flatten();
@@ -261,6 +290,26 @@ impl App {
     /// The Start button, the Windows key: the menu opens on this bar, or closes.
     pub(super) fn toggle_menu(&mut self, i: usize, key: bool) {
         self.menu(i, key, false);
+    }
+    /// The taskbar's settings are a page of the Start menu; the same button again closes it. `tab`: a part of the page.
+    /// While the bar is switched off there is no menu, only a small window to switch it on.
+    pub(super) fn settings_menu(&mut self, i: usize, tab: Option<usize>) {
+        if self.m.standalone {
+            return self.open_panel(PanelKind::Settings, i);
+        }
+        if menu::is_open() && self.menu_on != Some(i) {
+            menu::close_to_move();
+        } else if menu::is_settings() && tab.is_none() {
+            return menu::close();
+        }
+        let Some(place) = self.menu_place(i) else { return };
+        self.unfocus_bar();
+        self.menu_on = Some(i);
+        menu::set_bar_pins(self.m.cfg.pins.clone());
+        self.reveal(i, APPS);
+        menu::open_settings(place, tab);
+        self.close_panel();
+        self.fold_check();
     }
     fn menu(&mut self, i: usize, key: bool, search: bool) {
         let here = self.menu_on == Some(i);

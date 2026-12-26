@@ -583,7 +583,7 @@ mod tests {
         use crate::startmenu::{Fav, Group};
         // (the page held 4, 6 and 9 places on the tiles that hold 9, 12 and 16 now)
         let size = |z: u64| match z { 4 => 9, 6 => 12, 9 => 16, z => z as u8 };
-        let make = |z: u64, i: usize| if z == 0 { Fav::App(i.to_string()) } else { Fav::Group(Group { key: i as u32, name: String::new(), size: size(z), ids: vec![] }) };
+        let make = |z: u64, i: usize| if z == 0 { Fav::App(i.to_string()) } else { Fav::Group(Group { key: i as u32, name: String::new(), size: size(z), grid: 0, ids: vec![] }) };
         for p in list(&page()["packs"]) {
             let v: Vec<Fav> = list(&p["sizes"]).iter().enumerate().map(|(i, z)| make(z.as_u64().unwrap(), i)).collect();
             let (cells, rows) = favs::pack(&v, favs::COLS);
@@ -607,7 +607,7 @@ mod tests {
     fn a_favourite_wins_among_equals() {
         use crate::startmenu::{Fav, Group};
         let app = |n: &str, used: f32| Item { app: App { name: n.into(), id: n.into(), ..Default::default() }, cat: Cat::Tool, hand: false, extra: false, used };
-        let group = Fav::Group(Group { key: 1, name: "G".into(), size: 1, ids: vec!["Visual Code".into()] });
+        let group = Fav::Group(Group { key: 1, name: "G".into(), size: 1, grid: 0, ids: vec!["Visual Code".into()] });
         let data = Snapshot { apps: vec![app("Virtual Assistant", 1.0), app("Visual Code", 0.0), app("Devi", 0.0)], favs: vec![group, Fav::App("Devi".into())], ..Default::default() };
         let first = |q: &str| match &find(&data, &[], q, Kind::All).rows[0].0 {
             Row::App { id, .. } => id.clone(),

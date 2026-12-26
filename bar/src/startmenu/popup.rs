@@ -5,7 +5,7 @@ use super::parts::*;
 use super::scene::*;
 use super::text::{self, Label, Sty};
 use crate::gfx::{C, R};
-use rtbcore::startmenu::Cat;
+use rtbcore::startmenu::{Cat, favs};
 use windows::UI::Composition::{SpriteVisual, VisualCollection};
 use windows::core::Result;
 
@@ -35,8 +35,8 @@ pub enum Do {
     DropRecent(String),
     OpenGroup(u32),
     Rename(u32),
-    /// so many cells wide and high
-    Size(u32, (usize, usize)),
+    /// the group's places are chosen on small squares: so many columns and rows now
+    Grid(u32, (usize, usize)),
     Ungroup(u32),
     RemoveGroup(u32),
     OpenFile(String, String),
@@ -69,6 +69,21 @@ struct Row {
     icon: Icon,
     label: Label,
     y: f32,
+    h: f32,
+}
+
+/// The squares a group's size is chosen on: from the corner to the one under the hand they are lit.
+struct Squares {
+    row: usize,
+    say: Label,
+    /// the first square's corner in the small menu, a square and the gap after it
+    x: f32,
+    y: f32,
+    side: (f32, f32),
+    gap: f32,
+    v: Vec<Shape>,
+    now: (usize, usize),
+    over: Option<(usize, usize)>,
 }
 
 pub struct Popup {
@@ -78,6 +93,7 @@ pub struct Popup {
     plate: Shape,
     hl: Shape,
     rows: Vec<Row>,
+    squares: Option<Squares>,
     others: Vec<Node>,
     pub lines: Vec<Line>,
     pub sel: Option<usize>,
@@ -153,6 +169,14 @@ pub fn shade_around(cx: &Cx, sprite: &SpriteVisual, pic: &mut Pic, reach: (f32, 
 }
 
 const HIGH: f32 = 38.0;
+/// the squares of a group's size
+const SQ: (f32, f32, f32) = (28.0, 22.0, 5.0);
+
+fn high(cx: &Cx, l: &Line) -> f32 {
+    let z = &cx.z;
+    let n = favs::GRID.1 as f32;
+    z.p(HIGH) + if matches!(l.act, Do::Grid(..)) { n * z.p(SQ.1) + (n - 1.0) * z.p(SQ.2) + z.p(8.0) } else { 0.0 }
+}
 
 impl Popup {
     pub fn new(cx: &Cx, into: &VisualCollection) -> Result<Popup> {
@@ -169,14 +193,14 @@ impl Popup {
         root.go(k, P::O, 0.0, How::Now);
         root.go(k, P::S, 0.9, How::Now);
         root.show(false);
-        Ok(Popup { root, kids, shade, plate, hl, rows: vec![], others: vec![], lines: vec![], sel: None, r: R::default(), open: false, at: (0.0, 0.0) })
+        Ok(Popup { root, kids, shade, plate, hl, rows: vec![], squares: None, others: vec![], lines: vec![], sel: None, r: R::default(), open: false, at: (0.0, 0.0) })
     }
 
     pub fn size(cx: &Cx, items: &[Option<Line>], slim: bool) -> (f32, f32) {
         let z = &cx.z;
         let n = items.iter().flatten().count() as f32;
         let gaps = items.len() as f32 - n;
-        (z.p(if slim { 172.0 } else { 236.0 }), 2.0 * z.p(6.0) + n * z.p(HIGH) + gaps * (2.0 * z.p(5.0) + z.hair()))
+        (z.p(if slim { 172.0 } else { 236.0 }), 2.0 * z.p(6.0) + items.iter().flatten().map(|l| high(cx, l)).sum::<f32>() + gaps * (2.0 * z.p(5.0) + z.hair()))
     }
 
     /// Opens with these lines at `r`, growing out of `from` (parts of its size).
@@ -187,6 +211,10 @@ impl Popup {
         }
         for x in self.others.drain(..) {
             x.off();
+        }
+        if let Some(s) = self.squares.take() {
+            s.v.iter().for_each(|x| x.n.off());
+            s.say.pic.n.off();
         }
         self.r = r;
         self.sel = None;
@@ -232,8 +260,22 @@ impl Popup {
                 root.go(k, P::O, 0.4, How::Now);
             }
             self.kids.InsertAtTop(&root.v)?;
-            self.rows.push(Row { root, icon, label, y });
-            y += z.p(HIGH);
+            let h = high(cx, i);
+            if let Do::Grid(_, now) = i.act {
+                let mut q = Squares { row: self.rows.len(), say: Label::new(k, t.tx2)?, x: z.p(6.0) + z.p(12.0), y: y + z.p(HIGH), side: (z.p(SQ.0), z.p(SQ.1)), gap: z.p(SQ.2), v: vec![], now, over: None };
+                self.kids.InsertAtTop(&q.say.pic.sprite)?;
+                for n in 0..favs::GRID.0 * favs::GRID.1 {
+                    let mut s = Shape::new(k, z.p(6.0), t.fill2, None)?;
+                    s.n.at(k, q.x + (n % favs::GRID.0) as f32 * (q.side.0 + q.gap), q.y + (n / favs::GRID.0) as f32 * (q.side.1 + q.gap));
+                    s.n.to_wh(k, q.side.0, q.side.1, How::Now);
+                    self.kids.InsertAtTop(&s.n.v)?;
+                    q.v.push(s);
+                }
+                self.squares = Some(q);
+                self.light(cx, 0.0);
+            }
+            self.rows.push(Row { root, icon, label, y, h });
+            y += h;
         }
         self.root.show(true);
         // a menu that follows another one starts again
@@ -259,8 +301,23 @@ impl Popup {
         if self.sel == Some(i) || i >= self.rows.len() {
             return;
         }
+        // (the squares show by themselves where the hand is)
+        if let Some(q) = &mut self.squares {
+            let on = q.row == i;
+            if !on {
+                q.over = None;
+            } else if q.over.is_none() {
+                q.over = Some(q.now);
+            }
+            self.sel = Some(i);
+            self.light(cx, 100.0);
+            if on {
+                self.hl.n.go(&cx.k, P::O, 0.0, ease(100.0));
+                return;
+            }
+        }
         let y = self.rows[i].y;
-        let first = self.sel.is_none();
+        let first = self.sel.is_none() || self.hl.n.to(P::O) == 0.0;
         self.hl.n.go(&cx.k, P::Y, y, if first { How::Now } else { bez(160.0, 0.2, 1.1, 0.35, 1.0) });
         self.hl.n.go(&cx.k, P::O, 1.0, ease(100.0));
         self.sel = Some(i);
@@ -271,12 +328,64 @@ impl Popup {
         }
     }
     /// The line at (x, y).
-    pub fn hit(&self, cx: &Cx, x: f32, y: f32) -> Option<usize> {
+    pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
         let (x, y) = (x - self.r.x, y - self.r.y);
         if x < 0.0 || x >= self.r.w {
             return None;
         }
-        self.rows.iter().position(|r| y >= r.y && y < r.y + cx.z.p(HIGH))
+        self.rows.iter().position(|r| y >= r.y && y < r.y + r.h)
+    }
+    /// The squares up to the chosen one, and what it is in words.
+    fn light(&mut self, cx: &Cx, ms: f32) {
+        let (k, z, t) = (&cx.k, &cx.z, &cx.t);
+        let w = self.r.w;
+        let Some(q) = &mut self.squares else { return };
+        let (c, r) = q.over.unwrap_or(q.now);
+        for (n, s) in q.v.iter_mut().enumerate() {
+            let (x, y) = (n % favs::GRID.0, n / favs::GRID.0);
+            s.fill.go(k, if x < c && y < r { t.acc } else { t.fill2 }, ms);
+        }
+        let lh = (1.33 * 13.5 * z.s).round();
+        let mut st = Sty::new(13.5 * z.s, 400, lh).right();
+        st.tab = true;
+        let words = if (c, r) == (1, 1) { "Small".to_string() } else { format!("{c} \u{d7} {r}") };
+        let sw = z.p(80.0);
+        q.say.set(k, &words, &st, sw);
+        q.say.place(k, w - z.p(18.0) - sw, q.y - z.p(HIGH) + ((z.p(HIGH) - lh) / 2.0).round(), How::Now);
+    }
+    /// The hand moves over the squares.
+    pub fn over(&mut self, cx: &Cx, x: f32, y: f32) {
+        let (x, y) = (x - self.r.x, y - self.r.y);
+        let Some(q) = &mut self.squares else { return };
+        if self.sel != Some(q.row) {
+            return;
+        }
+        let at = |v: f32, side: f32, n: usize| ((v / (side + q.gap)).floor().max(0.0) as usize).min(n - 1) + 1;
+        // (over the words above the squares it is what it was)
+        let new = if y < q.y { q.now } else { (at(x - q.x, q.side.0, favs::GRID.0), at(y - q.y, q.side.1, favs::GRID.1)) };
+        if q.over != Some(new) {
+            q.over = Some(new);
+            self.light(cx, 70.0);
+        }
+    }
+    /// The arrows on the squares. False: there is nothing more that way, the light goes on to the next line.
+    pub fn step(&mut self, cx: &Cx, dx: i32, dy: i32) -> bool {
+        let Some(q) = self.squares.as_mut().filter(|q| self.sel == Some(q.row)) else { return false };
+        let (c, r) = q.over.unwrap_or(q.now);
+        let to = (c as i32 + dx, r as i32 + dy);
+        if to.0 < 1 || to.0 > favs::GRID.0 as i32 {
+            return true;
+        }
+        if to.1 < 1 || to.1 > favs::GRID.1 as i32 {
+            return false;
+        }
+        q.over = Some((to.0 as usize, to.1 as usize));
+        self.light(cx, 70.0);
+        true
+    }
+    /// The size that is lit now.
+    pub fn chosen(&self) -> Option<(usize, usize)> {
+        self.squares.as_ref().and_then(|q| q.over)
     }
     pub fn tint(&mut self, cx: &Cx, ms: f32) {
         let (k, t) = (&cx.k, &cx.t);
@@ -288,6 +397,10 @@ impl Popup {
             r.icon.ink(t.tx2, ms);
             r.label.pic.color(k, t.tx, ms);
         }
+        if let Some(q) = &mut self.squares {
+            q.say.pic.color(k, t.tx2, ms);
+        }
+        self.light(cx, ms);
     }
 }
 

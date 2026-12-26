@@ -82,7 +82,7 @@ impl Menu {
         if let Some(Fav::Group(f)) = group {
             let (cw, ch) = favs::span_in(&Fav::Group(f.clone()), z.cols);
             let (w, h) = (cw as f32 * z.cw, ch as f32 * z.ch);
-            let (dc, dr) = favs::places(cw, ch, f.ids.len());
+            let (dc, dr) = favs::shown(&f, cw, ch);
             let small = (cw, ch) == (1, 1);
             let mut t = Tile::new(&cx, "ghost", &c)?;
             let d = self.data.clone();
@@ -297,7 +297,7 @@ impl Menu {
                     };
                     if cell.w * cell.h > 1 {
                         if lx > z.p(16.0) && lx < tw - z.p(16.0) && ly > z.p(10.0) && ly < th - z.p(14.0) {
-                            let (dc, dr) = if let Fav::Group(g) = f { favs::places(cell.w, cell.h, g.ids.len()) } else { (1, 1) };
+                            let (dc, dr) = if let Fav::Group(g) = f { favs::shown(g, cell.w, cell.h) } else { (1, 1) };
                             let (px, py, pw, ph) = Tile::plate_at(&cx, false, tw, th);
                             let part = |v: f32, all: f32, n: usize| ((v / all * n as f32).max(0.0) as usize).min(n - 1);
                             let at = part(lx - px, pw, dc) + dc * part(ly - py, ph, dr);
