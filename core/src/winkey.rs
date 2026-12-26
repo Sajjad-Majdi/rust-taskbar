@@ -24,6 +24,44 @@ pub const ACT_CALENDAR: usize = 104;
 pub const ACT_WINX: usize = 105;
 /// Windows' own Start menu came to the front
 pub const ACT_WIN_START: usize = 106;
+/// Win+V: the clipboard list (only while the bar has it on, see `set_features`)
+pub const ACT_CLIP: usize = 107;
+/// Alt+Tab: the window switcher opens, or goes one on (LPARAM 1: Shift, one back)
+pub const ACT_SWITCH: usize = 108;
+/// a key while the switcher is open (LPARAM: the virtual key, | 1 << 16 with Shift)
+pub const ACT_SWITCH_KEY: usize = 109;
+/// the switcher ends: Alt let go (LPARAM 1: go to the chosen window) or Esc (0)
+pub const ACT_SWITCH_END: usize = 110;
+/// Print Screen or Win+Shift+S: a screenshot is on its way to the clipboard
+pub const ACT_SNAP: usize = 111;
+
+/// What the bar wants from the hook beyond the Win key.
+pub const FEAT_CLIP: u32 = 1;
+pub const FEAT_SWITCH: u32 = 2;
+static FEATURES: AtomicU32 = AtomicU32::new(0);
+/// The switcher is open: the keys go to it.
+static SWITCHING: AtomicBool = AtomicBool::new(false);
+
+/// Which of Win+V and Alt+Tab the bar takes over (FEAT_* bits).
+pub fn set_features(bits: u32) {
+    FEATURES.store(bits, Ordering::SeqCst);
+    if bits & FEAT_SWITCH == 0 {
+        SWITCHING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The bar closed its switcher by itself (a click): the keys are the apps' again.
+pub fn end_switching() {
+    SWITCHING.store(false, Ordering::SeqCst);
+}
+
+/// What a key means to the open switcher: None for the keys that pass (Shift, Ctrl, Alt itself).
+pub fn switcher_key(vk: u32) -> Option<u32> {
+    match vk {
+        0x10 | 0x11 | 0x12 | 0xA0..=0xA5 | 0x5B | 0x5C => None,
+        _ => Some(vk),
+    }
+}
 
 /// Marks every key the bar itself sends ("RTBD" in ASCII, in dwExtraInfo): the hook leaves those alone. Keys other
 /// programs send (on-screen keyboard, remote desktop, key remapper) count like real ones.
@@ -188,6 +226,49 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             return LRESULT(1);
         }
 
+        // the window switcher: Alt+Tab opens it; while it is open, every key but the modifiers is its own, and
+        // letting Alt go ends it (a harmless key first, so the app in front does not open its menu)
+        let feats = FEATURES.load(Ordering::SeqCst);
+        let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0;
+        let is_alt = matches!(k.vkCode, 0x12 | 0xA4 | 0xA5);
+        // Alt's release can be lost (the lock screen, a UAC prompt): a key while Alt is not really held ends it,
+        // so the keys are never kept from the apps
+        if SWITCHING.load(Ordering::SeqCst) && !is_alt && unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } >= 0 {
+            SWITCHING.store(false, Ordering::SeqCst);
+            tell(ACT_SWITCH_END, 0);
+        }
+        if !own && SWITCHING.load(Ordering::SeqCst) {
+            if is_alt && !down {
+                SWITCHING.store(false, Ordering::SeqCst);
+                mask_start();
+                tell(ACT_SWITCH_END, 1);
+            } else if down && k.vkCode == 0x1B {
+                // the switcher closes; the keys stay its own until Alt is let go (then nothing more happens)
+                EATEN[vki].store(true, Ordering::SeqCst);
+                tell(ACT_SWITCH_END, 0);
+                return LRESULT(1);
+            } else if down && let Some(v) = switcher_key(k.vkCode) {
+                let shift = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 };
+                EATEN[vki].store(true, Ordering::SeqCst);
+                if v == 0x09 {
+                    tell(ACT_SWITCH, shift as usize);
+                } else {
+                    tell(ACT_SWITCH_KEY, v as usize | (shift as usize) << 16);
+                }
+                return LRESULT(1);
+            }
+        } else if !own && down && k.vkCode == 0x09 && alt && feats & FEAT_SWITCH != 0 && unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) >= 0 && GetAsyncKeyState(VK_RWIN.0 as i32) >= 0 && GetAsyncKeyState(VK_CONTROL.0 as i32) >= 0 } {
+            let shift = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 };
+            SWITCHING.store(true, Ordering::SeqCst);
+            EATEN[vki].store(true, Ordering::SeqCst);
+            tell(ACT_SWITCH, shift as usize);
+            return LRESULT(1);
+        }
+        // Print Screen: a screenshot comes (it passes on to Windows)
+        if !own && down && k.vkCode == 0x2C {
+            tell(ACT_SNAP, 0);
+        }
+
         // Ctrl+F with the desktop in front: our search (100); in any app Ctrl+F stays the app's
         if k.vkCode == 0x46 && !own && down && desktop_in_front() {
             let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 };
@@ -215,7 +296,13 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         mods |= MOD_ALT;
                     }
                 }
-                if let Some((act, act_mods)) = classify_win_combo(k.vkCode, mods) {
+                // Win+Shift+S stays Windows' Snipping Tool; the bar only knows a picture is coming
+                if k.vkCode == 0x53 && mods == MOD_SHIFT {
+                    tell(ACT_SNAP, 0);
+                }
+                // Win+V: our clipboard list, when it is on
+                let clip = (k.vkCode == 0x56 && mods == 0 && feats & FEAT_CLIP != 0).then_some((ACT_CLIP, 0));
+                if let Some((act, act_mods)) = clip.or_else(|| classify_win_combo(k.vkCode, mods)) {
                     if let Ok(mut s) = STATE.lock() {
                         s.other = true;
                     }
@@ -382,6 +469,15 @@ mod tests {
     use super::*;
     const WIN: u32 = 0x5B;
     const E: u32 = 0x45;
+    #[test]
+    fn the_switcher_keeps_its_keys() {
+        assert_eq!(switcher_key(0x09), Some(0x09));
+        assert_eq!(switcher_key(0x41), Some(0x41));
+        assert_eq!(switcher_key(0x2E), Some(0x2E));
+        for vk in [0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA4, 0xA5, 0x5B] {
+            assert_eq!(switcher_key(vk), None);
+        }
+    }
     #[test]
     fn win_alone_opens_launcher() {
         let mut w = WinKey::default();

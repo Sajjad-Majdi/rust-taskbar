@@ -11,9 +11,9 @@ use windows::Win32::Graphics::Direct2D::ID2D1Image;
 
 /// The sections, top to bottom: icon, name.
 /// (0.4.17: the Auto-hide section is gone; its one remaining choice, what a maximized app does, is in Layout)
-pub const SECTIONS: [(u32, &str); 4] = [(0xE771, "Appearance"), (0xE8A1, "Layout"), (0xE9D9, "Status"), (g::SPARKLE, "AI")];
+pub const SECTIONS: [(u32, &str); 5] = [(0xE771, "Appearance"), (0xE8A1, "Layout"), (0xE9D9, "Status"), (0xE8CB, "Tools"), (g::SPARKLE, "AI")];
 /// The AI section (an AI wallpaper error opens Settings there).
-pub const SEC_AI: u8 = 3;
+pub const SEC_AI: u8 = 4;
 
 /// The window at 100 %: width and height (the same for every section), the list's width, the padding.
 const WIN_W: f32 = 800.0;
@@ -151,6 +151,20 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
                 Row::Switch(0xE950, "Processor (CPU)", c.meter_cpu, Hit::SetOpt(20, 0), "20"),
                 Row::Switch(0xE964, "Memory (RAM)", c.meter_ram, Hit::SetOpt(21, 0), "21"),
                 Row::Switch(0xE7F4, "Graphics card (GPU)", c.meter_gpu, Hit::SetOpt(3, 0), "3"),
+            ],
+        }],
+        // the bar's own tools that take a Windows key over (Smooth's, Sajjad 2026-12-26)
+        3 => vec![Group {
+            name: Some("Keys"),
+            rows: vec![
+                Row::Switch(0xE77F, "Clipboard list (Win+V)", c.more.clip_list, Hit::SetOpt(77, 0), "tl77"),
+                Row::Switch(0xE8F9, "Window switcher (Alt+Tab)", c.more.switcher, Hit::SetOpt(78, 0), "tl78"),
+            ],
+        }, Group {
+            name: Some("On the bar"),
+            rows: vec![
+                Row::Switch(0xE8D7, "Login codes from notifications", c.more.codes, Hit::SetOpt(79, 0), "tl79"),
+                Row::Switch(0xE722, "Screenshots wait on the bar", c.more.shot_linger, Hit::SetOpt(80, 0), "tl80"),
             ],
         }],
         _ => {

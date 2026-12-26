@@ -48,3 +48,49 @@ pub fn unread() -> Option<u32> {
 pub fn ask() -> bool {
     UserNotificationListener::Current().and_then(|l| l.RequestAccessAsync()).and_then(|op| op.get()).is_ok_and(|s| s == UserNotificationListenerAccessStatus::Allowed)
 }
+
+/// One notification in Windows' centre, as the bar shows it: who sent it and its words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Toast {
+    pub id: u32,
+    pub app: String,
+    /// the lines of its text (the first is its title)
+    pub lines: Vec<String>,
+    /// 100 ns ticks since 1601
+    pub time: i64,
+}
+
+/// The notifications that came after `since` (ticks), oldest first. None: Windows does not let this app read them.
+/// Takes some ms: call it on a worker, with COM.
+pub fn since(since: i64) -> Option<Vec<Toast>> {
+    use windows::UI::Notifications::KnownNotificationBindings;
+    let l = UserNotificationListener::Current().ok()?;
+    if l.GetAccessStatus().ok()? != UserNotificationListenerAccessStatus::Allowed {
+        return None;
+    }
+    let list = l.GetNotificationsAsync(NotificationKinds::Toast).ok()?.get().ok()?;
+    let generic = KnownNotificationBindings::ToastGeneric().ok()?;
+    let mut out = vec![];
+    for n in list {
+        let Ok(t) = n.CreationTime().map(|t| t.UniversalTime) else { continue };
+        if t <= since {
+            continue;
+        }
+        let app = n.AppInfo().and_then(|a| a.DisplayInfo()).and_then(|d| d.DisplayName()).map(|s| s.to_string()).unwrap_or_default();
+        let lines: Vec<String> = n
+            .Notification()
+            .and_then(|x| x.Visual())
+            .and_then(|v| v.GetBinding(&generic))
+            .and_then(|b| b.GetTextElements())
+            .map(|els| els.into_iter().filter_map(|e| e.Text().ok().map(|s| s.to_string())).filter(|s| !s.trim().is_empty()).collect())
+            .unwrap_or_default();
+        out.push(Toast { id: n.Id().unwrap_or(0), app, lines, time: t });
+    }
+    out.sort_by_key(|x| x.time);
+    Some(out)
+}
+
+/// Now, in the notifications' own ticks.
+pub fn ticks_now() -> i64 {
+    now_ticks()
+}

@@ -35,6 +35,9 @@ mod motion;
 /// the Start menu's place on the bar and what it asks for
 #[path = "menuhost.rs"]
 mod menuhost;
+/// the clipboard list, the window switcher, the screenshot on the bar and its pen, login codes, carried windows
+#[path = "pops.rs"]
+mod pops;
 
 const WM_STATUS: u32 = WM_APP + 10;
 const WM_APPS: u32 = WM_APP + 11;
@@ -4193,8 +4196,9 @@ impl App {
                 rebuild = true;
                 restrip = true;
             }
-            45..=48 | 70..=76 => {
+            45..=48 | 70..=80 => {
                 c.more.set(o, v);
+                pops::follow(&c.more);
                 crate::signs::COUNT.store(c.more.sign_notifs, Ordering::SeqCst);
                 crate::signs::MEDIA.store(c.more.sign_media, Ordering::SeqCst);
                 if o == 70 && c.more.sign_notifs {
@@ -4829,6 +4833,15 @@ unsafe extern "system" fn mag_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 }
 
 unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // the tools' own messages of the main window (clipboard, their timers, the login codes)
+    if h.0 as isize == MAIN_HWND.load(Ordering::SeqCst) {
+        if let Some(r) = pops::main_msg(m, wp) {
+            return r;
+        }
+        if m == WM_WINKEY && pops::key(wp.0, lp.0 as usize) {
+            return LRESULT(0);
+        }
+    }
     // the pointer meets things where the compositor has them by now
     if (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&m) {
         with_app(|a| a.stage_catch_up());
@@ -6402,6 +6415,14 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         }
         WM_MOUSEMOVE => with_app(|a| {
             let (x, y) = panel_xy(a, lp);
+            if wp.0 & 1 == 1 && a.kind().is_some_and(|k| matches!(k, PanelKind::Preview(_))) && pops::carry_check() {
+                a.m.pressed = None;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                a.close_panel();
+                return;
+            }
             let drag = a.panel.as_ref().and_then(|p| p.drag);
             if let Some(i) = drag {
                 a.slider_to(i, x);
@@ -6509,6 +6530,12 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 return;
             }
             let hit = p.hits.iter().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h);
+            // a preview pressed: carried a little further, its window goes with the pointer
+            if let (PanelKind::Preview(i), Some(Hit::Thumb(k))) = (p.kind, hit)
+                && let Some(hw) = a.bars.get(p.bar).and_then(|b| b.dock.get(i)).and_then(|d| d.windows.get(k).copied())
+            {
+                pops::carry_arm(hw);
+            }
             // a press in a text box: it takes the keys and the caret goes under the pointer; a drag selects, a
             // second press soon after selects a word (a drag then grows by words), Shift extends the selection
             if let Some(which) = a.field_hit(hit) {
@@ -6564,6 +6591,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         .is_some(),
         WM_LBUTTONUP => with_app(|a| {
             let (x, y) = panel_xy(a, lp);
+            pops::carry_disarm();
             if a.m.fdrag {
                 a.m.fdrag = false;
                 if let Some(f) = a.focused_field() {
@@ -6910,6 +6938,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     unsafe {
         let inst = GetModuleHandleW(None).map_err(|e| e.message())?;
         crate::fill::register_class();
+        pops::register();
         for (name, proc_) in [(BAR_CLASS, bar_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (PANEL_CLASS, panel_proc), (MAIN_CLASS, bar_proc), (MAG_CLASS, mag_proc), (SHADE_CLASS, mag_proc)] {
             let cls = util::wide(name);
             let style = if name == BAR_CLASS || name == PANEL_CLASS { CS_DBLCLKS } else { WNDCLASS_STYLES(0) };
@@ -6942,6 +6971,9 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     };
     taskbar::wts_notify(main, true);
     MAIN_HWND.store(main.0 as isize, Ordering::SeqCst);
+    if !standalone {
+        pops::start(main, &m.cfg.more);
+    }
     let post = |msg: u32| {
         let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
         unsafe {

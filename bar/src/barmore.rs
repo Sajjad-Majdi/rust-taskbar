@@ -23,11 +23,19 @@ pub struct BarMore {
     pub call_shows: bool,
     /// a sign while a program uses the microphone or the camera
     pub sign_media: bool,
+    /// Win+V opens the bar's clipboard list (else Windows' own)
+    pub clip_list: bool,
+    /// Alt+Tab opens the bar's window switcher with live windows (else Windows' own)
+    pub switcher: bool,
+    /// a login code found in a new notification waits on the bar for one click
+    pub codes: bool,
+    /// a new screenshot waits on the bar for a few seconds: drag it out, or draw on it
+    pub shot_linger: bool,
 }
 
 impl Default for BarMore {
     fn default() -> Self {
-        BarMore { clock_12h: false, clock_latin: false, clock_greg: false, clock_secs: false, sign_notifs: true, sign_dnd: true, sign_usb: true, sign_restart: true, sign_print: true, call_shows: true, sign_media: true }
+        BarMore { clock_12h: false, clock_latin: false, clock_greg: false, clock_secs: false, sign_notifs: true, sign_dnd: true, sign_usb: true, sign_restart: true, sign_print: true, call_shows: true, sign_media: true, clip_list: true, switcher: true, codes: true, shot_linger: true }
     }
 }
 
@@ -47,6 +55,10 @@ impl BarMore {
             sign_print: b("sign_printer", d.sign_print),
             call_shows: b("attention_shows_bar", d.call_shows),
             sign_media: b("sign_mic_camera", d.sign_media),
+            clip_list: b("clipboard_list", d.clip_list),
+            switcher: b("window_switcher", d.switcher),
+            codes: b("login_codes", d.codes),
+            shot_linger: b("screenshot_linger", d.shot_linger),
         }
     }
 
@@ -57,11 +69,12 @@ impl BarMore {
                 "clock_12h": self.clock_12h, "clock_latin": self.clock_latin, "clock_gregorian": self.clock_greg, "clock_seconds": self.clock_secs,
                 "sign_notifications": self.sign_notifs, "sign_do_not_disturb": self.sign_dnd, "sign_usb": self.sign_usb,
                 "sign_restart": self.sign_restart, "sign_printer": self.sign_print, "attention_shows_bar": self.call_shows, "sign_mic_camera": self.sign_media,
+                "clipboard_list": self.clip_list, "window_switcher": self.switcher, "login_codes": self.codes, "screenshot_linger": self.shot_linger,
             })
         })
     }
 
-    /// A click in Settings: option `o` (45 to 48, 70 to 76) set to `v`. False: not one of these.
+    /// A click in Settings: option `o` (45 to 48, 70 to 80) set to `v`. False: not one of these.
     pub fn set(&mut self, o: u8, v: u8) -> bool {
         match o {
             45 => self.clock_12h = v == 1,
@@ -75,6 +88,10 @@ impl BarMore {
             74 => self.sign_dnd = !self.sign_dnd,
             75 => self.call_shows = !self.call_shows,
             76 => self.sign_media = !self.sign_media,
+            77 => self.clip_list = !self.clip_list,
+            78 => self.switcher = !self.switcher,
+            79 => self.codes = !self.codes,
+            80 => self.shot_linger = !self.shot_linger,
             _ => return false,
         }
         true
