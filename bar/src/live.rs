@@ -1590,6 +1590,7 @@ impl App {
 
     fn paint_all(&mut self) {
         menuhost::follow_look(&self.m);
+        menuhost::follow_conf(&self.m);
         self.icons_follow_theme();
         for i in 0..self.bars.len() {
             self.paint_bar(i);
@@ -4258,6 +4259,8 @@ impl App {
             _ => {}
         }
         c.save();
+        menuhost::follow_conf(&self.m);
+        let c = &mut self.m.cfg;
         METER_ACTIVE.store(c.meter || c.meter_cpu || c.meter_ram || c.meter_gpu, Ordering::SeqCst);
         METER_GPU.store(c.meter_gpu, Ordering::SeqCst);
         if leave_ws {

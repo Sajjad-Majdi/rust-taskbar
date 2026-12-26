@@ -297,6 +297,9 @@ pub struct Menu {
     pub notch: f32,
     /// app IDs currently pinned on the taskbar dock (synced from the bar)
     pub bar_pins: Vec<String>,
+    /// the taskbar's own settings, for the settings page (the bar tells them); its two sliders as settings
+    pub bar_conf: super::BarConf,
+    bar_sets: Vec<Set>,
     /// the chosen icon size, its row on the settings page, and which saying of it is up
     icon: u32,
     size_set: Set,
@@ -410,6 +413,8 @@ impl Menu {
             turned: Instant::now(),
             notch: 0.0,
             bar_pins: vec![],
+            bar_conf: super::BarConf::default(),
+            bar_sets: vec![],
             icon: ICON,
             size_set: Set { id: SIZE, name: "Icon size", words: "start menu zoom اندازه آیکون", ctl: Ctl::Slider(size_at(ICON)) },
             size_said: 0,
@@ -421,6 +426,12 @@ impl Menu {
     }
     pub fn set_bar_pins(&mut self, pins: Vec<String>) {
         self.bar_pins = pins;
+    }
+    pub fn set_bar_conf(&mut self, c: super::BarConf) {
+        self.bar_conf = c;
+        self.bar_sets = super::setview::BAR_SLIDERS.iter().map(|(id, nm)| super::setview::bar_set(id, nm, &c)).collect();
+        let cx = self.cx.clone();
+        self.s.set.bar(&cx, &c);
     }
     pub fn is_bar_pinned(&self, id: &str) -> bool {
         self.bar_pins.iter().any(|p| p == id)
@@ -543,6 +554,7 @@ impl Menu {
                 } else {
                     let (cx, d) = (self.cx.clone(), self.data.clone());
                     let _ = self.s.set.fill(&cx, &d, &self.size_set);
+                    self.s.set.bar(&cx, &self.bar_conf);
                     if self.view == View::Rec {
                         let _ = self.s.rec.fill(&cx, &self.recent);
                     }
@@ -723,6 +735,7 @@ impl Menu {
                 }
                 2 => {
                     let _ = self.s.set.fill(&cx, &d, &self.size_set);
+                    self.s.set.bar(&cx, &self.bar_conf);
                     self.steps = 3;
                 }
                 3 => {
@@ -1468,7 +1481,7 @@ impl Menu {
                 let (ox, oy) = off(List::Set);
                 for (id, r, stop) in s.set.places() {
                     // (the light glides inside the tiles, inside the lines and inside the cells)
-                    let g = [15, 20, 20, 20, 20, 21, 22][stop as usize];
+                    let g = [15, 20, 20, 15, 20, 22, 15][stop as usize];
                     add(Key::Set(id), R::new(ox + r.x, oy + r.y, r.w, r.h), Some(List::Set), g, 8, 1 + stop);
                 }
             }
@@ -2146,6 +2159,9 @@ impl Menu {
         if id == SIZE {
             return Some(&self.size_set);
         }
+        if id.starts_with("b:") {
+            return self.bar_sets.iter().find(|s| s.id == id);
+        }
         self.data.sets.iter().find(|s| s.id == id)
     }
     fn put_set(&mut self, id: &'static str, c: Ctl) {
@@ -2160,6 +2176,14 @@ impl Menu {
         }
     }
     pub fn use_set(&mut self, id: &str) {
+        // a tile of the taskbar's own settings: the bar makes the change (the page shows it at once)
+        if let Some((o, v)) = super::setview::tile_opt(id, &self.bar_conf) {
+            super::setview::tile_flip(id, &mut self.bar_conf);
+            let (cx, c) = (self.cx.clone(), self.bar_conf);
+            self.s.set.bar(&cx, &c);
+            self.out.push(Out::Tell(Tell::BarOpt(o, v)));
+            return;
+        }
         let Some((id, c)) = self.set_of(id).map(|s| (s.id, s.ctl)) else { return };
         match c {
             Ctl::Switch(on) => {
@@ -2180,6 +2204,19 @@ impl Menu {
     }
     pub fn slide(&mut self, id: &'static str, v: f32) {
         let v = clamp(v, 0.0, 1.0);
+        // the bar's transparency and colour strength: the bar takes the value, the page follows at once
+        if id == "b:transp" || id == "b:strength" {
+            let v = (v * 100.0).round() / 100.0;
+            let first = id == "b:transp";
+            if first { self.bar_conf.transp = v } else { self.bar_conf.strength = v }
+            if let Some(s) = self.bar_sets.iter_mut().find(|s| s.id == id) {
+                s.ctl = Ctl::Slider(v);
+            }
+            let (cx, d) = (self.cx.clone(), self.data.clone());
+            self.s.set.put(&cx, id, Ctl::Slider(v), &d);
+            self.out.push(Out::Tell(Tell::BarSlide(if first { 0 } else { 1 }, v)));
+            return;
+        }
         if id == SIZE {
             return self.set_icons(ICONS[(v * 7.0).round() as usize]);
         }

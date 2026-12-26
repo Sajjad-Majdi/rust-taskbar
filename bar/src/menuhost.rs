@@ -52,6 +52,8 @@ pub(super) fn start(dev: &'static Dev, m: &Model, dry: bool) {
     }
     make(dev, look(m));
     menu::set_bar_pins(m.cfg.pins.clone());
+    CONF.set(None);
+    follow_conf(m);
 }
 
 fn make(dev: &'static Dev, l: Look) {
@@ -79,6 +81,8 @@ pub(super) fn remake(dev: &'static Dev, m: &Model) {
     menu::destroy();
     make(dev, look(m));
     menu::set_bar_pins(m.cfg.pins.clone());
+    CONF.set(None);
+    follow_conf(m);
     if let Some(d) = LAST.with(|x| x.borrow().clone()) {
         menu::news(News::Data(d));
     }
@@ -101,6 +105,46 @@ pub(super) fn started(id: &str) {
 pub(super) fn stop() {
     menu::destroy();
     SERVICE.with(|s| *s.borrow_mut() = None);
+}
+
+thread_local! {
+    static CONF: std::cell::Cell<Option<menu::BarConf>> = const { std::cell::Cell::new(None) };
+}
+
+/// The taskbar's settings as the menu's settings page shows them.
+fn conf(m: &Model) -> menu::BarConf {
+    let c = &m.cfg;
+    menu::BarConf {
+        theme: match c.theme {
+            ThemeMode::Auto => 0,
+            ThemeMode::Dark => 1,
+            ThemeMode::Light => 2,
+        },
+        liquid: c.liquid,
+        transp: c.transp as f32 / 100.0,
+        strength: c.strength as f32 / 100.0,
+        full: c.full,
+        left: c.apps_left,
+        autohide: c.auto_hide,
+        magnify: c.magnify,
+        clip: c.more.clip_list,
+        switcher: c.more.switcher,
+        codes: c.more.codes,
+        shots: c.more.shot_linger,
+        media: c.more.sign_media,
+        showdesk: c.show_desktop,
+        secs: c.more.clock_secs,
+        greg: c.more.clock_greg,
+    }
+}
+
+/// The bar's settings changed: the menu's settings page is told (only what is new).
+pub(super) fn follow_conf(m: &Model) {
+    let c = conf(m);
+    if CONF.get() != Some(c) {
+        CONF.set(Some(c));
+        menu::set_bar_conf(c);
+    }
 }
 
 /// Light or dark, the accent colour, transparency or Windows' animations changed.
@@ -163,6 +207,23 @@ pub(super) fn said() {
                 with_app(|a| {
                     let i = a.menu_on.unwrap_or(0);
                     a.open_panel(PanelKind::Calendar, i)
+                });
+            }
+            Msg::Tell(Tell::BarOpt(o, v)) => {
+                with_app(|a| a.set_option(o, v));
+            }
+            Msg::Tell(Tell::BarSlide(i, v)) => {
+                with_app(|a| {
+                    let p = (v.clamp(0.0, 1.0) * 100.0).round() as u8;
+                    if i == 0 {
+                        // 0 % is solid: no blur behind any window (and back on above 0)
+                        a.m.cfg.transp = p;
+                        a.blur_changed();
+                    } else {
+                        a.m.cfg.strength = p;
+                    }
+                    a.m.cfg.save();
+                    a.paint_all();
                 });
             }
             Msg::Tell(Tell::PinBar(id, pin)) => {

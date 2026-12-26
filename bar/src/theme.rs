@@ -125,6 +125,7 @@ pub fn glass_alpha(dark: bool, transp: u8) -> (f32, f32) {
 }
 
 impl Theme {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(dark: bool, accent: u32, strength: u8, transp: u8) -> Theme {
         Theme::styled(dark, accent, strength, transp, false)
     }

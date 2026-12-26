@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn a_grey_accent_leaves_the_menu_grey() {
         for dark in [true, false] {
-            let t = Ton::new(&Look { dark, accent: 0x808080, blur: true, motion: true });
+            let t = Ton::new(&Look { dark, accent: 0x808080, blur: true, motion: true, liquid: false });
             for c in [t.surf, t.tx, t.acc, t.pop] {
                 assert!((c.0 - c.2).abs() < 0.02, "{c:?}");
             }

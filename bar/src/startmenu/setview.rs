@@ -1,13 +1,99 @@
-//! The settings page. One grid of four columns and three shapes: a filled tile switches, a line slides, a plain cell
-//! opens a page and says under its name what is so now. What a click does is in `menu.rs`.
+//! The settings page: the taskbar's own settings (Sajjad 2026-12-26: Windows' settings are not wanted here). One grid
+//! of four columns and three shapes: a filled tile switches or chooses, a line slides, a plain cell opens the bar's
+//! whole Settings window. What a click does is in `menu.rs`; the bar tells the page what is set (`BarConf`).
 use super::icons::{Icon, sign_icon};
-use super::pages::{BACK, Bar, Page, SHOWALL, set_sign};
+use super::pages::{BACK, Bar, Page, set_sign};
 use super::parts::*;
 use super::scene::*;
 use super::text::{Label, Sty};
 use crate::gfx::{C, R};
-use rtbcore::startmenu::sets::{BAR, CELLS, SLIDERS, TILES};
+use super::BarConf;
+use rtbcore::startmenu::sets::BAR;
 use rtbcore::startmenu::{Ctl, Fact, ICONS, Set, Snapshot};
+
+/// The tiles of the page: id, name. Theme choices first, then switches. Their state comes from `BarConf`.
+pub const LOOK: [(&str, &str); 4] = [("b:th0", "Windows"), ("b:th1", "Dark"), ("b:th2", "Light"), ("b:liquid", "Liquid Glass")];
+pub const BAR_TILES: [(&str, &str); 4] = [("b:full", "Full width"), ("b:left", "Apps at left"), ("b:autohide", "Auto-hide"), ("b:mag", "Magnify icons")];
+pub const TOOLS: [(&str, &str); 4] = [("b:clip", "Clipboard"), ("b:switch", "Alt+Tab"), ("b:codes", "Login codes"), ("b:shots", "Screenshots")];
+pub const MORE: [(&str, &str); 4] = [("b:media", "Mic and camera"), ("b:showdesk", "Show desktop"), ("b:secs", "Seconds"), ("b:greg", "Gregorian date")];
+/// The bar's sliders: id, name.
+pub const BAR_SLIDERS: [(&str, &str); 2] = [("b:transp", "Transparency"), ("b:strength", "Colour")];
+
+/// A tile's state in the bar's settings: (on, the words under its name).
+pub fn tile_state(id: &str, c: &BarConf) -> Option<(bool, &'static str)> {
+    let sw = |on: bool| Some((on, if on { "On" } else { "Off" }));
+    match id {
+        "b:th0" | "b:th1" | "b:th2" => {
+            let on = id.ends_with(&c.theme.to_string());
+            Some((on, if on { "In use" } else { "" }))
+        }
+        "b:liquid" => sw(c.liquid),
+        "b:full" => sw(c.full),
+        "b:left" => sw(c.left),
+        "b:autohide" => sw(c.autohide),
+        "b:mag" => sw(c.magnify),
+        "b:clip" => Some((c.clip, if c.clip { "Win+V" } else { "Off" })),
+        "b:switch" => Some((c.switcher, if c.switcher { "Live windows" } else { "Off" })),
+        "b:codes" => sw(c.codes),
+        "b:shots" => sw(c.shots),
+        "b:media" => sw(c.media),
+        "b:showdesk" => sw(c.showdesk),
+        "b:secs" => sw(c.secs),
+        "b:greg" => sw(c.greg),
+        _ => None,
+    }
+}
+
+/// What a click on a tile asks the bar: its option and value (the bar's Settings window has the same numbers).
+pub fn tile_opt(id: &str, c: &BarConf) -> Option<(u8, u8)> {
+    Some(match id {
+        "b:th0" => (0, 0),
+        "b:th1" => (0, 1),
+        "b:th2" => (0, 2),
+        "b:liquid" => (81, 0),
+        "b:full" => (35, !c.full as u8),
+        "b:left" => (36, !c.left as u8),
+        "b:autohide" => (41, 0),
+        "b:mag" => (14, 0),
+        "b:clip" => (77, 0),
+        "b:switch" => (78, 0),
+        "b:codes" => (79, 0),
+        "b:shots" => (80, 0),
+        "b:media" => (76, 0),
+        "b:showdesk" => (40, 0),
+        "b:secs" => (48, 0),
+        "b:greg" => (47, !c.greg as u8),
+        _ => return None,
+    })
+}
+
+/// The same change made at once in the page's own copy (the bar's answer comes a moment later).
+pub fn tile_flip(id: &str, c: &mut BarConf) {
+    match id {
+        "b:th0" => c.theme = 0,
+        "b:th1" => c.theme = 1,
+        "b:th2" => c.theme = 2,
+        "b:liquid" => c.liquid = !c.liquid,
+        "b:full" => c.full = !c.full,
+        "b:left" => c.left = !c.left,
+        "b:autohide" => c.autohide = !c.autohide,
+        "b:mag" => c.magnify = !c.magnify,
+        "b:clip" => c.clip = !c.clip,
+        "b:switch" => c.switcher = !c.switcher,
+        "b:codes" => c.codes = !c.codes,
+        "b:shots" => c.shots = !c.shots,
+        "b:media" => c.media = !c.media,
+        "b:showdesk" => c.showdesk = !c.showdesk,
+        "b:secs" => c.secs = !c.secs,
+        "b:greg" => c.greg = !c.greg,
+        _ => {}
+    }
+}
+
+/// A bar slider as a setting of the menu (a line of the page).
+pub fn bar_set(id: &'static str, name: &'static str, c: &BarConf) -> Set {
+    Set { id, name, words: "", ctl: Ctl::Slider(if id == "b:transp" { c.transp } else { c.strength }) }
+}
 use windows::UI::Composition::VisualCollection;
 use windows::core::Result;
 
@@ -27,7 +113,6 @@ struct Rows {
     tile: f32,
     line: f32,
     head: f32,
-    cell: f32,
     gap: f32,
 }
 
@@ -36,10 +121,10 @@ impl Rows {
         let z = &cx.z;
         // the type of this screen beside the middle one's
         let f = z.fs / (13.5 * z.s);
-        let all = 4.0 + 66.0 + 48.0 + 48.0 + 2.0 * 32.0 + 2.0 * 62.0 + 3.0 * 14.0;
+        let all = 4.0 + 4.0 * 60.0 + 2.0 * 48.0 + 3.0 * 32.0 + 6.0 * 10.0;
         let k = f * (z.gh / z.s / (all * f)).clamp(1.0, 1.25);
         let p = |v: f32| z.p(v * k);
-        Rows { top: z.p(4.0), tile: p(66.0), line: p(48.0), head: p(32.0), cell: p(62.0), gap: p(14.0) }
+        Rows { top: z.p(4.0), tile: p(60.0), line: p(48.0), head: p(32.0), gap: p(10.0) }
     }
 }
 
@@ -160,15 +245,10 @@ impl Tile {
         let two = Two::new(cx, name, 600, z.p(WORDS), r.h, r.w - z.p(WORDS) - z.p(IN - 2.0), &c)?;
         Ok(Tile { id, root, r, back, ring, icon, two, ctl: Ctl::Page, hot: false })
     }
-    /// `device`: what is connected.
-    fn set(&mut self, cx: &Cx, c: Ctl, device: Option<&Fact>) {
-        self.ctl = c;
-        self.two.say(cx, match (c, device) {
-            (Ctl::Switch(true), Some(d)) => &d.line,
-            (Ctl::Switch(true), None) => "On",
-            (Ctl::Switch(false), _) => "Off",
-            _ => "",
-        });
+    /// A tile of the bar's settings: on (filled) or off, and its words.
+    fn show(&mut self, cx: &Cx, on: bool, words: &str) {
+        self.ctl = Ctl::Switch(on);
+        self.two.say(cx, words);
         self.look(cx, 200.0);
     }
     fn look(&mut self, cx: &Cx, ms: f32) {
@@ -278,7 +358,7 @@ impl Slide {
         self.dot.n.go(k, P::X, self.x + x, how);
         self.halo.n.go(k, P::X, self.x + x - z.p(4.0), how);
         let words = match self.id {
-            "bright" => format!("{:.0} %", v * 100.0),
+            "bright" | "b:transp" | "b:strength" => format!("{:.0} %", v * 100.0),
             // Windows counts it from 1 to 20
             "mspeed" => format!("{:.0}", v * 19.0 + 1.0),
             _ => {
@@ -433,39 +513,52 @@ pub struct SetPage {
     slides: Vec<Slide>,
     cells: Vec<Cell>,
     heads: Vec<Label>,
-    all: Option<Btn>,
+    /// the bar's settings as last told
+    conf: BarConf,
 }
 
 impl SetPage {
     pub fn new(cx: &Cx, into: &VisualCollection) -> Result<SetPage> {
         let z = &cx.z;
         let p = Page::new(cx, z.p(16.0), into)?;
-        let mut back = Btn::new(cx, Some("back"), Some("Settings"), &BACK, None, &p.c)?;
+        let mut back = Btn::new(cx, Some("back"), Some("Taskbar settings"), &BACK, None, &p.c)?;
         back.at(cx, 0.0, ((z.hd - z.p(30.0)) / 2.0).round());
         let mut list = Scroll::new(&cx.k, z.bw, z.gh, z.p(18.0))?;
         list.n.at(&cx.k, 0.0, z.hd);
         p.c.InsertAtTop(&list.n.v)?;
         let bar = Bar::new(cx, &list, z.bw, z.hd, &p.c)?;
-        Ok(SetPage { p, back, list, bar, tiles: vec![], slides: vec![], cells: vec![], heads: vec![], all: None })
+        Ok(SetPage { p, back, list, bar, tiles: vec![], slides: vec![], cells: vec![], heads: vec![], conf: BarConf::default() })
     }
 
     /// Made once; then only what is new changes. `size`: the menu's own icon size.
     pub fn fill(&mut self, cx: &Cx, d: &Snapshot, size: &Set) -> Result<()> {
-        if d.sets.is_empty() {
-            return Ok(());
-        }
         if self.cells.is_empty() {
             self.make(cx, d, size)?;
         }
-        let ctl = |id: &str| d.sets.iter().find(|s| s.id == id).map(|s| s.ctl).unwrap_or(Ctl::Page);
-        for t in &mut self.tiles {
-            t.set(cx, ctl(t.id), d.facts.get(t.id));
-        }
         // (what the hand holds follows the hand)
         for s in self.slides.iter_mut().filter(|s| s.hot < 2) {
-            s.set(cx, if s.id == size.id { size.ctl } else { ctl(s.id) });
+            if s.id == size.id {
+                s.set(cx, size.ctl);
+            }
         }
         self.cells.iter_mut().try_for_each(|c| c.set(cx, d.facts.get(c.id)))
+    }
+
+    /// The bar told what is set now (or a click changed it here first).
+    pub fn bar(&mut self, cx: &Cx, c: &BarConf) {
+        self.conf = *c;
+        for t in &mut self.tiles {
+            if let Some((on, words)) = tile_state(t.id, c) {
+                t.show(cx, on, words);
+            }
+        }
+        for s in self.slides.iter_mut().filter(|s| s.hot < 2) {
+            match s.id {
+                "b:transp" => s.set(cx, Ctl::Slider(c.transp)),
+                "b:strength" => s.set(cx, Ctl::Slider(c.strength)),
+                _ => {}
+            }
+        }
     }
 
     fn make(&mut self, cx: &Cx, d: &Snapshot, size: &Set) -> Result<()> {
@@ -473,7 +566,7 @@ impl SetPage {
         let into = self.list.body.Children()?;
         let h = Rows::new(cx);
         let gap = z.p(GAP);
-        let name = |id: &str| d.sets.iter().find(|s| s.id == id).map(|s| s.name).unwrap_or("");
+        let name = |id: &str| d.sets.iter().find(|s| s.id == id).map(|s| s.name).unwrap_or("Taskbar settings");
         // four columns on whole pixels, `n` of them wide
         let at = |c: usize| ((z.bw + gap) * c as f32 / 4.0).round();
         let col = |c: usize, n: usize, y: f32, h: f32| R::new(at(c), y, at(c + n) - gap - at(c), h);
@@ -485,33 +578,45 @@ impl SetPage {
             into.InsertAtTop(&l.pic.sprite)?;
             Ok(l)
         };
+        let conf = self.conf;
+        let tiles = |row: &[(&'static str, &'static str)], y: f32, into: &VisualCollection, v: &mut Vec<Tile>| -> Result<()> {
+            for (i, (id, nm)) in row.iter().enumerate() {
+                let mut t = Tile::new(cx, id, nm, col(i, 1, y, h.tile), into)?;
+                if let Some((on, words)) = tile_state(id, &conf) {
+                    t.show(cx, on, words);
+                }
+                v.push(t);
+            }
+            Ok(())
+        };
         let mut y = h.top;
-        for (i, id) in TILES.into_iter().enumerate() {
-            self.tiles.push(Tile::new(cx, id, name(id), col(i, 1, y, h.tile), &into)?);
-        }
+        // the look: Windows, dark, light, Liquid Glass; then how clear and how coloured the glass is
+        self.heads.push(head("Look", y)?);
+        y += h.head;
+        tiles(&LOOK, y, &into, &mut self.tiles)?;
         y += h.tile + h.gap;
+        let lines: Vec<Set> = BAR_SLIDERS.iter().map(|(id, nm)| bar_set(id, nm, &conf)).collect();
         // all tracks begin at one place: after the longest name
-        let lines: Vec<&Set> = SLIDERS.iter().filter_map(|id| d.sets.iter().find(|s| s.id == *id)).chain([size]).collect();
-        let x = z.p(WORDS) + lines.iter().map(|s| super::text::width(k, s.name, &big(cx, 400))).fold(0.0, f32::max).ceil() + z.p(16.0);
-        for (i, s) in lines.iter().take(2).enumerate() {
+        let x = z.p(WORDS) + lines.iter().chain([size]).map(|s| super::text::width(k, s.name, &big(cx, 400))).fold(0.0, f32::max).ceil() + z.p(16.0);
+        for (i, s) in lines.iter().enumerate() {
             self.slides.push(Slide::new(cx, s, col(2 * i, 2, y, h.line), x, 0, &into)?);
         }
         y += h.line + h.gap;
-        self.heads.push(head("Menu and taskbar", y)?);
+        // the bar's shape and behaviour, the menu's own icon size, and the way to all the rest
+        self.heads.push(head("Taskbar", y)?);
         y += h.head;
+        tiles(&BAR_TILES, y, &into, &mut self.tiles)?;
+        y += h.tile + h.gap;
         self.slides.push(Slide::new(cx, size, col(0, 2, y, h.line), x, ICONS.len(), &into)?);
         self.cells.push(Cell::new(cx, BAR, name(BAR), col(2, 2, y, h.line), &into)?);
         y += h.line + h.gap;
-        self.heads.push(head("Windows", y)?);
-        let mut all = Btn::new(cx, None, Some(name("all")), &SHOWALL, None, &into)?;
-        // (its words end where the values end)
-        all.at(cx, z.bw - all.w - z.p(IN - SHOWALL.pad.1), y + ((h.head - all.h) / 2.0).round());
-        self.all = Some(all);
+        // the tools of the bar (Smooth's), then the small signs and the clock
+        self.heads.push(head("Tools and signs", y)?);
         y += h.head;
-        for (i, id) in CELLS.into_iter().enumerate() {
-            self.cells.push(Cell::new(cx, id, name(id), col(i % 4, 1, y + (i / 4) as f32 * h.cell, h.cell), &into)?);
-        }
-        y += CELLS.len().div_ceil(4) as f32 * h.cell;
+        tiles(&TOOLS, y, &into, &mut self.tiles)?;
+        y += h.tile + h.gap;
+        tiles(&MORE, y, &into, &mut self.tiles)?;
+        y += h.tile + h.gap;
         for s in &mut self.slides {
             s.hot = 1;
             s.heat(cx, 0);
@@ -523,12 +628,22 @@ impl SetPage {
 
     /// Everything the light can stand on, in reading order: what, where in the list, which stop of the Tab key.
     pub fn places(&self) -> Vec<(&'static str, R, u8)> {
-        let mut v: Vec<_> = self.tiles.iter().map(|t| (t.id, t.r, 0)).collect();
+        let stop = |id: &str| -> u8 {
+            if LOOK.iter().any(|x| x.0 == id) {
+                0
+            } else if BAR_TILES.iter().any(|x| x.0 == id) {
+                3
+            } else {
+                6
+            }
+        };
+        let mut v: Vec<_> = self.tiles.iter().filter(|t| stop(t.id) == 0).map(|t| (t.id, t.r, 0)).collect();
         // (a slider keeps the arrows left and right for itself, so each is a stop of its own)
-        v.extend(self.slides.iter().enumerate().map(|(i, s)| (s.id, s.r, 1 + i as u8)));
-        v.extend(self.cells.iter().take(1).map(|c| (c.id, c.r, 4)));
-        v.extend(self.all.iter().map(|b| ("all", R::new(b.x, b.y, b.w, b.h), 5)));
-        v.extend(self.cells.iter().skip(1).map(|c| (c.id, c.r, 6)));
+        v.extend(self.slides.iter().take(2).enumerate().map(|(i, s)| (s.id, s.r, 1 + i as u8)));
+        v.extend(self.tiles.iter().filter(|t| stop(t.id) == 3).map(|t| (t.id, t.r, 3)));
+        v.extend(self.slides.iter().skip(2).map(|s| (s.id, s.r, 4)));
+        v.extend(self.cells.iter().map(|c| (c.id, c.r, 5)));
+        v.extend(self.tiles.iter().filter(|t| stop(t.id) == 6).map(|t| (t.id, t.r, 6)));
         v
     }
     /// The track of a slider, in the list.
@@ -541,10 +656,7 @@ impl SetPage {
         self.tiles.iter().filter(|t| t.id == id).map(|t| &t.two).chain(self.cells.iter().filter(|c| c.id == id).map(|c| &c.two)).find_map(|t| t.cut())
     }
 
-    pub fn put(&mut self, cx: &Cx, id: &str, c: Ctl, d: &Snapshot) {
-        if let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) {
-            t.set(cx, c, d.facts.get(id));
-        }
+    pub fn put(&mut self, cx: &Cx, id: &str, c: Ctl, _d: &Snapshot) {
         if let Some(s) = self.slides.iter_mut().find(|s| s.id == id) {
             s.set(cx, c);
         }
@@ -563,9 +675,6 @@ impl SetPage {
         if let Some(c) = self.cells.iter_mut().find(|c| c.id == id) {
             c.icon.ink(if on { cx.t.tx } else { cx.t.tx2 }, 150.0);
         }
-        if let Some(l) = self.all.as_mut().filter(|_| id == "all").and_then(|b| b.label.as_mut()) {
-            l.pic.color(&cx.k, if on { cx.t.tx } else { cx.t.tx2 }, 150.0);
-        }
     }
     pub fn press(&mut self, cx: &Cx, id: &str, on: bool) {
         if let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) {
@@ -573,9 +682,6 @@ impl SetPage {
         }
         if let Some(c) = self.cells.iter_mut().find(|c| c.id == id) {
             give(cx, &mut c.root, on);
-        }
-        if let Some(b) = self.all.as_mut().filter(|_| id == "all") {
-            b.press(cx, on);
         }
     }
     /// A slider: 0 at rest, 1 under the mouse, 2 held.
@@ -586,9 +692,6 @@ impl SetPage {
     }
     pub fn tint(&mut self, cx: &Cx, ms: f32) {
         self.back.tint(cx, ms);
-        if let Some(b) = &mut self.all {
-            b.tint(cx, ms);
-        }
         self.heads.iter_mut().for_each(|h| h.pic.color(&cx.k, cx.t.tx, ms));
         for t in &mut self.tiles {
             t.ring.line(&cx.k, cx.t.tx, ms);
@@ -597,5 +700,27 @@ impl SetPage {
         self.slides.iter_mut().for_each(|s| s.tint(cx, ms));
         self.cells.iter_mut().for_each(|c| c.tint(cx, ms));
         self.bar.tint(cx, ms);
+    }
+}
+
+#[cfg(test)]
+mod bar_tests {
+    use super::*;
+
+    #[test]
+    fn every_tile_knows_its_state_and_its_option() {
+        let mut c = BarConf { theme: 1, clip: true, ..BarConf::default() };
+        for (id, _) in LOOK.iter().chain(BAR_TILES.iter()).chain(TOOLS.iter()).chain(MORE.iter()) {
+            assert!(tile_state(id, &c).is_some(), "{id}");
+            assert!(tile_opt(id, &c).is_some(), "{id}");
+        }
+        assert_eq!(tile_state("b:th1", &c), Some((true, "In use")));
+        assert_eq!(tile_state("b:th0", &c), Some((false, "")));
+        assert_eq!(tile_opt("b:full", &c), Some((35, 1)));
+        tile_flip("b:full", &mut c);
+        assert_eq!(tile_opt("b:full", &c), Some((35, 0)));
+        tile_flip("b:th2", &mut c);
+        assert_eq!(c.theme, 2);
+        assert_eq!(tile_state("b:clip", &c), Some((true, "Win+V")));
     }
 }

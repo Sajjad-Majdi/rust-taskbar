@@ -68,6 +68,37 @@ pub enum Tell {
     Calendar,
     /// pin or unpin an app on the taskbar dock
     PinBar(String, bool),
+    /// a tile of the settings page: the bar's option and its value (the numbers of its Settings window)
+    BarOpt(u8, u8),
+    /// a slider of the settings page: 0 transparency, 1 colour strength; 0.0..=1.0
+    BarSlide(u8, f32),
+}
+
+/// The taskbar's own settings, as the menu's settings page shows them (the bar tells them with `set_bar_conf`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BarConf {
+    /// 0 Windows, 1 dark, 2 light
+    pub theme: u8,
+    pub liquid: bool,
+    pub transp: f32,
+    pub strength: f32,
+    pub full: bool,
+    pub left: bool,
+    pub autohide: bool,
+    pub magnify: bool,
+    pub clip: bool,
+    pub switcher: bool,
+    pub codes: bool,
+    pub shots: bool,
+    pub media: bool,
+    pub showdesk: bool,
+    pub secs: bool,
+    pub greg: bool,
+}
+
+/// The bar's settings changed (or the bar started): the settings page shows them.
+pub fn set_bar_conf(c: BarConf) {
+    win::with(|m| m.set_bar_conf(c))
 }
 
 /// An app's icon through Windows' shell. The id may be a file.
