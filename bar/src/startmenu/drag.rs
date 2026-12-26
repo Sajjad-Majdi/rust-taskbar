@@ -81,7 +81,8 @@ impl Menu {
         }
         if let Some(Fav::Group(f)) = group {
             let (cw, ch) = favs::span_in(&Fav::Group(f.clone()), z.cols);
-            let (w, h) = (cw as f32 * z.cw, ch as f32 * z.ch);
+            let one = favs::pack(&[Fav::Group(f.clone())], z.cols).0[0];
+            let (_, _, w, h) = super::pages::place_of(&one, z);
             let (dc, dr) = favs::shown(&f, cw, ch);
             let small = (cw, ch) == (1, 1);
             let mut t = Tile::new(&cx, "ghost", &c)?;
@@ -286,8 +287,8 @@ impl Menu {
                     if *f == c.item {
                         continue;
                     }
-                    let (tw, th) = (cell.w as f32 * z.cw, cell.h as f32 * z.ch);
-                    let (lx, ly) = (x - cell.col as f32 * z.cw, y - cell.row as f32 * z.ch);
+                    let (tx, ty, tw, th) = super::pages::place_of(cell, &z);
+                    let (lx, ly) = (x - tx, y - ty);
                     if lx < 0.0 || ly < 0.0 || lx > tw || ly > th {
                         continue;
                     }

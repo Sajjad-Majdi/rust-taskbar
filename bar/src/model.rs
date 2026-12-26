@@ -154,6 +154,14 @@ pub const MAX_FULL: u8 = 0;
 pub const MAX_RESERVE: u8 = 1;
 
 impl Config {
+    /// How clear the glass is. Liquid Glass is one fixed glass: Transparency and Colour strength belong to the normal
+    /// look and do nothing to it (Sajjad 2026-12-26).
+    pub fn clear(&self) -> u8 {
+        if self.liquid { 100 } else { self.transp }
+    }
+    pub fn tint(&self) -> u8 {
+        if self.liquid { 0 } else { self.strength }
+    }
     /// Does the bar keep its strip of the screen free (maximized windows end above it)? "Reserve space".
     pub fn reserves(&self) -> bool {
         !self.auto_hide && self.max_mode == MAX_RESERVE
@@ -359,7 +367,7 @@ impl Config {
             }),
         };
         let mut c = c;
-        c.blur = c.transp > 0;
+        c.blur = c.clear() > 0;
         // before the islands were dragged, the status island could be set to the top right ("status": "top-right"):
         // it keeps that place, now as an island dragged to the top edge
         if v["status"].as_str() == Some("top-right") && c.isl_pos[STATUS].is_none() && !c.full {

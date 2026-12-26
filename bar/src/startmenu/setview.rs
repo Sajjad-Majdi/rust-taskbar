@@ -204,6 +204,8 @@ fn there(id: &str, b: &BarConf) -> bool {
         // (2: the apps' own island was moved, so centre or left is up to the hand)
         "apps" => full || moved != 2,
         "b:places" => moved != 0 && !full,
+        // Liquid Glass is one fixed glass: these two are the normal look's
+        "b:transp" | "b:strength" => b.v[81] == 0,
         "max" => !hides,
         "b:calls" => hides || b.v[39] != MAX_RESERVE,
         "maker" => b.v[7] == 1,
@@ -446,8 +448,8 @@ impl Seg {
         let m = z.p(2.0);
         if let Some(i) = now {
             self.pill.n.go(k, P::Y, m, How::Now);
-            self.pill.n.to_wh(k, self.w - 2.0 * m, self.h - 2.0 * m, How::Now);
-            self.pill.n.go(k, P::X, i as f32 * self.w + m, if first { How::Now } else { TILE });
+            self.pill.n.go(k, P::H, self.h - 2.0 * m, How::Now);
+            self.pill.n.flow(k, i as f32 * self.w + m, self.w - 2.0 * m, if first { How::Now } else { TILE });
         }
         self.pill.n.go(k, P::O, now.is_some() as u8 as f32, ease(120.0));
         self.look(cx, if first { 0.0 } else { 180.0 });

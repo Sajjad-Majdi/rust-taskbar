@@ -174,7 +174,7 @@ struct Cx {
 }
 
 fn cx() -> Option<Cx> {
-    with_app(|a| Cx { dev: a.dev, t: bar_theme(&a.m), blur: a.m.cfg.blur && blur_now(a.m.cfg.transp) })
+    with_app(|a| Cx { dev: a.dev, t: bar_theme(&a.m), blur: a.m.cfg.blur && blur_now(a.m.cfg.clear()) })
 }
 
 // ---------------------------------------------------------------------------------------------------------------

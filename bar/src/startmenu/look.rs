@@ -28,6 +28,8 @@ pub struct Ton {
     pub drop2: C,
     /// the moving light: strength in the middle, at the rim, of the line; its lightness goes from .. to ..
     light: (f32, f32, f32, f32, f32),
+    /// Liquid Glass: the same clear glass as the bar, no colour of its own
+    pub liquid: bool,
 }
 
 fn alpha(c: C, a: f32) -> C {
@@ -41,18 +43,26 @@ impl Ton {
             // Liquid Glass: the screen behind shows much more, the rim catches the light strongly where it comes from
             // and again on the far side, the tiles and lines on it are clear plates with a light edge
             let white = C(1.0, 1.0, 1.0, 1.0);
-            let thin = |c: C, k: f32| c.a(c.3 * k);
+            // the bar's own glass, not one of the accent's colour (only what is chosen keeps the accent)
+            let bar = crate::theme::Theme::styled(l.dark, l.accent, 0, 100, true);
+            t.liquid = true;
             if t.dark {
-                t.surf = thin(t.surf, 0.66);
-                t.pop = thin(t.pop, 0.86);
+                t.surf = bar.glass_strong.a(0.46);
+                t.foot = white.a(0.045);
+                t.pop = oklch(0.31, 0.004, 250.0).a(0.95);
+                t.tx = white.a(0.97);
+                t.tx2 = white.a(0.74);
                 t.edge1 = white.a(0.62);
                 t.edge2 = white.a(0.26);
                 t.fill = white.a(0.085);
                 t.fill2 = white.a(0.15);
                 t.line = white.a(0.16);
             } else {
-                t.surf = thin(t.surf, 0.6);
-                t.pop = thin(t.pop, 0.84);
+                t.surf = bar.glass_strong.a(0.64);
+                t.foot = white.a(0.16);
+                t.pop = oklch(0.975, 0.002, 250.0).a(0.95);
+                t.tx = oklch(0.22, 0.006, 250.0);
+                t.tx2 = oklch(0.4, 0.008, 250.0);
                 t.edge1 = white;
                 t.edge2 = white.a(0.82);
                 t.fill = white.a(0.36);
@@ -91,6 +101,7 @@ impl Ton {
                 drop: ok(0.1, 0.02 * grey, 0.36),
                 drop2: ok(0.1, 0.03 * grey, 0.4),
                 light: (0.44, 0.15, 0.52, 0.64, 0.8),
+                liquid: false,
             }
         } else {
             let acc = oklch(al.clamp(0.5, 0.58), ac.min(0.16), h);
@@ -113,6 +124,7 @@ impl Ton {
                 drop: ok(0.1, 0.02 * grey, 0.36),
                 drop2: ok(0.1, 0.03 * grey, 0.4),
                 light: (0.36, 0.13, 0.44, 0.58, 0.74),
+                liquid: false,
             }
         }
     }
@@ -128,6 +140,11 @@ impl Ton {
     }
     /// The moving light for something of colour `c` (None: the accent): middle, rim, line.
     pub fn light(&self, c: Option<u32>) -> [C; 3] {
+        if self.liquid {
+            // a clear drop
+            let w = C(1.0, 1.0, 1.0, 1.0);
+            return if self.dark { [w.a(0.24), w.a(0.09), w.a(0.42)] } else { [w.a(0.72), w.a(0.34), w.a(0.95)] };
+        }
         let (m, r, l, lo, hi) = self.light;
         let (cl, cc, ch) = to_oklch(c.map(C::hex).unwrap_or(self.acc));
         let c = oklch(cl.clamp(lo, hi), cc, ch);

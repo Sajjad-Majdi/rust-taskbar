@@ -35,7 +35,7 @@ pub enum Do {
     DropRecent(String),
     OpenGroup(u32),
     Rename(u32),
-    /// the group's places are chosen on small squares: so many columns and rows now
+    /// the group's size is chosen on small pictures of `favs::SIZES`: the column and row of the one it has
     Grid(u32, (usize, usize)),
     Ungroup(u32),
     RemoveGroup(u32),
@@ -72,7 +72,7 @@ struct Row {
     h: f32,
 }
 
-/// The squares a group's size is chosen on: from the corner to the one under the hand they are lit.
+/// The pictures a group's size is chosen on, as large beside each other as the groups are; the one under the hand is lit.
 struct Squares {
     row: usize,
     say: Label,
@@ -81,7 +81,7 @@ struct Squares {
     y: f32,
     side: (f32, f32),
     gap: f32,
-    v: Vec<Shape>,
+    v: Vec<(Shape, Vec<Shape>)>,
     now: (usize, usize),
     over: Option<(usize, usize)>,
 }
@@ -170,7 +170,7 @@ pub fn shade_around(cx: &Cx, sprite: &SpriteVisual, pic: &mut Pic, reach: (f32, 
 
 const HIGH: f32 = 38.0;
 /// the squares of a group's size
-const SQ: (f32, f32, f32) = (28.0, 22.0, 5.0);
+const SQ: (f32, f32, f32) = (36.0, 32.0, 6.0);
 
 fn high(cx: &Cx, l: &Line) -> f32 {
     let z = &cx.z;
@@ -213,7 +213,10 @@ impl Popup {
             x.off();
         }
         if let Some(s) = self.squares.take() {
-            s.v.iter().for_each(|x| x.n.off());
+            s.v.iter().for_each(|x| {
+                x.0.n.off();
+                x.1.iter().for_each(|d| d.n.off());
+            });
             s.say.pic.n.off();
         }
         self.r = r;
@@ -265,11 +268,32 @@ impl Popup {
                 let mut q = Squares { row: self.rows.len(), say: Label::new(k, t.tx2)?, x: z.p(6.0) + z.p(12.0), y: y + z.p(HIGH), side: (z.p(SQ.0), z.p(SQ.1)), gap: z.p(SQ.2), v: vec![], now, over: None };
                 self.kids.InsertAtTop(&q.say.pic.sprite)?;
                 for n in 0..favs::GRID.0 * favs::GRID.1 {
-                    let mut s = Shape::new(k, z.p(6.0), t.fill2, None)?;
-                    s.n.at(k, q.x + (n % favs::GRID.0) as f32 * (q.side.0 + q.gap), q.y + (n / favs::GRID.0) as f32 * (q.side.1 + q.gap));
-                    s.n.to_wh(k, q.side.0, q.side.1, How::Now);
+                    let (size, (c, r), _) = favs::SIZES[n];
+                    // the block's share of the biggest one, in the middle of its place
+                    let (w, h) = match size {
+                        1 => (14.0, 14.0),
+                        favs::COMPACT => (24.0, 22.0),
+                        _ => ([17.0, 36.0][favs::span(size).0 - 1], [14.0, 32.0][favs::span(size).1 - 1]),
+                    };
+                    let (w, h) = (z.p(w), z.p(h));
+                    let x = q.x + (n % favs::GRID.0) as f32 * (q.side.0 + q.gap) + ((q.side.0 - w) / 2.0).round();
+                    let y = q.y + (n / favs::GRID.0) as f32 * (q.side.1 + q.gap) + ((q.side.1 - h) / 2.0).round();
+                    let mut s = Shape::new(k, z.p(5.0), t.fill2, Some((z.hair(), t.line)))?;
+                    s.n.at(k, x, y);
+                    s.n.to_wh(k, w, h, How::Now);
+                    let mut dots = vec![];
+                    let (c, r, d) = if size == 1 { (2, 2, 4.0) } else if (c, r) == (2, 2) && size == 122 { (2, 2, 9.0) } else { (c, r, 6.0) };
+                    let d = z.p(d);
                     self.kids.InsertAtTop(&s.n.v)?;
-                    q.v.push(s);
+                    for i in 0..c * r {
+                        let mid = |i: usize, n: usize, all: f32| (all * (0.5 + (i as f32 - (n as f32 - 1.0) / 2.0) / (n as f32 + 0.25)) - d / 2.0).round();
+                        let mut o = Shape::new(k, d * 0.3, t.tx2, None)?;
+                        o.n.at(k, x + mid(i % c, c, w), y + mid(i / c, r, h));
+                        o.n.to_wh(k, d, d, How::Now);
+                        self.kids.InsertAtTop(&o.n.v)?;
+                        dots.push(o);
+                    }
+                    q.v.push((s, dots));
                 }
                 self.squares = Some(q);
                 self.light(cx, 0.0);
@@ -343,14 +367,16 @@ impl Popup {
         let (c, r) = q.over.unwrap_or(q.now);
         for (n, s) in q.v.iter_mut().enumerate() {
             let (x, y) = (n % favs::GRID.0, n / favs::GRID.0);
-            s.fill.go(k, if x < c && y < r { t.acc } else { t.fill2 }, ms);
+            let on = (x + 1, y + 1) == (c, r);
+            s.0.fill.go(k, if on { t.acc } else { t.fill2 }, ms);
+            s.1.iter_mut().for_each(|d| d.fill.go(k, if on { t.acc_ink } else { t.tx2 }, ms));
         }
         let lh = (1.33 * 13.5 * z.s).round();
         let mut st = Sty::new(13.5 * z.s, 400, lh).right();
         st.tab = true;
-        let words = if (c, r) == (1, 1) { "Small".to_string() } else { format!("{c} \u{d7} {r}") };
-        let sw = z.p(80.0);
-        q.say.set(k, &words, &st, sw);
+        let words = favs::SIZES[((r - 1) * favs::GRID.0 + c - 1).min(favs::SIZES.len() - 1)].2;
+        let sw = z.p(110.0);
+        q.say.set(k, words, &st, sw);
         q.say.place(k, w - z.p(18.0) - sw, q.y - z.p(HIGH) + ((z.p(HIGH) - lh) / 2.0).round(), How::Now);
     }
     /// The hand moves over the squares.

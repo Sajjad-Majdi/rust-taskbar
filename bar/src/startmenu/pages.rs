@@ -156,7 +156,15 @@ pub struct Panel {
     pub cont: Node,
     pub cont_kids: VisualCollection,
     pub light: Light,
+    /// Liquid Glass: the panel's width and height come out like a drop's, each at its own pace
+    jelly: [Num; 2],
+    /// .. and the light in it and along its edge follows the pointer
+    shine: [Num; 2],
+    from: (f32, f32),
 }
+
+/// How clear the blurred screen is behind the liquid panel (the bar's is weaker, but the panel holds much text).
+const CLEAR: f32 = 0.86;
 
 impl Panel {
     /// `behind`: the brush of the screen behind, blurred (None: opaque).
@@ -226,11 +234,12 @@ impl Panel {
             }
             None => None,
         };
-        let line = z.hair();
+        // (liquid glass is thick: its rim is wider)
+        let line = if t.liquid { (1.5 * z.s).max(1.0) } else { z.hair() };
         let (_, es) = layer(line / 2.0)?;
         es.SetStrokeThickness(line)?;
         let ink = Ink::new(k, t.edge2)?;
-        let edge = match radial((0.7, 0.9)) {
+        let edge = match radial(if t.liquid { (0.42, 0.55) } else { (0.7, 0.9) }) {
             Ok((g, st)) => {
                 es.SetStrokeBrush(&g)?;
                 Some((g, st, ink))
@@ -244,16 +253,20 @@ impl Panel {
         kids.InsertAtTop(&cont.v)?;
         let light = Light::new(k, z.w, z.h, z.p(13.0), line)?;
         cont_kids.InsertAtTop(&light.sv)?;
-        let mut p = Panel { root, shade, shade_o, glass, skin, surf, glow, edge, cont, cont_kids, light };
+        let mut p = Panel { root, shade, shade_o, glass, skin, surf, glow, edge, cont, cont_kids, light, jelly: [Num::new(1.0); 2], shine: [Num::new(0.0); 2], from: (0.0, 0.0) };
         p.tint(cx, 0.0);
         p.low(cx);
         Ok(p)
     }
     /// The point of the panel's edge that is nearest to the Start button: it grows from there, and the light comes
     /// from a little beyond it.
-    pub fn grow_from(&self, cx: &Cx, x: f32, y: f32) {
+    pub fn grow_from(&mut self, cx: &Cx, x: f32, y: f32) {
         let (w, h) = (cx.z.w, cx.z.h);
         self.root.pivot(x, y);
+        self.from = (x, y);
+        if cx.t.liquid {
+            return self.shine(cx, x, y, true);
+        }
         let out = |v: f32, all: f32| if v <= 0.0 { -0.04 * all } else if v >= all { 1.04 * all } else { v };
         if let Some((_, g, _)) = &self.glow {
             let _ = g.SetEllipseCenter(v2(out(x, w), out(y, h)));
@@ -262,10 +275,43 @@ impl Panel {
             let _ = g.SetEllipseCenter(v2(x, y));
         }
     }
+    /// Liquid Glass: the light goes to (x, y); None: back to where the panel grows from.
+    pub fn shine_at(&mut self, cx: &Cx, at: Option<(f32, f32)>) {
+        if cx.t.liquid {
+            let (x, y) = at.unwrap_or(self.from);
+            self.shine(cx, x, y, false);
+        }
+    }
+    fn shine(&mut self, cx: &Cx, x: f32, y: f32, now: bool) {
+        let how = if now { How::Now } else { How::Spring(11.0, 0.8) };
+        let k = &cx.k;
+        for (i, v) in [x, y].into_iter().enumerate() {
+            if !now && (self.shine[i].to - v).abs() < 1.5 {
+                continue;
+            }
+            let name: &HSTRING = if i == 0 { h!("EllipseCenter.X") } else { h!("EllipseCenter.Y") };
+            let mut num = self.shine[i];
+            if let Some((_, g, _)) = &self.glow {
+                let mut n = num;
+                let _ = g.cast::<CompositionObject>().and_then(|o| k.go(&o, &[name], &mut n, None, v, how));
+            }
+            if let Some((g, ..)) = &self.edge {
+                let _ = g.cast::<CompositionObject>().and_then(|o| k.go(&o, &[name], &mut num, None, v, how));
+            }
+            self.shine[i] = num;
+        }
+    }
+    /// The panel's size, width and height apart.
+    fn size(&mut self, cx: &Cx, to: (f32, f32), how: (How, How)) {
+        let Ok(o) = self.root.v.cast::<CompositionObject>() else { return };
+        for (i, (name, v, how)) in [(h!("Scale.X"), to.0, how.0), (h!("Scale.Y"), to.1, how.1)].into_iter().enumerate() {
+            let _ = cx.k.go(&o, &[name], &mut self.jelly[i], None, v, how);
+        }
+    }
     fn fade(&mut self, cx: &Cx, o: f32, a: How, b: How) {
         let k = &cx.k;
         if let Some(g) = &mut self.glass {
-            g.go(k, P::O, o, a);
+            g.go(k, P::O, if cx.t.liquid { o * CLEAR } else { o }, a);
         }
         self.skin.go(k, P::O, o, a);
         self.shade_o.go(k, P::O, o, a);
@@ -273,11 +319,18 @@ impl Panel {
     }
     pub fn low(&mut self, cx: &Cx) {
         self.fade(cx, 0.0, How::Now, How::Now);
+        if cx.t.liquid {
+            return self.size(cx, (0.86, 0.74), (How::Now, How::Now));
+        }
         self.root.go(&cx.k, P::S, 0.965, How::Now);
     }
     pub fn up(&mut self, cx: &Cx, x: f32, y: f32) {
         let how = bez(300.0, 0.16, 1.18, 0.36, 1.0);
         self.fade(cx, 1.0, ease(90.0), ease(80.0));
+        if cx.t.liquid {
+            self.size(cx, (1.0, 1.0), (How::Spring(19.0, 0.6), How::Spring(24.0, 0.56)));
+            return self.root.to_xy(&cx.k, x, y, bez(260.0, 0.2, 0.9, 0.3, 1.0));
+        }
         self.root.go(&cx.k, P::S, 1.0, how);
         self.root.to_xy(&cx.k, x, y, how);
     }
@@ -285,6 +338,11 @@ impl Panel {
     pub fn down(&mut self, cx: &Cx, x: f32, y: f32) {
         let how = bez(130.0, 0.4, 0.0, 1.0, 1.0);
         self.fade(cx, 0.0, ease(130.0), ease(100.0));
+        if cx.t.liquid {
+            let how = bez(150.0, 0.5, 0.0, 0.9, 0.6);
+            self.size(cx, (0.9, 0.78), (how, how));
+            return self.root.to_xy(&cx.k, x, y, how);
+        }
         self.root.go(&cx.k, P::S, 0.965, how);
         self.root.to_xy(&cx.k, x, y, how);
     }
@@ -297,7 +355,7 @@ impl Panel {
             let _ = if ms <= 0.0 { s.SetColor(color(c)) } else { fade_color(k, s, c, if k.motion.get() { ms } else { 0.0 }) };
         };
         if let Some((_, _, s)) = &self.glow {
-            s.iter().zip([t.acc(0.24), t.acc(0.0)]).for_each(|(s, c)| to(s, c));
+            s.iter().zip(if t.liquid { [C(1.0, 1.0, 1.0, if t.dark { 0.13 } else { 0.42 }), C(1.0, 1.0, 1.0, 0.0)] } else { [t.acc(0.24), t.acc(0.0)] }).for_each(|(s, c)| to(s, c));
         }
         if let Some((_, s, ink)) = &mut self.edge {
             s.iter().zip([t.edge1, t.edge2]).for_each(|(s, c)| to(s, c));
@@ -310,8 +368,8 @@ impl Panel {
 pub fn behind(cx: &Cx, hwnd: windows::Win32::Foundation::HWND, test: Option<C>) -> Result<CompositionBrush> {
     let c = &cx.k.comp;
     if let Some(t) = test {
-        // CSS saturate(1.6)
-        let s = 1.6;
+        // CSS saturate(1.6); liquid glass has no stronger colours than the bar beside it
+        let s = if cx.t.liquid { 1.0 } else { 1.6 };
         let m = |a: f32, b: f32, d: f32| (a * t.0 + b * t.1 + d * t.2).clamp(0.0, 1.0);
         let q = C(m(0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s), m(0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s), m(0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s), 1.0);
         return c.CreateColorBrushWithColor(color(q))?.cast();
@@ -321,6 +379,9 @@ pub fn behind(cx: &Cx, hwnd: windows::Win32::Foundation::HWND, test: Option<C>) 
         windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, windows::Win32::Graphics::Dwm::DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as *const _, 4)?;
     }
     let host = c.CreateHostBackdropBrush()?;
+    if cx.t.liquid {
+        return host.cast();
+    }
     let strong = || -> Result<CompositionBrush> {
         let src: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(h!("screen"))?.cast()?;
         let b = c.CreateEffectFactory(&super::effect::saturation(src, 1.6))?.CreateBrush()?;
@@ -328,6 +389,12 @@ pub fn behind(cx: &Cx, hwnd: windows::Win32::Foundation::HWND, test: Option<C>) 
         b.cast()
     };
     strong().or_else(|_| host.cast())
+}
+
+/// A cell of the favourites in pixels, on whole ones.
+pub fn place_of(c: &favs::Cell, z: &super::look::Sz) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = c.at();
+    ((x * z.cw).round(), (y * z.ch).round(), (w * z.cw).round(), (h * z.ch).round())
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -911,8 +978,8 @@ impl Home {
             leave(cx, &mut wrap, root, (t, ()));
         }
         for (i, key) in keys.iter().enumerate() {
-            let c = cells.get(i).copied().unwrap_or(favs::Cell { col: 0, row: 0, w: 1, h: 1 });
-            let (x, y, w, h) = (c.col as f32 * z.cw, c.row as f32 * z.ch, c.w as f32 * z.cw, c.h as f32 * z.ch);
+            let c = cells.get(i).copied().unwrap_or(favs::Cell { w: 1, h: 1, ..Default::default() });
+            let (x, y, w, h) = place_of(&c, z);
             // (the same key twice in a list: the second one gets its own tile)
             let at = tiles[i..].iter().position(|t| t.key == *key).map(|a| a + i);
             let fresh = at.is_none();
@@ -965,7 +1032,7 @@ impl Home {
         for (f, c) in list.iter().zip(&cells) {
             let key = tile_key(f);
             if let Some(t) = tiles.iter_mut().find(|t| t.key == key) {
-                (t.x, t.y) = (c.col as f32 * z.cw, c.row as f32 * z.ch);
+                (t.x, t.y, ..) = place_of(c, z);
                 if held != Some(key.as_str()) {
                     t.root.to_xy(&cx.k, t.x, t.y, if t.plate.is_some() { GROUP } else { TILE });
                 }

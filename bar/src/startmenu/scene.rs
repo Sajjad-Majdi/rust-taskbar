@@ -52,6 +52,14 @@ impl How {
             x => x,
         }
     }
+    /// The same motion of something that is a little liquid: a curve that passes its end becomes a spring that comes back
+    /// more than once, the further it passed the softer.
+    pub fn liquid(self) -> How {
+        match self {
+            How::Bez(ms, c, d) if d <= 0.0 && c[1].max(c[3]) > 1.001 => How::Spring(6400.0 / ms.max(120.0), if c[1].max(c[3]) > 1.3 { 0.42 } else { 0.62 }),
+            x => x,
+        }
+    }
     /// All of it is over after this (seconds).
     pub fn secs(self) -> f32 {
         match self {
@@ -157,6 +165,8 @@ pub struct Kit {
     curves: RefCell<HashMap<[u32; 4], CubicBezierEasingFunction>>,
     /// false: everything arrives at once (Windows' animations are off, or nobody sees the menu)
     pub motion: Cell<bool>,
+    /// Liquid Glass: what used to pass its place on a curve does it on a soft spring
+    pub liquid: Cell<bool>,
     /// a picture could not be painted: the graphics device is gone
     pub lost: Cell<bool>,
     /// one byte per pixel for pictures of one colour
@@ -185,7 +195,7 @@ impl Kit {
     pub fn new(dev: &'static Dev) -> Result<Rc<Kit>> {
         let comp = crate::gfx::compositor()?;
         let surfaces = unsafe { comp.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&dev.d3d)? };
-        Ok(Rc::new(Kit { dev, comp, surfaces, cv: Canvas::new(dev)?, curves: RefCell::default(), motion: Cell::new(false), lost: Cell::new(false), thin: Cell::new(true), jobs: RefCell::default() }))
+        Ok(Rc::new(Kit { dev, comp, surfaces, cv: Canvas::new(dev)?, curves: RefCell::default(), motion: Cell::new(false), liquid: Cell::new(false), lost: Cell::new(false), thin: Cell::new(true), jobs: RefCell::default() }))
     }
 
     fn easing(&self, c: [f32; 4]) -> Result<CubicBezierEasingFunction> {
@@ -225,6 +235,7 @@ impl Kit {
         let from = from.or_else(|| n.set.is_some_and(|s| s.elapsed() < Duration::from_millis(60)).then_some(at));
         let (at, speed) = from.map(|f| (f, 0.0)).unwrap_or((at, speed));
         let how = if !self.motion.get() || (at - to).abs() < 1e-4 && speed.abs() < 1e-2 { How::Now } else { how };
+        let how = if self.liquid.get() { how.liquid() } else { how };
         // changed half way: no curve knows where it came from, a spring takes the speed along
         let how = match how {
             How::Bez(ms, _, d) if d <= 0.0 && speed.abs() * 0.02 > (at - to).abs() * 0.02 + 1e-3 && n.moving() => How::Spring(6200.0 / ms.max(80.0), 0.86),
@@ -444,6 +455,30 @@ impl Node {
     pub fn to_wh(&mut self, k: &Kit, w: f32, h: f32, how: How) {
         self.go(k, P::W, w, how);
         self.go(k, P::H, h, how);
+    }
+    /// To `x` and `w` wide. In Liquid Glass it goes there like a drop: its front runs ahead, its back follows.
+    pub fn flow(&mut self, k: &Kit, x: f32, w: f32, how: How) {
+        let far = (x - self.now(P::X)).abs();
+        let same = self.to(P::X) == x && self.to(P::W) == w;
+        if same || !k.liquid.get() || !k.motion.get() || how == How::Now || far < 1.0 {
+            self.go(k, P::X, x, how);
+            self.go(k, P::W, w, how);
+            return;
+        }
+        let ahead = x > self.now(P::X);
+        let mut go = || -> Result<()> {
+            let a = k.comp.CreateScalarKeyFrameAnimation()?;
+            a.InsertKeyFrameWithEasingFunction(0.3, w + (0.42 * far).min(1.6 * w), &k.easing([0.2, 0.7, 0.4, 1.0])?)?;
+            a.InsertKeyFrameWithEasingFunction(0.68, 0.94 * w, &k.easing([0.4, 0.0, 0.4, 1.0])?)?;
+            a.InsertKeyFrameWithEasingFunction(1.0, w, &k.easing(EASE)?)?;
+            a.SetDuration(span(0.46))?;
+            self.n[P::W as usize] = Num { ran: true, ..Num::new(w) };
+            self.o.StartAnimation(h!("Size.X"), &a)
+        };
+        if go().is_err() {
+            self.go(k, P::W, w, how);
+        }
+        self.go(k, P::X, x, if ahead { How::Spring(17.0, 0.86) } else { How::Spring(30.0, 0.8) });
     }
     /// The point it grows and turns around.
     pub fn pivot(&self, x: f32, y: f32) {
@@ -814,10 +849,10 @@ impl Light {
         self.list = list.map(|x| x.0.set.clone());
         for (g, d) in [(&self.geo[0], 0.0), (&self.geo[1], self.line / 2.0)] {
             let (off, size, with) = match list {
-                None => (format!("Vector2(l.x + {d:.2}, l.y + {d:.2})"), format!("Vector2(Max(l.w - {0:.2}, 0), Max(l.h - {0:.2}, 0))", 2.0 * d), l.clone()),
+                None => (format!("Vector2(l.x + {d:.2}, l.y + {d:.2})"), format!("Vector2(Max(l.w - l.x - {0:.2}, 0), Max(l.h - l.y - {0:.2}, 0))", 2.0 * d), l.clone()),
                 Some((s, top, end)) => {
                     let y = format!("Max(l.y - s.y, {top:.1})");
-                    (format!("Vector2(l.x + {d:.2}, {y} + {d:.2})"), format!("Vector2(Max(l.w - {0:.2}, 0), Max(Min(l.y - s.y + l.h, {end:.1}) - {y} - {0:.2}, 0))", 2.0 * d), s.set.cast()?)
+                    (format!("Vector2(l.x + {d:.2}, {y} + {d:.2})"), format!("Vector2(Max(l.w - l.x - {0:.2}, 0), Max(Min(l.h - s.y, {end:.1}) - {y} - {0:.2}, 0))", 2.0 * d), s.set.cast()?)
                 }
             };
             let both = [(h!("l"), &l), (h!("s"), &with)];
@@ -838,9 +873,19 @@ impl Light {
             let _ = self.bind(k, list);
         }
         let Ok(o) = self.set.cast::<CompositionObject>() else { return };
-        for (i, (n, v)) in [(h!("x"), r.x), (h!("y"), r.y), (h!("w"), r.w), (h!("h"), r.h)].into_iter().enumerate() {
+        // its left, top, right and bottom side: in Liquid Glass the side it goes to runs ahead, the one behind follows
+        let was = [0, 1].map(|i| (self.n[i].now() + self.n[i + 2].now()) / 2.0);
+        let ahead = [r.x + r.w / 2.0 - was[0], r.y + r.h / 2.0 - was[1]];
+        for (i, (n, v)) in [(h!("x"), r.x), (h!("y"), r.y), (h!("w"), r.r()), (h!("h"), r.b())].into_iter().enumerate() {
+            let glide = if !k.liquid.get() || ahead[i % 2].abs() < 1.0 {
+                GLIDE
+            } else if (ahead[i % 2] > 0.0) == (i >= 2) {
+                How::Spring(36.0, 0.72)
+            } else {
+                How::Spring(20.0, 0.8)
+            };
             if self.n[i].to != v || (jump || other) && self.n[i].moving() {
-                let _ = k.go(&o, &[n], &mut self.n[i], None, v, if jump || other { How::Now } else { GLIDE });
+                let _ = k.go(&o, &[n], &mut self.n[i], None, v, if jump || other { How::Now } else { glide });
             }
         }
     }

@@ -97,6 +97,7 @@ impl Menu {
             return;
         }
         let cx = self.cx.clone();
+        self.s.panel.shine_at(&cx, Some((x, y)));
         match &self.hold {
             Some(Hold::Text(name)) => {
                 let (name, dx) = (*name, if *name { cx.z.bx + cx.z.fx } else { 0.0 });

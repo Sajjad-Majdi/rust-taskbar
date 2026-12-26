@@ -200,6 +200,11 @@ impl Plate {
         self.shape.radius(k, if grid.small { (z.ic * 0.27).round() } else { z.p(14.0) }, if first { 0.0 } else { 320.0 });
         self.shape.fill.go(k, if grid.small { cx.t.fill2 } else { cx.t.fill }, 160.0);
         self.all.pivot(x + w / 2.0, y + h / 2.0);
+        if !grid.small {
+            // (one that was a folder under the hand kept the folder's hover, a little too big for its frame)
+            self.all.go(k, P::S, 1.0, how);
+            self.all.go(k, P::Y, 0.0, how);
+        }
         self.at.to_xy(k, x, y, how);
         if let Some(l) = &mut self.lit {
             l.n.to_xy(k, x, y, how);
@@ -1193,8 +1198,13 @@ impl Knob {
                     (true, true) => 14.0,
                     _ => 0.0,
                 };
-                dot.n.go(k, P::X, z.p(x), h(POP));
-                dot.n.go(k, P::W, z.p(if *down { 16.0 } else { 12.0 }), h(ease(120.0)));
+                let w = z.p(if *down { 16.0 } else { 12.0 });
+                if k.liquid.get() && !*down && !still {
+                    dot.n.flow(k, z.p(x), w, POP);
+                } else {
+                    dot.n.go(k, P::X, z.p(x), h(POP));
+                    dot.n.go(k, P::W, w, h(ease(120.0)));
+                }
             }
             Knob::Slider { part, dot, halo, num, v, hot, .. } => {
                 let (w, d) = (z.p(150.0), z.p(18.0));

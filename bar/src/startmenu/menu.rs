@@ -342,6 +342,7 @@ impl Menu {
         if behind.is_none() && look.blur {
             cx.t = Rc::new(Ton::new(&Look { blur: false, ..look }));
         }
+        k.liquid.set(cx.t.liquid);
         let s = Stage::new(&cx, behind.as_ref(), &base)?;
         let (top, tk) = Node::group(&k)?;
         base.InsertAtTop(&top.v)?;
@@ -446,8 +447,11 @@ impl Menu {
         self.cx.z.icons(self.icon);
         self.cx.z.split(self.split * self.cx.z.s);
         self.cx.ic.scale.set(self.cx.z.s);
+        // (the look first: liquid glass has another brush)
+        self.cx.t = Rc::new(Ton::new(&self.look));
         self.behind = if self.look.blur { behind(&self.cx, self.view_wnd, self.test_glass).ok() } else { None };
         self.cx.t = Rc::new(Ton::new(&Look { blur: self.behind.is_some(), ..self.look }));
+        k.liquid.set(self.cx.t.liquid);
         self.s.panel.root.off();
         self.top.off();
         self.s = Stage::new(&self.cx, self.behind.as_ref(), &self.base)?;
@@ -1059,7 +1063,7 @@ impl Menu {
             self.cx.k.motion.set(l.motion);
         }
         self.cx.ic.set_light(!l.dark);
-        if old.blur != l.blur {
+        if old.blur != l.blur || old.liquid != l.liquid {
             let open = self.open;
             let _ = self.rebuild();
             if open {
@@ -2809,10 +2813,11 @@ impl Menu {
         let path = self.data.apps.iter().find(|a| a.app.id == id).map_or("", |a| a.app.path.as_str());
         app_lines(id, source, favs::has(&self.favs, id), self.is_bar_pinned(id), path)
     }
-    /// The one line a group's size is chosen on: squares, as many as the apps it shows.
+    /// The one line a group's size is chosen on: a little picture of each.
     fn size_menu(&self, g: u32) -> Vec<Option<Line>> {
-        let (Some((w, h)), Some(x)) = (self.span_of(g), favs::group(&self.favs, g)) else { return vec![] };
-        vec![line("Size", "z4", Do::Grid(g, favs::shown(x, w, h)))]
+        let Some(x) = favs::group(&self.favs, g) else { return vec![] };
+        let n = favs::size_now(x);
+        vec![line("Size", "z4", Do::Grid(g, (n % favs::GRID.0 + 1, n / favs::GRID.0 + 1)))]
     }
     /// The cells a group covers on this page.
     pub fn span_of(&self, g: u32) -> Option<(usize, usize)> {
@@ -2955,7 +2960,7 @@ impl Menu {
             Do::Rename(g) => self.open_group(g, true),
             Do::Grid(g, _) => {
                 if let Some(to) = chosen {
-                    let v = favs::set_grid(&self.favs, g, to, self.cx.z.cols);
+                    let v = favs::set_size(&self.favs, g, (to.1 - 1) * favs::GRID.0 + to.0 - 1, self.cx.z.cols);
                     if v != self.favs {
                         self.keep(0, None, None);
                         self.change_favs(v, None);

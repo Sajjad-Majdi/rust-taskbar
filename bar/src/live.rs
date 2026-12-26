@@ -416,6 +416,11 @@ fn ease_val(a: &(f32, f32, std::time::Instant), dur: f32) -> (f32, bool) {
     let e = 1.0 - (1.0 - k).powi(3);
     (a.0 + (a.1 - a.0) * e, k < 1.0)
 }
+/// How far a drop has come out at `k` (0..1) of its time: it passes its size by a few percent and settles.
+fn drop_out(k: f32) -> f32 {
+    let (z, w) = (5.6, 8.0);
+    1.0 - (-z * k).exp() * ((w * k).cos() + z / w * (w * k).sin())
+}
 const MAG_S: f32 = 0.16 * ANIM;
 const FOLD_S: f32 = 0.22 * ANIM;
 
@@ -678,6 +683,10 @@ fn page_on(panel: Option<&Panel>, menu: Option<usize>, i: usize) -> Option<Hit> 
 /// How long a page takes to come out of its button, and to go back into it (Sajjad 2026-11-28: everything that comes
 /// out of an island comes out of it with a motion, and goes back the same way).
 const OPEN_S: f32 = 0.24 * ANIM;
+/// .. of a page of liquid glass: it settles like a drop
+fn open_s(liquid: bool) -> f32 {
+    if liquid { OPEN_S * 2.3 } else { OPEN_S }
+}
 const CLOSE_S: f32 = 0.17 * ANIM;
 /// how big a page starts when it comes out of its button
 const FLY_FROM: f32 = 0.42;
@@ -1064,7 +1073,7 @@ fn on_worker(slot: Arc<Mutex<Option<Status>>>, f: impl FnOnce() + Send + 'static
 
 fn bar_theme(m: &Model) -> Theme {
     // no blur (Transparency 0 %, or Windows shows no transparency now): the solid look
-    Theme::styled(m.dark(), m.accent(), m.cfg.strength, if m.cfg.blur { m.cfg.transp } else { 0 }, m.cfg.liquid)
+    Theme::styled(m.dark(), m.accent(), m.cfg.tint(), if m.cfg.blur { m.cfg.clear() } else { 0 }, m.cfg.liquid)
 }
 
 /// Whether glass may blur now: the user's Transparency is above 0 and Windows itself shows transparency (with
@@ -1438,7 +1447,7 @@ impl App {
             // the blur behind the glass takes the plate's own shape (after the present, so both go together)
             if let Some(g) = isl.surf.glass.as_mut() {
                 let shape = plates.get(k).copied().flatten().filter(|_| blur).map(|(r, rad)| (R::new(r.x - win.x, r.y - win.y, r.w, r.h), rad));
-                if g.set(shape, crate::theme::blur_k(self.m.cfg.transp)) {
+                if g.set(shape, crate::theme::blur_k(self.m.cfg.clear())) {
                     g.commit();
                 }
             }
@@ -1575,7 +1584,7 @@ impl App {
     /// Blur on or off, from the Transparency setting and from Windows itself (Transparency effects, energy
     /// saver). A backdrop visual follows at the next paint; DWM's acrylic is switched here. True when it changed.
     fn blur_changed(&mut self) -> bool {
-        let on = blur_now(self.m.cfg.transp);
+        let on = blur_now(self.m.cfg.clear());
         if on == self.m.cfg.blur {
             return false;
         }
@@ -1916,10 +1925,11 @@ impl App {
         let hit_rect = |want: Hit| b.lay.rest_hit(want).map(shift);
         // motion: a page grows out of the button it belongs to and fades in (a soft landing), and goes back into
         // it when it closes; one without a button only fades
-        let k = (p.born.elapsed().as_secs_f32() / OPEN_S).min(1.0);
+        let k = (p.born.elapsed().as_secs_f32() / open_s(t.liquid)).min(1.0);
         let grow_in = 1.0 - (1.0 - k).powi(4);
-        let mut ease = (k / 0.55).min(1.0);
-        let mut grow = grow_in;
+        let mut ease = (k / if t.liquid { 0.24 } else { 0.55 }).min(1.0);
+        // (Liquid Glass: like a drop, a little too far and back)
+        let mut grow = if t.liquid && k < 1.0 { drop_out(k) } else { grow_in };
         if let Some(t0) = p.out {
             // closing: back into the button, faster, picking up speed
             let ko = (t0.elapsed().as_secs_f32() / CLOSE_S).min(1.0);
@@ -1929,7 +1939,7 @@ impl App {
         // the blur behind the page comes and goes with the page (a page that only changes keeps it)
         let glass_op = ease;
         // where the page grows from: the point of its edge nearest its button (monitor coordinates)
-        let fly = p.from.and_then(|hh| hit_rect(hh).or_else(|| if let Hit::Workspace(i) = hh { hit_rect(Hit::Desk(i)) } else { None })).filter(|_| p.rect.w > 0.0 && grow < 0.999).map(|a| {
+        let fly = p.from.and_then(|hh| hit_rect(hh).or_else(|| if let Hit::Workspace(i) = hh { hit_rect(Hit::Desk(i)) } else { None })).filter(|_| p.rect.w > 0.0 && (grow - 1.0).abs() > 0.001).map(|a| {
             let r = if p.glass_rect.w > 0.0 { p.glass_rect } else { p.rect };
             let cx = within(a.cx(), r.x + 12.0 * s, r.r() - 12.0 * s);
             let cy = if a.cy() >= r.b() { r.b() } else if a.cy() <= r.y { r.y } else { a.cy() };
@@ -2126,7 +2136,7 @@ impl App {
         // the blur behind the page, in the page's own rounded shape (after the present: both go together); it
         // grows with the page
         if let Some(g) = p.surf.glass.as_mut() {
-            let (blur, transp) = (self.m.cfg.blur, self.m.cfg.transp);
+            let (blur, transp) = (self.m.cfg.blur, self.m.cfg.clear());
             let shape = (blur && panel_r.w > 0.0).then(|| {
                 let r = R::new(panel_r.x - want.x, panel_r.y - want.y, panel_r.w, panel_r.h);
                 match fly {
@@ -2203,7 +2213,7 @@ impl App {
         self.shell_check();
         // the settings file was held by another program at the start: taken up as soon as it opens
         if let Some(mut c) = Config::read_held() {
-            c.blur = blur_now(c.transp);
+            c.blur = blur_now(c.clear());
             self.m.cfg = c;
             if self.m.ws.list.len() == 1 {
                 self.m.ws = crate::workspaces::Workspaces::new(&self.m.cfg.workspaces);
@@ -4147,6 +4157,7 @@ impl App {
             // Liquid Glass on or off: every window takes the new look (the Start menu too, see follow_look)
             81 => {
                 c.liquid = !c.liquid;
+                c.blur = blur_now(c.clear());
                 // (the compositor keeps pictures of the islands' glass: they are made again)
                 rebuild = true;
             }
@@ -4344,7 +4355,7 @@ impl App {
         }
         // a page: opening (rise and fade), a page of Quick Settings sliding in
         let Some(p) = self.panel.as_ref() else { return moving };
-        let opening = p.born.elapsed().as_secs_f32() < OPEN_S + 0.02 || (p.kind == PanelKind::Quick && self.m.qpage_t0.is_some_and(|t| t.elapsed().as_secs_f32() < crate::ui::QPAGE_S + 0.02));
+        let opening = p.born.elapsed().as_secs_f32() < open_s(self.m.cfg.liquid) + 0.02 || (p.kind == PanelKind::Quick && self.m.qpage_t0.is_some_and(|t| t.elapsed().as_secs_f32() < crate::ui::QPAGE_S + 0.02));
         let fx = self.m.fx.running()
             || self.m.fxh.borrow().running();
         // a carried Quick Settings tile held at the grid's edge turns the page, with no pointer move
@@ -5091,6 +5102,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let (x, y) = lparam_xy(lp);
             if let Some((i, ox, oy)) = a.bar_of(h) {
                 let (x, y) = (x + ox, y + oy);
+                a.stage_gleam(i, Some((x, y)));
                 let hit = a.bars[i].lay.hit(x, y);
                 let mut repaint = false;
                 let now = std::time::Instant::now();
@@ -5204,6 +5216,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     b.moving = true;
                     start_anim();
                 }
+                a.stage_gleam(i, None);
                 // the hover plate never stays behind on a tile
                 a.bars[i].hover = None;
                 a.bars[i].glide = None;
@@ -6883,7 +6896,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     let (mut cfg, _) = Config::load();
     crate::model::enable_async_save();
     HOST_GLASS.store(!cfg.old_glass, Ordering::SeqCst);
-    cfg.blur = blur_now(cfg.transp);
+    cfg.blur = blur_now(cfg.clear());
     let mut m = Model::new(cfg);
     m.standalone = standalone;
     // Fast theme/language seed on UI thread (< 2 ms); full COM/WMI/WinRT status runs immediately on the status worker

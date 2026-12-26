@@ -41,7 +41,7 @@ fn service() -> Option<Rc<Service>> {
 }
 
 fn look(m: &Model) -> Look {
-    Look { dark: m.dark(), accent: m.accent(), blur: blur_now(m.cfg.transp), motion: settings::animations_on(), liquid: m.cfg.liquid }
+    Look { dark: m.dark(), accent: m.accent(), blur: blur_now(m.cfg.clear()), motion: settings::animations_on(), liquid: m.cfg.liquid }
 }
 
 /// Make the menu, hidden. `dry`: a test bar; nothing it is asked for is really done.

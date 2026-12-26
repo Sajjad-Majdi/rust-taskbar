@@ -26,7 +26,7 @@ use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionDrawingSurface, CompositionGraphicsDevice, CompositionNineGridBrush, CompositionObject, CompositionPropertySet, CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual,
-    CubicBezierEasingFunction, RectangleClip, SpriteVisual, Visual,
+    CompositionMappingMode, CompositionRoundedRectangleGeometry, CubicBezierEasingFunction, RectangleClip, ShapeVisual, SpriteVisual, Visual,
 };
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1};
@@ -147,6 +147,16 @@ impl Links {
         a.SetDuration(span(secs))?;
         self.e.StartAnimation(name, &a)
     }
+
+    /// The same on a spring (angular frequency, damping): Liquid Glass passes its place a little and comes back.
+    fn sway(&self, name: &HSTRING, to: f32, w: f32, z: f32) -> Result<()> {
+        let a = self.g.comp.CreateSpringScalarAnimation()?;
+        a.SetDampingRatio(z)?;
+        a.SetPeriod(span(1.0 / w))?;
+        let to: windows::Foundation::IReference<f32> = windows::Foundation::PropertyValue::CreateSingle(to)?.cast()?;
+        a.SetFinalValue(&to)?;
+        self.e.StartAnimation(name, &a)
+    }
 }
 
 /// One property that is only told to the compositor when it changes.
@@ -210,6 +220,30 @@ impl Node {
         a.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: x, Y: y, Z: 0.0 }, &l.g.ease)?;
         a.SetDuration(span(secs))?;
         self.v.cast::<CompositionObject>()?.StartAnimation(h!("Offset"), &a)
+    }
+
+    /// Glide there like a drop: it grows long towards its new place and draws together again.
+    fn flow(&mut self, l: &Links, was: (f32, f32), x: f32, y: f32, w: f32, hh: f32, secs: f32) -> Result<()> {
+        self.off.new_key(format!("Vector3({}, {}, 0)", num(x), num(y)));
+        (self.off.ran, self.size.ran) = (true, true);
+        let far = (x - was.0, y - was.1);
+        let o = self.v.cast::<CompositionObject>()?;
+        let (a, b) = (l.g.comp.CreateVector3KeyFrameAnimation()?, l.g.comp.CreateVector2KeyFrameAnimation()?);
+        let ease = |a: f32, b: f32, c: f32, d: f32| l.g.comp.CreateCubicBezierEasingFunction(Vector2 { X: a, Y: b }, Vector2 { X: c, Y: d });
+        let long = (1.2 * w.max(hh)).min(0.5 * (far.0.abs() + far.1.abs()));
+        let (dx, dy) = (if far.0.abs() > 1.0 { long } else { 0.0 }, if far.1.abs() > 1.0 { long } else { 0.0 });
+        // half way: long; its back end is still near the old place
+        let mid = |from: f32, far: f32, d: f32| if far >= 0.0 { from + far * 0.3 } else { from + far * 0.72 - d * 0.1 };
+        a.InsertKeyFrameWithEasingFunction(0.32, Vector3 { X: mid(was.0, far.0, dx), Y: mid(was.1, far.1, dy), Z: 0.0 }, &ease(0.3, 0.2, 0.6, 1.0)?)?;
+        a.InsertKeyFrameWithEasingFunction(0.7, Vector3 { X: x + 0.03 * w * far.0.signum(), Y: y + 0.03 * hh * far.1.signum() * (dy > 0.0) as u8 as f32, Z: 0.0 }, &ease(0.4, 0.0, 0.4, 1.0)?)?;
+        a.InsertKeyFrameWithEasingFunction(1.0, Vector3 { X: x, Y: y, Z: 0.0 }, &l.g.ease)?;
+        b.InsertKeyFrameWithEasingFunction(0.32, Vector2 { X: w + dx, Y: hh + dy }, &ease(0.3, 0.2, 0.6, 1.0)?)?;
+        b.InsertKeyFrameWithEasingFunction(0.7, Vector2 { X: if dx > 0.0 { w * 0.95 } else { w }, Y: if dy > 0.0 { hh * 0.95 } else { hh } }, &ease(0.4, 0.0, 0.4, 1.0)?)?;
+        b.InsertKeyFrameWithEasingFunction(1.0, Vector2 { X: w, Y: hh }, &l.g.ease)?;
+        a.SetDuration(span(secs))?;
+        b.SetDuration(span(secs))?;
+        o.StartAnimation(h!("Offset"), &a)?;
+        o.StartAnimation(h!("Size"), &b)
     }
 
     fn sized(&mut self, l: &Links, w: &Ex, hh: &Ex) -> Result<()> {
@@ -402,8 +436,74 @@ struct Shape {
     way: Option<R>,
 }
 
+/// The light in an island of liquid glass: a soft gleam under the pointer, and the rim that lights up next to it. Both
+/// follow the pointer on a spring (`lx`, `ly`, `lo` of the property set); nothing is painted for it.
+struct Gleam {
+    n: Node,
+    geo: [CompositionRoundedRectangleGeometry; 2],
+    brush: Vec<CompositionObject>,
+    rad: f32,
+    at: String,
+}
+
+impl Gleam {
+    fn new(l: &Links, dark: bool, s: f32) -> Result<Gleam> {
+        let c = &l.g.comp;
+        let v: ShapeVisual = c.CreateShapeVisual()?;
+        let me: CompositionObject = v.cast()?;
+        let (g0, g1) = (c.CreateRoundedRectangleGeometry()?, c.CreateRoundedRectangleGeometry()?);
+        let line = (1.5 * s).max(1.0);
+        g1.SetOffset(Vector2 { X: line / 2.0, Y: line / 2.0 })?;
+        for (g, f) in [(&g0, "v.Size".to_string()), (&g1, format!("Vector2(Max(v.Size.X - {line:.2}, 0), Max(v.Size.Y - {line:.2}, 0))"))] {
+            let x = c.CreateExpressionAnimationWithExpression(&HSTRING::from(f))?;
+            x.SetReferenceParameter(h!("v"), &me)?;
+            g.StartAnimation(h!("Size"), &x)?;
+        }
+        let mut brush = vec![];
+        for (g, strong, reach) in [(&g0, if dark { 0.20 } else { 0.50 }, 74.0), (&g1, if dark { 0.85 } else { 1.0 }, 92.0)] {
+            let b = c.CreateRadialGradientBrush()?;
+            b.SetMappingMode(CompositionMappingMode::Absolute)?;
+            b.SetEllipseRadius(Vector2 { X: reach * s, Y: reach * s })?;
+            for (at, a) in [(0.0, strong), (0.45, strong * 0.42), (1.0, 0.0)] {
+                b.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(at, windows::UI::Color { A: (a * 255.0f32) as u8, R: 255, G: 255, B: 255 })?)?;
+            }
+            let sh = c.CreateSpriteShapeWithGeometry(g)?;
+            if brush.is_empty() {
+                sh.SetFillBrush(&b)?;
+            } else {
+                sh.SetStrokeBrush(&b)?;
+                sh.SetStrokeThickness(line)?;
+            }
+            v.Shapes()?.Append(&sh)?;
+            brush.push(b.cast()?);
+        }
+        l.run(&me, h!("Opacity"), "e.lo")?;
+        Ok(Gleam { n: Node::new(&v)?, geo: [g0, g1], brush, rad: -1.0, at: String::new() })
+    }
+    /// `x`, `y`: in its window; `off`: from there to the bar's own coordinates.
+    fn place(&mut self, l: &Links, x: &Ex, y: &Ex, w: &Ex, hh: &Ex, rad: f32, off: (f32, f32)) -> Result<()> {
+        self.n.place(l, x, y)?;
+        self.n.sized(l, w, hh)?;
+        if self.rad != rad {
+            self.rad = rad;
+            for g in &self.geo {
+                g.SetCornerRadius(Vector2 { X: rad, Y: rad })?;
+            }
+        }
+        let at = format!("Vector2(e.lx - {} - {}, e.ly - {} - {})", num(off.0), x.s(), num(off.1), y.s());
+        if self.at != at {
+            for b in &self.brush {
+                l.run(b, h!("EllipseCenter"), &at)?;
+            }
+            self.at = at;
+        }
+        Ok(())
+    }
+}
+
 struct Win {
     who: Who,
+    gleam: Option<(Gleam, bool)>,
     /// everything in the island's coordinates (`Shape::from`)
     base: Node,
     /// the island (slides); its handle stays
@@ -467,7 +567,11 @@ pub(super) struct Stage {
     shade: Option<ShadeStage>,
     tiles: Vec<Tile>,
     hover: Option<(Piece, bool)>,
+    /// where that plate goes
+    hover_at: Option<(f32, f32)>,
     px: f32,
+    /// where the light goes (None: it is out)
+    light: Option<(f32, f32)>,
     k: Go,
     f: [Go; 3],
     /// the formulas of `g` and `t` as last told
@@ -497,6 +601,7 @@ impl Win {
         b.root.Children()?.InsertAtTop(&base)?;
         Ok(Win {
             who,
+            gleam: None,
             base: Node::new(&base)?,
             body: Node::new(&body)?,
             back: Node::new(&b.vis)?,
@@ -632,6 +737,9 @@ impl Stage {
         for (k, name) in [h!("f0"), h!("f1"), h!("f2")].into_iter().enumerate() {
             e.InsertScalar(name, ease_val(&b.fold[k], FOLD_S).0)?;
         }
+        for name in [h!("lx"), h!("ly"), h!("lo")] {
+            e.InsertScalar(name, 0.0)?;
+        }
         total.InsertScalar(h!("x"), 0.0)?;
         total.InsertScalar(h!("b"), 0.0)?;
         let rest = |a: &(f32, f32, Instant), secs| Go(if ease_val(a, secs).1 { f32::NAN } else { a.1 }, a.2);
@@ -641,7 +749,9 @@ impl Stage {
             shade: None,
             tiles: vec![],
             hover: None,
+            hover_at: None,
             px: b.mag_x,
+            light: None,
             k: rest(&b.mag, MAG_S),
             f: b.fold.map(|f| rest(&f, FOLD_S)),
             grow: vec![],
@@ -657,12 +767,17 @@ impl Stage {
     }
 
     /// The magnifier's strength and the islands' slides go where the bar wants them now.
-    fn command(&mut self, mag: (f32, f32, Instant), fold: [(f32, f32, Instant); 3]) -> Result<()> {
+    fn command(&mut self, mag: (f32, f32, Instant), fold: [(f32, f32, Instant); 3], liquid: bool) -> Result<()> {
         let go = |last: &mut Go, a: (f32, f32, Instant), secs: f32, name: &HSTRING, l: &Links| -> Result<Option<Instant>> {
             if *last == Go(a.1, a.2) {
                 return Ok(None);
             }
             *last = Go(a.1, a.2);
+            // (liquid: it is at its place well before the time is over, and sways out; away it goes straight)
+            if liquid && a.1 > 0.5 {
+                l.sway(name, a.1, 6.0 / secs, 0.66)?;
+                return Ok(Some(a.2 + std::time::Duration::from_secs_f32(secs * 1.6)));
+            }
             l.go(name, a.1, secs - a.2.elapsed().as_secs_f32())?;
             Ok(Some(a.2 + std::time::Duration::from_secs_f32(secs)))
         };
@@ -817,14 +932,15 @@ impl App {
             None => Box::new(Stage::new(dev, b)?),
         };
         // (on an error the stage is dropped here: its pictures are of no use any more)
-        st.command(b.mag, b.fold)?;
+        let liquid = m.cfg.liquid && m.cfg.blur && !crate::model::CALM.load(Ordering::Relaxed);
+        st.command(b.mag, b.fold, liquid)?;
         if st.px != b.mag_x {
             st.px = b.mag_x;
             st.l.e.InsertScalar(h!("px"), b.mag_x)?;
         }
         let (s, w, hh) = (b.mon.scale(), b.size.0 as f32, b.size.1 as f32);
         let blur = m.cfg.blur;
-        let strength = crate::theme::blur_k(m.cfg.transp);
+        let strength = crate::theme::blur_k(m.cfg.clear());
 
         // ---- where everything is with every island out, and with every island away
         let left_gone = m.cfg.left >= 2 && ease_val(&b.fold[LEFT], FOLD_S).0 <= FOLDED;
@@ -861,6 +977,10 @@ impl App {
                 if has_handle(k) {
                     way = both(way, out.on_screen(out.wall[k]));
                 }
+            }
+            if liquid && slides[k] {
+                // (it passes its place a little)
+                way = out.on_screen(way.inset(-5.0 * s, -5.0 * s));
             }
             let popped = k == STATUS && pop;
             let from = (r.x.floor(), r.y.floor());
@@ -996,6 +1116,20 @@ impl App {
             let (x, y) = xy(sh.r.x - fx, sh.r.y - fy, start, down);
             let (gw, gh) = if down { (Ex::k(sh.r.w), Ex::plus(sh.r.h, more.unwrap_or(""))) } else { (Ex::plus(sh.r.w, more.unwrap_or("")), Ex::k(sh.r.h)) };
             win.blur(l, blur.then_some((&x, &y, &gw, &gh, sh.rad)), strength)?;
+            // the light in it
+            if win.gleam.as_ref().is_some_and(|g| !liquid || g.1 != t.dark)
+                && let Some(g) = win.gleam.take()
+            {
+                win.body.v.cast::<ContainerVisual>()?.Children()?.Remove(&g.0.n.v)?;
+            }
+            if liquid && win.gleam.is_none() {
+                let g = Gleam::new(l, t.dark, s)?;
+                win.body.v.cast::<ContainerVisual>()?.Children()?.InsertAbove(&g.n.v, &win.glass.sprite)?;
+                win.gleam = Some((g, t.dark));
+            }
+            if let Some((g, _)) = &mut win.gleam {
+                g.place(l, &x, &y, &gw, &gh, sh.rad, (fx, fy))?;
+            }
             if let Who::Act(a) = sh.who {
                 win.glass.n.at(l, outer(sh.r).x - fx, outer(sh.r).y - fy)?;
                 win.glass.paint(l, cv, outer(sh.r), &mut |cv| pt.part(cv, icons, &out, Part::Act(a), hover))?;
@@ -1098,7 +1232,7 @@ impl App {
             }
             if k == APPS {
                 let mag = b.mag.1 > 0.0 || ease_val(&b.mag, MAG_S).1;
-                let end = sync_apps(&st.l, win, &mut st.tiles, &mut st.hover, &mut pt, cv, icons, Apps { from: sh.from, out: &out, lay, grows, down, mag, hover, glide: std::mem::take(&mut glide), now })?;
+                let end = sync_apps(&st.l, win, &mut st.tiles, &mut st.hover, &mut st.hover_at, &mut pt, cv, icons, Apps { from: sh.from, out: &out, lay, grows, down, mag, hover, glide: std::mem::take(&mut glide), now })?;
                 if let Some(e) = end {
                     st.end = st.end.max(e);
                     st.loose = true;
@@ -1211,6 +1345,38 @@ impl App {
     }
 
     /// Where bar `i` is at this moment, without painting anything.
+    /// Liquid Glass: the light goes to the pointer (None: it goes out).
+    pub(super) fn stage_gleam(&mut self, i: usize, at: Option<(f32, f32)>) {
+        if !self.m.cfg.liquid || !self.m.cfg.blur || crate::model::CALM.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(st) = self.bars.get_mut(i).and_then(|b| b.stage.as_mut()) else { return };
+        let was = st.light;
+        if let (Some(a), Some(b)) = (was, at)
+            && (a.0 - b.0).abs() + (a.1 - b.1).abs() < 2.0
+        {
+            return;
+        }
+        st.light = at;
+        let l = &st.l;
+        let _ = (|| -> Result<()> {
+            match at {
+                Some((x, y)) if was.is_some() => {
+                    l.sway(h!("lx"), x, 26.0, 0.72)?;
+                    l.sway(h!("ly"), y, 26.0, 0.72)
+                }
+                // it comes on where the pointer is
+                Some((x, y)) => {
+                    l.go(h!("lx"), x, 0.001)?;
+                    l.go(h!("ly"), y, 0.001)?;
+                    l.go(h!("lo"), 1.0, 0.18)
+                }
+                None if was.is_some() => l.go(h!("lo"), 0.0, 0.32),
+                None => Ok(()),
+            }
+        })();
+    }
+
     fn relayout(&mut self, i: usize) {
         let b = &mut self.bars[i];
         let mo = Motion { mag: if self.m.cfg.magnify { Some((b.mag_x, ease_val(&b.mag, MAG_S).0)) } else { None }, fold: b.fold.map(|f| ease_val(&f, FOLD_S).0) };
@@ -1292,7 +1458,7 @@ struct Apps<'a> {
 /// The apps island's tiles, the hover plate under them, a carried app above them. Returns when the last motion begun
 /// here ends.
 #[allow(clippy::too_many_arguments)]
-fn sync_apps(l: &Links, win: &mut Win, tiles: &mut Vec<Tile>, plate: &mut Option<(Piece, bool)>, pt: &mut Paint, cv: &Canvas, icons: &mut IconCache, a: Apps) -> Result<Option<Instant>> {
+fn sync_apps(l: &Links, win: &mut Win, tiles: &mut Vec<Tile>, plate: &mut Option<(Piece, bool)>, plate_at: &mut Option<(f32, f32)>, pt: &mut Paint, cv: &Canvas, icons: &mut IconCache, a: Apps) -> Result<Option<Instant>> {
     let Apps { from: (fx, fy), out, lay, grows, down, mag, hover, glide, now } = a;
     let s = pt.s;
     let edge = out.edge[APPS];
@@ -1465,7 +1631,14 @@ fn sync_apps(l: &Links, win: &mut Win, tiles: &mut Vec<Tile>, plate: &mut Option
             p.stretch(l, down, (13.0 * s).ceil() + 2.0, &w, &h)?;
             let dur = secs(0.12);
             if glide && *on && dur > 0.0 && shift.is_empty() {
-                p.n.glide(l, None, pr.x - fx, pr.y - fy, dur)?;
+                let to = (pr.x - fx, pr.y - fy);
+                match *plate_at {
+                    Some(was) if pt.t.liquid && was != to => p.n.flow(l, was, to.0, to.1, pr.w, pr.h, dur * 3.4)?,
+                    Some(was) if was == to => {}
+                    _ => p.n.glide(l, None, to.0, to.1, dur)?,
+                }
+                let dur = if pt.t.liquid { dur * 3.4 } else { dur };
+                *plate_at = Some(to);
                 p.sprite.SetIsVisible(true)?;
                 later(now + std::time::Duration::from_secs_f32(dur));
                 show = true;
@@ -1473,6 +1646,7 @@ fn sync_apps(l: &Links, win: &mut Win, tiles: &mut Vec<Tile>, plate: &mut Option
             } else {
                 let (x, y) = xy(pr.x - fx, pr.y - fy, &shift, down);
                 p.n.place(l, &x, &y)?;
+                *plate_at = Some((pr.x - fx, pr.y - fy));
                 // an app in front has its own plate: the glide ends under it
                 show = free || GLIDES.with(|x| x.get()).is_some_and(|t| t > now);
             }
@@ -1565,7 +1739,7 @@ mod tests {
         assert!(paint(340.0, "b", red));
         assert!(paint(340.0, "b", blue));
         // every kind of formula, and the way back to a plain place
-        let mut st = Stage { l, win: vec![], shade: None, tiles: vec![], hover: None, px: 0.0, k: Go(0.0, Instant::now()), f: [Go(1.0, Instant::now()); 3], grow: vec![], total: Default::default(), end: Instant::now(), loose: false };
+        let mut st = Stage { l, win: vec![], shade: None, tiles: vec![], hover: None, hover_at: None, light: None, px: 0.0, k: Go(0.0, Instant::now()), f: [Go(1.0, Instant::now()); 3], grow: vec![], total: Default::default(), end: Instant::now(), loose: false };
         let tile = |n: usize| (R::new(100.0 + 44.0 * n as f32, 5.0, 44.0, 44.0), Hit::Dock(n));
         let mut lay = BarLayout { hits: (0..5).map(tile).collect(), tile: 44.0, ..Default::default() };
         lay.rest[APPS] = R::new(50.0, 0.0, 300.0, 54.0);
