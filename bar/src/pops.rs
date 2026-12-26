@@ -129,10 +129,12 @@ struct State {
     clip_q: String,
     clip_sel: usize,
     clip_scroll: f32,
+    clip_follow: bool,
     /// the window that had the keys before Win+V
     clip_prev: isize,
     sw: Option<Switch>,
     shot: Option<Shot>,
+    shot_down: Option<(f32, f32)>,
     code: Option<Code>,
     draw: Option<Draw>,
     /// Print Screen or Win+Shift+S was pressed: the next picture on the clipboard is a screenshot
@@ -505,6 +507,7 @@ fn toggle_clip() {
         st.clip_q.clear();
         st.clip_sel = 0;
         st.clip_scroll = 0.0;
+        st.clip_follow = true;
         let _ = hist(st);
     });
     if make(Kind::Clip, x, y, w, h, s, true) {
@@ -547,9 +550,9 @@ fn draw_clip(cv: &Canvas, t: &Theme, st: &mut State, bmps: &mut HashMap<String, 
     let heights: Vec<f32> = rows.iter().map(|r| if r.1.is_some() { CLIP_PIC_H } else { CLIP_TEXT_H } * s).collect();
     let gap = 6.0 * s;
     let total: f32 = heights.iter().map(|h| h + gap).sum();
-    // the chosen row stays in sight
+    // the chosen row stays in sight when moved by the keyboard
     let top_of = |i: usize| heights[..i].iter().map(|h| h + gap).sum::<f32>();
-    if !rows.is_empty() {
+    if std::mem::take(&mut st.clip_follow) && !rows.is_empty() {
         let sel = sel.min(rows.len() - 1);
         let (a, b) = (top_of(sel), top_of(sel) + heights[sel]);
         if a < st.clip_scroll {
@@ -719,6 +722,7 @@ fn clip_keys(vk: VIRTUAL_KEY) -> bool {
                 let n = clip_ids(st).len();
                 if n > 0 {
                     st.clip_sel = if vk == VK_DOWN { (st.clip_sel + 1).min(n - 1) } else { st.clip_sel.saturating_sub(1) };
+                    st.clip_follow = true;
                 }
             });
             paint(Kind::Clip);
@@ -1093,8 +1097,24 @@ fn draw_shot(cv: &Canvas, t: &Theme, st: &mut State, bmps: &mut HashMap<String, 
 }
 
 fn shot_tick() {
+    let mut repaint_draw = false;
+    let draw_waiting = ST.with_borrow_mut(|st| match st.draw.as_mut() {
+        Some(d) => match d.said {
+            Some((_, at)) if at.elapsed() >= Duration::from_secs(2) => {
+                d.said = None;
+                repaint_draw = true;
+                false
+            }
+            Some(_) => is_open(Kind::Draw),
+            None => false,
+        },
+        None => false,
+    });
+    if repaint_draw && is_open(Kind::Draw) {
+        paint(Kind::Draw);
+    }
     let hovered = ST.with_borrow(|st| st.wins.iter().any(|w| w.kind == Kind::Shot && w.hover.is_some()));
-    let done = ST.with_borrow_mut(|st| match st.shot.as_mut() {
+    let shot_done = ST.with_borrow_mut(|st| match st.shot.as_mut() {
         None => true,
         Some(sh) => {
             if hovered || sh.dragging {
@@ -1103,16 +1123,19 @@ fn shot_tick() {
             Instant::now() >= sh.until
         }
     });
-    if done || !is_open(Kind::Shot) {
-        unsafe {
-            let _ = KillTimer(Some(main_hwnd()), T_SHOT);
-        }
+    if shot_done || !is_open(Kind::Shot) {
         close(Kind::Shot);
         ST.with_borrow_mut(|st| {
+            st.shot_down = None;
             if st.draw.is_none() {
                 st.shot = None;
             }
         });
+        if !draw_waiting {
+            unsafe {
+                let _ = KillTimer(Some(main_hwnd()), T_SHOT);
+            }
+        }
     }
 }
 
@@ -1612,8 +1635,15 @@ unsafe extern "system" fn pop_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 return LRESULT(0);
             }
             if kind == Kind::Shot && ST.with_borrow(|st| st.wins.iter().any(|w| w.kind == kind && w.pressed == Some(Act::ShotPic))) && wp.0 & 1 == 1 {
-                set_pressed(kind, None);
-                shot_drag();
+                let far = ST.with_borrow(|st| st.shot_down.is_some_and(|(dx, dy)| (x - dx).hypot(y - dy) >= 6.0));
+                if far {
+                    set_pressed(kind, None);
+                    ST.with_borrow_mut(|st| st.shot_down = None);
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    shot_drag();
+                }
                 return LRESULT(0);
             }
             let a = hit_at(h, lp);
@@ -1647,6 +1677,10 @@ unsafe extern "system" fn pop_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 return LRESULT(0);
             }
             set_pressed(kind, a);
+            if kind == Kind::Shot {
+                let (x, y) = lparam_xy(lp);
+                ST.with_borrow_mut(|st| st.shot_down = (a == Some(Act::ShotPic)).then_some((x, y)));
+            }
             unsafe {
                 SetCapture(h);
             }
@@ -1656,6 +1690,9 @@ unsafe extern "system" fn pop_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_LBUTTONUP => {
             unsafe {
                 let _ = ReleaseCapture();
+            }
+            if kind == Kind::Shot {
+                ST.with_borrow_mut(|st| st.shot_down = None);
             }
             if kind == Kind::Draw && ST.with_borrow_mut(|st| st.draw.as_mut().map(|d| std::mem::take(&mut d.drawing)).unwrap_or(false)) {
                 return LRESULT(0);

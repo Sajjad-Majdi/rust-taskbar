@@ -43,7 +43,8 @@ pub fn find_code(text: &str) -> Option<String> {
         let before = if start > 0 { chars[start - 1] } else { ' ' };
         let after = chars.get(i).copied().unwrap_or(' ');
         // a part of an amount, a time, a date, a phone number or an address is not a code
-        if matches!(before, '$' | '€' | '£' | '+' | ':' | '/' | '.' | ',' | '@' | '#') || matches!(after, ':' | '/' | '%' | '@') || (after == '.' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())) {
+        let time_colon = before == ':' && start >= 2 && chars[start - 2].is_ascii_digit();
+        if matches!(before, '$' | '€' | '£' | '+' | '/' | '.' | ',' | '@' | '#') || time_colon || matches!(after, ':' | '/' | '%' | '@') || (after == '.' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())) {
             continue;
         }
         if let Some(c) = as_code(&word) {
@@ -91,6 +92,8 @@ mod tests {
         assert_eq!(find_code("Your verification code is 482913").as_deref(), Some("482913"));
         assert_eq!(find_code("G-482913 is your Google verification code.").as_deref(), Some("482913"));
         assert_eq!(find_code("کد ورود شما: ۴۸۲۹۱۳").as_deref(), Some("482913"));
+        assert_eq!(find_code("کد:۴۸۲۹۱۳").as_deref(), Some("482913"));
+        assert_eq!(find_code("code:123456").as_deref(), Some("123456"));
         assert_eq!(find_code("Telegram code: 12345. Do not give it to anyone").as_deref(), Some("12345"));
         assert_eq!(find_code("Use 123 456 to sign in").as_deref(), Some("123456"));
         assert_eq!(find_code("Your login code: AB12CD").as_deref(), Some("AB12CD"));
