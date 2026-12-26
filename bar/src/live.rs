@@ -6876,6 +6876,11 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     let hook = if win_key { winkey::start_thread(HWND::default(), WM_WINKEY) } else { None };
     // the Windows taskbar: hidden (with its guard) on its own thread, before anything else is made, so at sign-in
     // it is gone as early as possible (Sajjad 2026-11-29: it showed for a few seconds before ours)
+    // the guard starts the bar again after a crash, with this same command line (not for a test bar that quits)
+    if let Some(t) = target.as_ref().filter(|_| quit_after.is_none()) {
+        let cmd = unsafe { windows::Win32::System::Environment::GetCommandLineW().to_string() }.unwrap_or_default();
+        taskbar::set_relaunch(t, &cmd);
+    }
     let holder = target.clone().map(|t| {
         std::thread::spawn(move || {
             let _ = taskbar::hold(taskbar::HoldOpts { target: t, guard: true, poll_ms: 1500 });

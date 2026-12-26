@@ -225,8 +225,109 @@ pub fn hicon_to_image(icon: HICON, size: u32) -> Option<Image> {
     }
 }
 
-/// Icon of a shell item (a file path, or "shell:AppsFolder\<id>" for an app) at `size`.
+/// Icon of a shell item (a file path, or "shell:AppsFolder\<id>" for an app) at `size`. A program's own file (an
+/// exe, a dll, an .ico, a shortcut to one) is read straight from the file: the shell's image factory keeps every
+/// picture it made in a cache of its own inside the bar (Smooth measured 48 MB for 230 apps).
 pub fn shell_icon(parsing_name: &str, size: u32) -> Option<Image> {
+    if let Some(img) = direct_target(parsing_name).and_then(|(p, i)| file_icon_direct(&p, i, size)) {
+        return Some(img);
+    }
+    shell_icon_factory(parsing_name, size)
+}
+
+/// The kinds of file that hold their own icons.
+fn holds_icons(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    [".exe", ".dll", ".ico", ".cpl", ".scr", ".ocx"].iter().any(|e| l.ends_with(e))
+}
+
+/// Where the icon of a shell item lies, when it lies in a file the bar can read itself: the file and the icon's
+/// number in it. An app of Windows' list that is a desktop program ("shell:AppsFolder\{GUID}\...\app.exe") is its
+/// exe; a shortcut is the icon it names, else its target. Packaged apps and everything else: None (the shell).
+pub fn direct_target(parsing_name: &str) -> Option<(String, i32)> {
+    let name = parsing_name.strip_prefix("shell:AppsFolder\\").map(|id| crate::apps::resolve_known_folder(id).unwrap_or_else(|| id.to_string())).unwrap_or_else(|| parsing_name.to_string());
+    if name.len() < 4 || !(name.as_bytes().get(1) == Some(&b':') || name.starts_with("\\\\")) {
+        return None;
+    }
+    if name.starts_with("\\\\") {
+        // (nothing on another computer is read for a small picture)
+        return None;
+    }
+    if holds_icons(&name) {
+        return std::path::Path::new(&name).exists().then_some((name, 0));
+    }
+    if name.to_ascii_lowercase().ends_with(".lnk") {
+        return shortcut_icon(&name);
+    }
+    None
+}
+
+/// A shortcut's own icon (its icon location, else its target's first icon), when that is a file of icons.
+fn shortcut_icon(lnk: &str) -> Option<(String, i32)> {
+    use windows::Win32::System::Com::*;
+    let _com = Com::init();
+    unsafe {
+        let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let pf: IPersistFile = sl.cast().ok()?;
+        let w = wide(lnk);
+        pf.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
+        let mut buf = [0u16; 260];
+        let mut idx = 0i32;
+        if sl.GetIconLocation(&mut buf, &mut idx).is_ok() {
+            let p = expand_env(&String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]));
+            if !p.is_empty() && holds_icons(&p) && std::path::Path::new(&p).exists() {
+                return Some((p, idx));
+            }
+            if !p.is_empty() {
+                // an icon of another kind (a picture, a document's): the shell knows it
+                return None;
+            }
+        }
+        let mut tb = [0u16; 260];
+        sl.GetPath(&mut tb, std::ptr::null_mut(), 0).ok()?;
+        let t = String::from_utf16_lossy(&tb[..tb.iter().position(|&c| c == 0).unwrap_or(tb.len())]);
+        (!t.is_empty() && holds_icons(&t) && std::path::Path::new(&t).exists()).then_some((t, 0))
+    }
+}
+
+fn expand_env(s: &str) -> String {
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let w = wide(s);
+    let mut out = vec![0u16; 1024];
+    let n = unsafe { ExpandEnvironmentStringsW(PCWSTR(w.as_ptr()), Some(&mut out)) } as usize;
+    if n == 0 || n > out.len() {
+        return s.to_string();
+    }
+    String::from_utf16_lossy(&out[..n.saturating_sub(1)])
+}
+
+/// The icon number `index` of a file (an exe, a dll, an .ico) at exactly `size` pixels, read from the file itself.
+/// Windows picks the nearest size the file holds and scales only when it holds none; nothing is cached.
+pub fn file_icon_direct(path: &str, index: i32, size: u32) -> Option<Image> {
+    let w: Vec<u16> = path.encode_utf16().collect();
+    if w.is_empty() || w.len() >= 260 {
+        return None;
+    }
+    let mut buf = [0u16; 260];
+    buf[..w.len()].copy_from_slice(&w);
+    let mut h = [HICON::default(); 1];
+    let mut id = 0u32;
+    let n = unsafe { PrivateExtractIconsW(&buf, index, size as i32, size as i32, Some(&mut h), Some(&mut id), 0) };
+    if n == 0 || n == u32::MAX || h[0].is_invalid() {
+        return None;
+    }
+    let img = hicon_to_image(h[0], size).map(Image::trim_excess_padding);
+    unsafe {
+        let _ = DestroyIcon(h[0]);
+    }
+    img.filter(|i| i.px.chunks_exact(4).any(|p| p[3] > 8))
+}
+
+/// The shell's way: IShellItemImageFactory (packaged apps, documents, folders).
+pub fn shell_icon_factory(parsing_name: &str, size: u32) -> Option<Image> {
     unsafe {
         let wn = wide(parsing_name);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wn.as_ptr()), None).ok()?;

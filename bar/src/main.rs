@@ -1,5 +1,6 @@
 //! RustTaskbar.exe: the bar (one per monitor), the Start menu and the quick panel.
 //!
+//! Version:  RustTaskbar.exe --version (prints "Rust Taskbar X.Y.Z" and exits)
 //! Run:      RustTaskbar.exe [--real-taskbar | --fake-taskbar CLASS] [--win-key] [--data DIR]
 //!           Without --real-taskbar the Windows taskbar is left alone (the bar then sits over it).
 //!           [--settings]: open the Settings page (of the running bar, or alone when the bar is off; its on/off
@@ -38,6 +39,12 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let val = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
     let flag = |k: &str| a.iter().any(|x| x == k);
+    // an update checks that the new exe starts at all before it lets the old one go (rtb start-checked)
+    if flag("--version") {
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), "Rust Taskbar {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if let Some(d) = val("--data") {
         unsafe { std::env::set_var("RTB_DATA_DIR", d) };
     }

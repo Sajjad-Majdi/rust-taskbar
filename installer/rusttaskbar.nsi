@@ -33,6 +33,7 @@ RequestExecutionLevel user
   !define ARGS '--fake-taskbar RtbFakeInstall --data "$INSTDIR\data" --run-name RustTaskbarTest'
   ; the test copy quits only itself (never the real bar) and has its own folder
   !define QUITARGS 'quit --wait --run-name RustTaskbarTest'
+  !define CHECKARGS '--run-name RustTaskbarTest'
   !define RESTOREARGS 'restore-taskbar --fake RtbFakeInstall --data "$INSTDIR\data"'
   !define DIRNAME "Rust Taskbar (test)"
 !else
@@ -41,6 +42,7 @@ RequestExecutionLevel user
   !define LNK "Rust Taskbar"
   !define ARGS "--real-taskbar --win-key"
   !define QUITARGS 'quit --wait'
+  !define CHECKARGS ''
   !define RESTOREARGS 'restore-taskbar'
 !endif
 !define UNINST "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPID}"
@@ -97,6 +99,12 @@ Function .onInstSuccess
   ${GetOptions} $R0 "/NORUN" $R1
   IfErrors 0 run_done
   Sleep 500
+  ; the new bar must come up within 20 s; if not, rtb puts the files this setup replaced (NAME.prev) back and starts
+  ; the old bar (an update never leaves the PC without a working bar)
+  IfFileExists "$INSTDIR\RustTaskbar.exe.prev" 0 plain_start
+  Exec '"$INSTDIR\rtb.exe" start-checked --dir "$INSTDIR" --timeout 20 ${CHECKARGS} -- ${ARGS}'
+  Goto run_done
+  plain_start:
   Exec '"$INSTDIR\RustTaskbar.exe" ${ARGS}'
   run_done:
 FunctionEnd
@@ -112,10 +120,16 @@ Section "${APPNAME}"
   quit_done:
   ; a file still in use cannot be overwritten but can be renamed: the new files always land, the old ones go now
   ; or at the next restart
+  ; the replaced file stays as NAME.prev until the next setup: `rtb start-checked` puts it back when the new
+  ; version does not come up (a .prev still in use from the time before is deleted at the next restart)
   !macro PUT NAME
     Delete "$INSTDIR\${NAME}.old"
+    Delete "$INSTDIR\${NAME}.bad"
+    Delete /REBOOTOK "$INSTDIR\${NAME}.prev"
+    IfFileExists "$INSTDIR\${NAME}.prev" 0 +2
+    Rename "$INSTDIR\${NAME}.prev" "$INSTDIR\${NAME}.old"
     IfFileExists "$INSTDIR\${NAME}" 0 +2
-    Rename "$INSTDIR\${NAME}" "$INSTDIR\${NAME}.old"
+    Rename "$INSTDIR\${NAME}" "$INSTDIR\${NAME}.prev"
     File "${STAGE}\${NAME}"
     Delete /REBOOTOK "$INSTDIR\${NAME}.old"
   !macroend
@@ -205,6 +219,12 @@ Section "Uninstall"
   Delete "$INSTDIR\RustTaskbar.exe.old"
   Delete "$INSTDIR\rtb.exe.old"
   Delete "$INSTDIR\rtb-guard.exe.old"
+  Delete /REBOOTOK "$INSTDIR\RustTaskbar.exe.prev"
+  Delete /REBOOTOK "$INSTDIR\rtb.exe.prev"
+  Delete /REBOOTOK "$INSTDIR\rtb-guard.exe.prev"
+  Delete "$INSTDIR\RustTaskbar.exe.bad"
+  Delete "$INSTDIR\rtb.exe.bad"
+  Delete "$INSTDIR\rtb-guard.exe.bad"
   Delete "$INSTDIR\LICENSES.txt"
   Delete "$INSTDIR\uninstall.exe"
 !ifdef TEST

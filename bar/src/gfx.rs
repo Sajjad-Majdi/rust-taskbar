@@ -96,6 +96,15 @@ pub enum Font {
     Fa,
 }
 
+/// The graphics card instead of WARP: only when asked (`RTB_GPU=1`, or "gpu": true in bar.json).
+pub fn gpu_wanted() -> bool {
+    if let Ok(v) = std::env::var("RTB_GPU") {
+        return v == "1";
+    }
+    let p = rtbcore::util::data_dir().join("bar.json");
+    std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).and_then(|v| v["gpu"].as_bool()).unwrap_or(false)
+}
+
 /// The shared device (one per process).
 pub struct Dev {
     pub d2: ID2D1Factory1,
@@ -114,9 +123,13 @@ impl Dev {
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut dev: Option<ID3D11Device> = None;
             let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-            let hw = D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, None);
-            if hw.is_err() || dev.is_none() {
-                D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, None)?;
+            // WARP (Windows' own software device) first: the bar draws small, mostly still pictures, and a hardware
+            // device loads the whole graphics driver into the process (Smooth measured 31 MB on WARP against 110 MB
+            // on the GPU for the same bar). RTB_GPU=1 asks for the graphics card again (a test, or a slow CPU).
+            let (first, second) = if gpu_wanted() { (D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP) } else { (D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE) };
+            let one = D3D11CreateDevice(None, first, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, None);
+            if one.is_err() || dev.is_none() {
+                D3D11CreateDevice(None, second, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, None)?;
             }
             let d3d = dev.ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(0x80004005u32 as i32)))?;
             let dxgi: IDXGIDevice = d3d.cast()?;

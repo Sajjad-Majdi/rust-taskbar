@@ -7,6 +7,9 @@ const HELP: &str = r#"rtb - Rust Taskbar command line (JSON output)
 Global: --data DIR   use DIR as the data folder (tests use their own)
 
 Taskbar
+  start-checked [--dir D] [--timeout 20] [--run-name N] -- BAR ARGS
+                                                start the bar after an update; the old files come back when it
+                                                does not come up in time (the setup runs this)
   quit                                          ask the running bar to quit cleanly (taskbar comes back)
   restore-taskbar [--fake CLASS] [--dry-run]   bring the Windows taskbar back (always safe; no-op when shown)
   taskbar status [--fake CLASS]                 taskbar windows, state file, work areas
@@ -80,13 +83,17 @@ impl Args {
 }
 
 /// Options that take a value; their values are not positional arguments.
-const VALUED: &[&str] = &["--profile", "--url", "--data", "--desktop", "--watch", "--file", "--fake", "--poll-ms", "--seconds", "--size", "--out", "--hwnd", "--app", "--max", "--pipe", "--detail", "--log", "--error", "--run-name"];
+const VALUED: &[&str] = &["--profile", "--url", "--data", "--desktop", "--watch", "--file", "--fake", "--poll-ms", "--seconds", "--size", "--out", "--hwnd", "--app", "--max", "--pipe", "--detail", "--log", "--error", "--run-name", "--dir", "--timeout"];
 
 fn parse() -> Args {
     let all: Vec<String> = std::env::args().skip(1).collect();
     let mut pos = vec![];
     let mut i = 0;
     while i < all.len() {
+        // (what follows "--" belongs to another program: start-checked passes it to the bar)
+        if all[i] == "--" {
+            break;
+        }
         if VALUED.contains(&all[i].as_str()) {
             i += 2;
             continue;
@@ -190,6 +197,23 @@ fn main() {
                     }
                 }
                 _ => print(&json!({"quit": "no bar running"})),
+            }
+        }
+        ["start-checked"] => {
+            // the setup, after it put a new version in place: the new bar must come up within --timeout seconds
+            // (20), else the files it replaced (NAME.prev) come back and the old bar starts. The bar's own
+            // arguments follow "--"
+            let dir = a.val("--dir").map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()))).unwrap_or_default();
+            let rest: Vec<String> = a.all.iter().skip_while(|x| *x != "--").skip(1).cloned().collect();
+            let name = a.val("--run-name").unwrap_or_else(|| onoff::DEFAULT_RUN_NAME.to_string());
+            let secs = a.val("--timeout").and_then(|s| s.parse().ok()).unwrap_or(20u64);
+            let t = match rest.iter().position(|x| x == "--fake-taskbar").and_then(|i| rest.get(i + 1)) {
+                Some(c) => taskbar::Target::fake(c).unwrap_or_else(|e| fail(e)),
+                None => taskbar::Target::Real,
+            };
+            match update::start_checked(&dir, &rest, &name, std::time::Duration::from_secs(secs), &t) {
+                Ok(v) => print(&v),
+                Err(e) => fail(e),
             }
         }
         ["autostart", "off"] => {

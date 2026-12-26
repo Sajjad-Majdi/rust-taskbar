@@ -1088,13 +1088,71 @@ pub fn spawn_guard_child(args: &str) -> Res<u32> {
     Ok(pi.dwProcessId)
 }
 
-/// The guard's whole job: wait for the owner to end, then restore when the state says hidden.
+fn relaunch_path() -> PathBuf {
+    data_dir().join("relaunch.txt")
+}
+
+fn restarts_path() -> PathBuf {
+    data_dir().join("restarts.txt")
+}
+
+/// The bar's own command line, kept for its guard: after a crash the guard starts the bar again with it (Smooth's
+/// watchdog does the same). Written by the bar at its start, for the taskbar it holds.
+pub fn set_relaunch(t: &Target, cmd: &str) {
+    let _ = std::fs::write(relaunch_path(), format!("{}\n{}", t.id(), cmd.trim()));
+}
+
+/// Did a process end by a crash? A Rust panic (101), abort() (3), or a Windows exception (0xC...: access violation,
+/// stack overrun, fail fast). A clean quit (0), End task in Task Manager (1) and Ctrl+C (0xC000013A) are not.
+pub fn is_crash_code(code: u32) -> bool {
+    code == 101 || code == 3 || (code >= 0xC000_0000 && code != 0xC000_013A)
+}
+
+/// At most 3 starts after a crash in 10 minutes: a bar that crashes at once does not run in a circle. `times`: the
+/// earlier ones (seconds); gives the list to keep, with `now` in it, or None when this one is not allowed.
+pub fn restart_allowed(times: &[u64], now: u64) -> Option<Vec<u64>> {
+    let mut recent: Vec<u64> = times.iter().copied().filter(|&t| t <= now && now - t < 600).collect();
+    if recent.len() >= 3 {
+        return None;
+    }
+    recent.push(now);
+    Some(recent)
+}
+
+/// After a crash: the bar starts again with the command line it left (when it held this same taskbar).
+fn relaunch_after_crash(t: &Target, code: u32) {
+    let Ok(txt) = std::fs::read_to_string(relaunch_path()) else { return log("crash: no command line kept, the bar is not started again") };
+    let Some((id, cmd)) = txt.split_once('\n') else { return };
+    if id.trim() != t.id() || cmd.trim().is_empty() {
+        return log("crash: the kept command line is for another taskbar");
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let earlier: Vec<u64> = std::fs::read_to_string(restarts_path()).unwrap_or_default().split_whitespace().filter_map(|x| x.parse().ok()).collect();
+    let Some(keep) = restart_allowed(&earlier, now) else { return log(&format!("crash {code:#x}: 3 starts in 10 minutes already, the bar stays off")) };
+    let _ = std::fs::write(restarts_path(), keep.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "));
+    use windows::Win32::System::Threading::*;
+    match spawn(cmd.trim(), CREATE_BREAKAWAY_FROM_JOB).or_else(|_| spawn(cmd.trim(), PROCESS_CREATION_FLAGS(0))) {
+        Ok(pi) => {
+            unsafe {
+                let _ = CloseHandle(pi.hThread);
+                let _ = CloseHandle(pi.hProcess);
+            }
+            log(&format!("crash {code:#x}: the bar started again (pid {})", pi.dwProcessId));
+        }
+        Err(e) => log(&format!("crash {code:#x}: the bar could not start again: {e}")),
+    }
+}
+
+/// The guard's whole job: wait for the owner to end, then restore when the state says hidden; after a crash the bar
+/// starts again.
 pub fn guard_main(t: &Target, owner_pid: u32) {
     use windows::Win32::System::Threading::*;
     log(&format!("guard started for owner {owner_pid} target {}", t.id()));
+    let mut code = 0u32;
     unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, owner_pid) {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, owner_pid) {
             WaitForSingleObject(h, INFINITE);
+            let _ = GetExitCodeProcess(h, &mut code);
             let _ = CloseHandle(h);
         }
     }
@@ -1117,6 +1175,9 @@ pub fn guard_main(t: &Target, owner_pid: u32) {
         }
     } else {
         log(&format!("owner {owner_pid} ended: nothing to restore"));
+    }
+    if is_crash_code(code) && !session_ending() {
+        relaunch_after_crash(t, code);
     }
 }
 
@@ -1595,6 +1656,17 @@ mod tests {
         // tray on another monitor: unchanged
         assert_eq!(rect_json(&work_from_tray(&m, &r(1920, 1032, 3840, 1080))), rect_json(&m));
     }
+    #[test]
+    fn crash_codes_and_restart_limit() {
+        assert!(is_crash_code(101) && is_crash_code(0xC000_0005) && is_crash_code(0xC000_0409) && is_crash_code(3));
+        assert!(!is_crash_code(0) && !is_crash_code(1) && !is_crash_code(0xC000_013A) && !is_crash_code(259));
+        assert_eq!(restart_allowed(&[], 1000), Some(vec![1000]));
+        assert_eq!(restart_allowed(&[500, 900], 1000), Some(vec![500, 900, 1000]));
+        assert_eq!(restart_allowed(&[500, 900, 950], 1000), None);
+        // older than 10 minutes: forgotten
+        assert_eq!(restart_allowed(&[100, 200, 300], 1000), Some(vec![1000]));
+    }
+
     #[test]
     fn restore_plan_prefers_saved_and_skips_equal() {
         let m1 = r(0, 0, 1920, 1080);

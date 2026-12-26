@@ -39,6 +39,7 @@ pub mod taskbar;
 pub mod testdesk;
 pub mod timeir;
 pub mod tray;
+pub mod update;
 pub mod util;
 pub mod vdesk;
 pub mod vpn;
