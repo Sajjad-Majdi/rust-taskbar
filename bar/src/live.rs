@@ -104,6 +104,22 @@ fn tell_signs(f: impl FnOnce(&mut crate::signs::News)) {
     }
 }
 
+/// The programs that use the microphone or the camera: read every 2 s on a worker (a few registry keys), told only
+/// when it changed.
+fn watch_mic_camera() {
+    std::thread::spawn(|| {
+        let mut last: (Vec<String>, Vec<String>) = (vec![], vec![]);
+        loop {
+            let now = if crate::signs::MEDIA.load(Ordering::SeqCst) { (rtbcore::privacy::in_use(rtbcore::privacy::MIC), rtbcore::privacy::in_use(rtbcore::privacy::CAM)) } else { (vec![], vec![]) };
+            if now != last {
+                last = now.clone();
+                tell_signs(|x| x.inuse = Some(now));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    });
+}
+
 /// Read the USB drives on a worker.
 fn read_usb() {
     std::thread::spawn(|| {
@@ -4177,9 +4193,10 @@ impl App {
                 rebuild = true;
                 restrip = true;
             }
-            45..=48 | 70..=75 => {
+            45..=48 | 70..=76 => {
                 c.more.set(o, v);
                 crate::signs::COUNT.store(c.more.sign_notifs, Ordering::SeqCst);
+                crate::signs::MEDIA.store(c.more.sign_media, Ordering::SeqCst);
                 if o == 70 && c.more.sign_notifs {
                     // turned on: Windows may have to be asked for the right to count (it decides)
                     std::thread::spawn(|| {
@@ -5573,6 +5590,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             if let Some(v) = n.unread {
                 a.m.status.unread = v;
+            }
+            if let Some((mic, cam)) = n.inuse {
+                a.m.mic = mic;
+                a.m.cam = cam;
             }
             for i in 0..a.bars.len() {
                 a.paint_bar(i);
@@ -7120,9 +7141,11 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
     }
     // the small signs: the drives there are now, and the print queues whenever they change
     crate::signs::COUNT.store(with_app(|a| a.m.cfg.more.sign_notifs).unwrap_or(false), Ordering::SeqCst);
+    crate::signs::MEDIA.store(with_app(|a| a.m.cfg.more.sign_media).unwrap_or(true), Ordering::SeqCst);
     if !standalone {
         read_usb();
         rtbcore::hwstatus::watch_printers(|v| tell_signs(|x| x.prints = Some(v)));
+        watch_mic_camera();
     }
     // live activities pipe (not for the Settings-only window: the bar it starts serves it)
     let pipe_stop = Arc::new(AtomicBool::new(false));

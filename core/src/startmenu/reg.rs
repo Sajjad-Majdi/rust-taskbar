@@ -27,6 +27,9 @@ impl Key {
         let mut k = HKEY::default();
         unsafe { RegOpenKeyExW(root, PCWSTR(p.as_ptr()), Some(0), access, &mut k) }.is_ok().then_some(Key(k))
     }
+    pub fn raw(&self) -> HKEY {
+        self.0
+    }
     pub fn sub(&self, path: &str) -> Option<Key> {
         Key::open(self.0, path)
     }

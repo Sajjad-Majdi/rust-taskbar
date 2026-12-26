@@ -21,11 +21,13 @@ pub struct BarMore {
     pub sign_print: bool,
     /// an app that asks for attention brings a hidden bar back for a moment
     pub call_shows: bool,
+    /// a sign while a program uses the microphone or the camera
+    pub sign_media: bool,
 }
 
 impl Default for BarMore {
     fn default() -> Self {
-        BarMore { clock_12h: false, clock_latin: false, clock_greg: false, clock_secs: false, sign_notifs: true, sign_dnd: true, sign_usb: true, sign_restart: true, sign_print: true, call_shows: true }
+        BarMore { clock_12h: false, clock_latin: false, clock_greg: false, clock_secs: false, sign_notifs: true, sign_dnd: true, sign_usb: true, sign_restart: true, sign_print: true, call_shows: true, sign_media: true }
     }
 }
 
@@ -44,6 +46,7 @@ impl BarMore {
             sign_restart: b("sign_restart", d.sign_restart),
             sign_print: b("sign_printer", d.sign_print),
             call_shows: b("attention_shows_bar", d.call_shows),
+            sign_media: b("sign_mic_camera", d.sign_media),
         }
     }
 
@@ -53,12 +56,12 @@ impl BarMore {
             json!({
                 "clock_12h": self.clock_12h, "clock_latin": self.clock_latin, "clock_gregorian": self.clock_greg, "clock_seconds": self.clock_secs,
                 "sign_notifications": self.sign_notifs, "sign_do_not_disturb": self.sign_dnd, "sign_usb": self.sign_usb,
-                "sign_restart": self.sign_restart, "sign_printer": self.sign_print, "attention_shows_bar": self.call_shows,
+                "sign_restart": self.sign_restart, "sign_printer": self.sign_print, "attention_shows_bar": self.call_shows, "sign_mic_camera": self.sign_media,
             })
         })
     }
 
-    /// A click in Settings: option `o` (45 to 48, 70 to 75) set to `v`. False: not one of these.
+    /// A click in Settings: option `o` (45 to 48, 70 to 76) set to `v`. False: not one of these.
     pub fn set(&mut self, o: u8, v: u8) -> bool {
         match o {
             45 => self.clock_12h = v == 1,
@@ -71,6 +74,7 @@ impl BarMore {
             73 => self.sign_print = !self.sign_print,
             74 => self.sign_dnd = !self.sign_dnd,
             75 => self.call_shows = !self.call_shows,
+            76 => self.sign_media = !self.sign_media,
             _ => return false,
         }
         true

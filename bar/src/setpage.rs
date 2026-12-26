@@ -142,6 +142,7 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
                 Row::Switch(0xE88E, "USB drives", c.more.sign_usb, Hit::SetOpt(71, 0), "sg71"),
                 Row::Switch(0xE749, "Printer at work", c.more.sign_print, Hit::SetOpt(73, 0), "sg73"),
                 Row::Switch(0xE777, "Restart for updates", c.more.sign_restart, Hit::SetOpt(72, 0), "sg72"),
+                Row::Switch(0xE720, "Microphone and camera in use", c.more.sign_media, Hit::SetOpt(76, 0), "sg76"),
             ],
         }, Group {
             name: Some("Meter"),

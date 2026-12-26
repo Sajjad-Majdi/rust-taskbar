@@ -21,6 +21,7 @@ pub mod meter;
 pub mod monitors;
 pub mod notifs;
 pub mod onoff;
+pub mod privacy;
 pub mod progress;
 pub mod quick;
 pub mod rasvpn;

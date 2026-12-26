@@ -1374,6 +1374,9 @@ pub struct Model {
     /// USB drives plugged in, printers with a job, a few words at the tray's place (signs.rs)
     pub usb: Vec<rtbcore::hwstatus::UsbDevice>,
     pub prints: Vec<rtbcore::hwstatus::PrintQueue>,
+    /// the programs that use the microphone, and the camera, now (their sign)
+    pub mic: Vec<String>,
+    pub cam: Vec<String>,
     pub sign_say: Option<String>,
     /// windows that ask for attention, and since when
     pub calls: HashMap<isize, std::time::Instant>,
@@ -1443,6 +1446,8 @@ impl Model {
             dnd_hover_preview: None,
             usb: vec![],
             prints: vec![],
+            mic: vec![],
+            cam: vec![],
             sign_say: None,
             calls: HashMap::new(),
             run_order: vec![],

@@ -10,6 +10,9 @@ use std::sync::Mutex;
 pub const USB: u8 = 0;
 pub const RESTART: u8 = 1;
 pub const PRINT: u8 = 2;
+/// a program uses the microphone, or the camera (Smooth's indicator)
+pub const MIC: u8 = 3;
+pub const CAM: u8 = 4;
 /// one sign's cell, like a tray icon's
 pub const CELL: f32 = 26.0;
 /// Segoe Fluent: ringer
@@ -23,9 +26,14 @@ pub struct News {
     pub unread: Option<Option<u32>>,
     /// something to say at the tray's place for a few seconds (a drive that is safe to remove, or in use)
     pub say: Option<String>,
+    /// the programs that use the microphone, and the camera, now
+    pub inuse: Option<(Vec<String>, Vec<String>)>,
 }
 
-pub static NEWS: Mutex<News> = Mutex::new(News { usb: None, prints: None, unread: None, say: None });
+pub static NEWS: Mutex<News> = Mutex::new(News { usb: None, prints: None, unread: None, say: None, inuse: None });
+
+/// Is the microphone and camera sign wanted? Its worker reads the registry only then.
+pub static MEDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Is the number of unread notifications wanted (its mark is on)? The status reader asks only then.
 pub static COUNT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -42,6 +50,13 @@ pub fn shown(m: &Model) -> Vec<u8> {
     }
     if c.sign_restart && m.status.restart_due {
         v.push(RESTART);
+    }
+    // the camera and the microphone stand first: they say something about right now
+    if c.sign_media && !m.cam.is_empty() {
+        v.insert(0, CAM);
+    }
+    if c.sign_media && !m.mic.is_empty() {
+        v.insert(0, MIC);
     }
     v
 }
@@ -70,9 +85,16 @@ pub fn draw(cv: &Canvas, t: &Theme, m: &mut Model, k: u8, r: R, s: f32) {
         USB => (0xE88E, t.text),
         PRINT if m.prints.iter().any(|p| p.stuck) => (0xE749, t.warn),
         PRINT => (0xE749, t.text),
+        // orange for the microphone, green for the camera, as phones show them; a small dot says "live"
+        MIC => (0xE720, t.warn),
+        CAM => (0xE714, t.ok),
         _ => (0xE777, t.warn),
     };
     cv.glyph_px(gl, r, 16.0 * s, c.a(c.3 * a));
+    if k == MIC || k == CAM {
+        let d = (4.0 * s).round();
+        cv.fill_round(R::new((r.r() - d - 2.0 * s).round(), (r.y + 3.0 * s).round(), d, d), d / 2.0, c.a(c.3 * a));
+    }
 }
 
 /// The unread number: a round accent mark, as tall as the clock's first line.
@@ -94,7 +116,7 @@ pub fn count(cv: &Canvas, t: &Theme, text: &str, x: f32, y: f32, a: f32, s: f32)
 /// A sign no longer shown forgets its motion, so the next time it fades in again.
 pub fn forget_gone(m: &mut Model) {
     let on = shown(m);
-    for k in [USB, RESTART, PRINT] {
+    for k in [USB, RESTART, PRINT, MIC, CAM] {
         if !on.contains(&k) {
             m.fxb.forget(&format!("sign:{}:{k}", m.bar_i));
         }
@@ -120,6 +142,8 @@ pub fn tip(m: &Model, k: u8) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
+        MIC => format!("Microphone in use\n{}", m.mic.join(", ")),
+        CAM => format!("Camera in use\n{}", m.cam.join(", ")),
         _ => "Restart to finish updates".into(),
     }
 }
