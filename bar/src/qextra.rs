@@ -44,7 +44,7 @@ pub fn power_mode_height(m: &Model, s: f32) -> f32 {
     if m.status.quick.power_mode.is_some() { (POWER_ROW_H + 6.0) * s } else { 0.0 }
 }
 
-/// Draw the 3-way Power Mode segmented selector (`Efficiency` / `Balanced` / `Performance`) with gliding accent pill.
+/// Draw the 3-way Power Mode segmented selector (`Efficiency`/`Balanced`/`Performance`, or ASUS `Silent`/`Performance`/`Turbo`) with gliding accent pill.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_power_mode_row(cv: &Canvas, t: &Theme, m: &mut Model, ix: f32, iw: f32, y: f32, hits: &mut Vec<(R, Hit)>, s: f32) -> f32 {
     let Some(cur) = m.status.quick.power_mode else { return y };
@@ -58,7 +58,7 @@ pub fn draw_power_mode_row(cv: &Canvas, t: &Theme, m: &mut Model, ix: f32, iw: f
     let glide = m.fx.get("qpm_sel", chosen as f32, 0.16);
     let pill = R::new(r.x + pad + glide * sw, r.y + pad, sw, sh);
     cv.fill_round(pill, 7.0 * s, t.accent);
-    let labels = ["Efficiency", "Balanced", "Performance"];
+    let labels = if m.status.quick.power_asus { ["Silent", "Performance", "Turbo"] } else { ["Efficiency", "Balanced", "Performance"] };
     for (i, label) in labels.iter().enumerate() {
         let cr = R::new(r.x + pad + i as f32 * sw, r.y + pad, sw, sh);
         let hh = Hit::QPowerMode(i as u8);

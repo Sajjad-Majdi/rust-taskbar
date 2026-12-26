@@ -51,6 +51,7 @@ pub(super) fn start(dev: &'static Dev, m: &Model, dry: bool) {
         SERVICE.with(|x| *x.borrow_mut() = Some(s));
     }
     make(dev, look(m));
+    menu::set_bar_pins(m.cfg.pins.clone());
 }
 
 fn make(dev: &'static Dev, l: Look) {
@@ -77,6 +78,7 @@ pub(super) fn remake(dev: &'static Dev, m: &Model) {
     }
     menu::destroy();
     make(dev, look(m));
+    menu::set_bar_pins(m.cfg.pins.clone());
     if let Some(d) = LAST.with(|x| x.borrow().clone()) {
         menu::news(News::Data(d));
     }
@@ -163,6 +165,26 @@ pub(super) fn said() {
                     a.open_panel(PanelKind::Calendar, i)
                 });
             }
+            Msg::Tell(Tell::PinBar(id, pin)) => {
+                let updated = with_app(|a| {
+                    if pin {
+                        if !a.m.cfg.pins.iter().any(|p| p == &id) {
+                            a.m.cfg.pins.push(id);
+                            a.m.cfg.pins_set = true;
+                            a.m.cfg.save();
+                        }
+                    } else if a.m.cfg.pins.iter().any(|p| p == &id) {
+                        a.m.cfg.pins.retain(|p| p != &id);
+                        a.m.cfg.pins_set = true;
+                        a.m.cfg.save();
+                    }
+                    a.paint_all();
+                    a.m.cfg.pins.clone()
+                });
+                if let Some(pins) = updated {
+                    menu::set_bar_pins(pins);
+                }
+            }
         }
     }
 }
@@ -191,6 +213,7 @@ impl App {
         let Some(place) = self.menu_place(i) else { return };
         self.unfocus_bar();
         self.menu_on = Some(i);
+        menu::set_bar_pins(self.m.cfg.pins.clone());
         // the island comes out first: the menu grows out of its button
         self.reveal(i, APPS);
         if search { menu::open_search(place, key) } else { menu::open(place, key) }

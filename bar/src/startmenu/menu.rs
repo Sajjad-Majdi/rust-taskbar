@@ -5,7 +5,7 @@ use super::look::{Sz, Ton};
 use super::pages::*;
 use super::parts::*;
 use super::popup::*;
-use super::respage::{self, ResFace, ResView, file_pict};
+use super::respage::{self, HeroAction, ResFace, ResView, file_pict};
 use super::scene::*;
 use rtbcore::startmenu::favs;
 use rtbcore::startmenu::find::find;
@@ -30,6 +30,42 @@ pub enum View {
     Rec,
     Set,
     Res,
+}
+
+#[derive(Clone, Copy)]
+enum AppSource<'a> {
+    Tile,
+    Group(u32, bool),
+    Category,
+    Recent(&'a str),
+    Search,
+}
+
+fn app_lines(id: &str, source: AppSource, start: bool, bar: bool, path: &str) -> Vec<Option<Line>> {
+    let mut v = vec![line("Open", "open", Do::Launch(id.into()))];
+    if !matches!(source, AppSource::Search) {
+        v.push(line("Run as administrator", "shield", Do::Admin(id.into())));
+        v.push(line("Open file location", "folder", Do::Folder(id.into())));
+    }
+    v.push(None);
+    v.push(if start { line("Unpin from Start", "unpin", Do::RemoveApp(id.into())) } else { line("Pin to Start", "pin", Do::AddFav(id.into())) });
+    v.push(if bar { line("Unpin from taskbar", "unpin", Do::PinBar(id.into(), false)) } else { line("Pin to taskbar", "pin", Do::PinBar(id.into(), true)) });
+    if !path.is_empty() {
+        v.push(line("Copy path", "copy", Do::CopyPath(path.into())));
+    }
+    match source {
+        AppSource::Group(g, resize) => {
+            v.push(line("Take out of the group", "ungroup", Do::TakeOut(id.into())));
+            if resize {
+                v.push(line("Group size", "z4", Do::Sizes(g)));
+            }
+        }
+        AppSource::Category => v.push(line("Move to category", "grid", Do::Cats(id.into()))),
+        AppSource::Recent(r) => v.push(line("Remove from this list", "x", Do::DropRecent(r.into()))),
+        _ => {}
+    }
+    v.extend([None, line("Uninstall", "trash", Do::Uninstall(id.into()))]);
+    v
 }
 
 /// Where the bar is.
@@ -136,7 +172,7 @@ pub enum Hold {
     /// text of the search field (false) or of the name (true)
     Text(bool),
     /// pressed, not yet moved
-    Press { key: Key, x: f32, y: f32 },
+    Press { key: Key, x: f32, y: f32, hero: Option<HeroAction> },
     /// the line between Recent and the favourites: where it was taken, and how wide Recent was
     Line { x: f32, rw: f32, was: f32 },
     /// an edge or a corner of a group, pressed or pulled (`on`): where it was taken, the cells of the block then, how
@@ -259,6 +295,8 @@ pub struct Menu {
     pub turned: Instant,
     /// the wheel over a slider, not yet a whole notch
     pub notch: f32,
+    /// app IDs currently pinned on the taskbar dock (synced from the bar)
+    pub bar_pins: Vec<String>,
     /// the chosen icon size, its row on the settings page, and which saying of it is up
     icon: u32,
     size_set: Set,
@@ -371,6 +409,7 @@ impl Menu {
             opened_at: Instant::now(),
             turned: Instant::now(),
             notch: 0.0,
+            bar_pins: vec![],
             icon: ICON,
             size_set: Set { id: SIZE, name: "Icon size", words: "start menu zoom اندازه آیکون", ctl: Ctl::Slider(size_at(ICON)) },
             size_said: 0,
@@ -379,6 +418,12 @@ impl Menu {
         m.s.home.p.show(&m.cx, true);
         m.low();
         Ok(m)
+    }
+    pub fn set_bar_pins(&mut self, pins: Vec<String>) {
+        self.bar_pins = pins;
+    }
+    pub fn is_bar_pinned(&self, id: &str) -> bool {
+        self.bar_pins.iter().any(|p| p == id)
     }
 
     /// Everything again: another scale, another size, a new graphics device, the blur switched on or off.
@@ -1460,7 +1505,33 @@ impl Menu {
     }
     /// What is at a point of the panel.
     pub fn hit(&self, x: f32, y: f32) -> Option<It> {
-        self.items().into_iter().rev().find(|i| i.r.has(x, y) && i.list.is_none_or(|l| self.window(l).has(x, y)))
+        // items() uses the scroll destination for keyboard navigation. The pointer follows the visible rows.
+        let scroll = &self.s.res.list.y;
+        let dy = if self.view == View::Res { scroll.to - scroll.now() } else { 0.0 };
+        self.items().into_iter().rev().find_map(|mut i| {
+            if i.list == Some(List::Res) {
+                i.r.y += dy;
+            }
+            (i.r.has(x, y) && i.list.is_none_or(|l| self.window(l).has(x, y))).then_some(i)
+        })
+    }
+    pub fn hero_at(&self, i: &It, x: f32, y: f32) -> Option<HeroAction> {
+        let Key::Res(key) = &i.key else { return None };
+        let row = self.s.res.rows.first().filter(|r| r.key == *key)?;
+        row.hero_at(x - i.r.x, y - i.r.y)
+    }
+    pub fn hero_hover(&mut self, action: Option<HeroAction>) {
+        if let Some(row) = self.s.res.rows.first_mut() {
+            row.hero_hover(&self.cx, action);
+        }
+    }
+    pub fn use_hero(&mut self, k: &Key, action: HeroAction) {
+        if let Some(Row::App { id, .. }) = self.res_row(k) {
+            match action {
+                HeroAction::Admin => self.leave(Act::LaunchAdmin(id)),
+                HeroAction::Folder => self.leave(Act::AppFolder(id)),
+            }
+        }
     }
 
     // ---- the light
@@ -1711,7 +1782,11 @@ impl Menu {
                 s.set.press(&cx, id, on);
             }
             Key::Res(r) => {
-                s.res.rows.iter_mut().filter(|x| x.key == *r).for_each(|r| r.press(&cx, on));
+                let action = match &self.hold {
+                    Some(Hold::Press { hero, .. }) => *hero,
+                    _ => None,
+                };
+                s.res.rows.iter_mut().filter(|x| x.key == *r).for_each(|r| r.press(&cx, on, action));
                 s.res.files.iter_mut().filter(|x| x.key == *r).for_each(|r| r.press(&cx, on));
             }
             Key::Web => s.res.chips.web.press(&cx, on),
@@ -2668,25 +2743,9 @@ impl Menu {
             self.region();
         }
     }
-    fn app_menu(&self, id: &str, group: Option<u32>, rec: Option<&str>, cat: bool) -> Vec<Option<Line>> {
-        let s = |x: &str| x.to_string();
-        let mut v = vec![line("Open", "open", Do::Launch(s(id))), line("Run as administrator", "shield", Do::Admin(s(id))), line("Open file location", "folder", Do::Folder(s(id))), None];
-        if group.is_some() {
-            v.push(line("Take out of the group", "ungroup", Do::TakeOut(s(id))));
-        }
-        v.push(if favs::has(&self.favs, id) { line("Remove from favourites", "starx", Do::RemoveApp(s(id))) } else { line("Add to favourites", "star", Do::AddFav(s(id))) });
-        if let Some(g) = group.filter(|_| self.view == View::Home && self.group.is_none()) {
-            v.push(line("Group size", "z4", Do::Sizes(g)));
-        }
-        if cat {
-            v.push(line("Move to category", "grid", Do::Cats(s(id))));
-        }
-        if let Some(r) = rec {
-            v.push(line("Remove from this list", "x", Do::DropRecent(s(r))));
-        }
-        v.push(None);
-        v.push(line("Uninstall", "trash", Do::Uninstall(s(id))));
-        v
+    fn app_menu(&self, id: &str, source: AppSource) -> Vec<Option<Line>> {
+        let path = self.data.apps.iter().find(|a| a.app.id == id).map_or("", |a| a.app.path.as_str());
+        app_lines(id, source, favs::has(&self.favs, id), self.is_bar_pinned(id), path)
     }
     fn size_menu(&self, g: u32) -> Vec<Option<Line>> {
         let Some(now) = self.span_of(g) else { return vec![] };
@@ -2729,21 +2788,21 @@ impl Menu {
             Key::Tile(t) if t == "+" => return None,
             Key::Tile(t) => match t.split_at(2) {
                 ("g:", g) => self.group_menu(g.parse().ok()?),
-                (_, id) => self.app_menu(id, None, None, false),
+                (_, id) => self.app_menu(id, AppSource::Tile),
             },
             Key::Name(g) => self.group_menu(*g),
             Key::Place(g, p) if p == MORE || p == ADD => self.group_menu(*g),
-            Key::Place(g, id) => self.app_menu(id, Some(*g), None, false),
-            Key::Inside(id) => self.app_menu(id, self.group, None, false),
+            Key::Place(g, id) => self.app_menu(id, AppSource::Group(*g, self.view == View::Home && self.group.is_none())),
+            Key::Inside(id) => self.app_menu(id, AppSource::Group(self.group?, false)),
             Key::CPlace(_, p) if p == MORE => return None,
-            Key::CPlace(_, id) | Key::Det(id) => self.app_menu(id, None, None, true),
-            Key::App(id) => self.app_menu(id, None, None, false),
+            Key::CPlace(_, id) | Key::Det(id) => self.app_menu(id, AppSource::Category),
+            Key::App(id) => self.app_menu(id, AppSource::Tile),
             Key::Rec(r) | Key::RecAll(r) => match &self.recent.iter().find(|x| x.key == *r)?.r.kind {
-                RecentKind::App(id) => self.app_menu(id, None, Some(r), false),
+                RecentKind::App(id) => self.app_menu(id, AppSource::Recent(r)),
                 RecentKind::File { path, .. } => file(path, Some(r)),
             },
             Key::Res(_) => match &self.res_row(k)? {
-                Row::App { id, .. } => self.app_menu(id, None, None, false),
+                Row::App { id, .. } => self.app_menu(id, AppSource::Search),
                 Row::File { hit, .. } if hit.folder => vec![line("Open", "open", Do::OpenFile(hit.path.clone(), String::new())), line("Show in folder", "folder", Do::ShowFile(hit.path.clone())), line("Copy path", "copy", Do::CopyPath(hit.path.clone()))],
                 Row::File { hit, .. } => file(&hit.path, None),
                 Row::Window { hwnd, .. } => vec![line("Switch to", "open", Do::Window(*hwnd)), line("Close window", "x", Do::CloseWindow(*hwnd))],
@@ -2817,6 +2876,16 @@ impl Menu {
             Do::AddFav(id) => {
                 let v = favs::add(&self.favs, &id, None);
                 self.change_favs(v, None);
+            }
+            Do::PinBar(id, pin) => {
+                if pin {
+                    if !self.is_bar_pinned(&id) {
+                        self.bar_pins.push(id.clone());
+                    }
+                } else {
+                    self.bar_pins.retain(|p| p != &id);
+                }
+                self.out.push(Out::Tell(Tell::PinBar(id, pin)));
             }
             Do::Sizes(g) => {
                 let m = self.size_menu(g);
@@ -2969,6 +3038,9 @@ impl Menu {
         // where the list is at this moment, not where it goes
         let d = self.list(l).0.y.to - self.list(l).0.y.now();
         let Some(i) = self.items().into_iter().rev().find(|i| i.list == Some(l) && i.r.has(x, y - d)) else { return };
+        if l == List::Res {
+            self.hero_hover(self.hero_at(&i, x, y - d));
+        }
         if self.cur.as_ref() != Some(&i.key) {
             self.set_cur(Some(i.key), By::Mouse);
         }
@@ -3034,5 +3106,117 @@ impl It {
     }
     pub fn stop(&self) -> u8 {
         self.tab
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_menus_keep_pin_states_and_source_actions_separate() {
+        let path = r"C:\Apps\app.exe";
+        let search = app_lines("app", AppSource::Search, true, false, path);
+        assert_eq!(search, [
+            line("Open", "open", Do::Launch("app".into())),
+            None,
+            line("Unpin from Start", "unpin", Do::RemoveApp("app".into())),
+            line("Pin to taskbar", "pin", Do::PinBar("app".into(), true)),
+            line("Copy path", "copy", Do::CopyPath(path.into())),
+            None,
+            line("Uninstall", "trash", Do::Uninstall("app".into())),
+        ]);
+        for (source, extra) in [
+            (AppSource::Tile, None),
+            (AppSource::Category, Some(Do::Cats("app".into()))),
+            (AppSource::Recent("r"), Some(Do::DropRecent("r".into()))),
+            (AppSource::Group(7, true), Some(Do::Sizes(7))),
+            (AppSource::Group(7, false), Some(Do::TakeOut("app".into()))),
+        ] {
+            let lines: Vec<_> = app_lines("app", source, false, true, "").into_iter().flatten().map(|l| l.act).collect();
+            assert!(lines.contains(&Do::Admin("app".into())) && lines.contains(&Do::Folder("app".into())));
+            assert!(lines.contains(&Do::AddFav("app".into())) && lines.contains(&Do::PinBar("app".into(), false)));
+            assert!(!lines.iter().any(|l| matches!(l, Do::CopyPath(_))));
+            assert!(extra.is_none_or(|a| lines.contains(&a)));
+        }
+    }
+
+    // A real compositor on a never-shown window. Inspect the outgoing actions without executing them.
+    #[test]
+    fn best_match_buttons_and_keyboard_share_one_search_result() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::{Interface, w};
+
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let dev = Box::leak(Box::new(Dev::new().unwrap()));
+        let comp = crate::gfx::compositor().unwrap().cast::<ICompositorDesktopInterop>().unwrap();
+        for (dark, scale) in [(false, 1.0), (true, 1.5)] {
+            let wnd = unsafe { CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap() };
+            let target = unsafe { comp.CreateDesktopWindowTarget(wnd, true).unwrap() };
+            let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+            let place = Place { mon, work: mon, scale, start: RECT::default() };
+            let look = Look { dark, accent: 0x387BDF, blur: false, motion: false };
+            let mut m = Menu::new(dev, look, place, target, wnd, Arc::new(|_, _| None), || {}, None).unwrap();
+            m.open = true;
+            m.view = View::Res;
+            m.head = ["app", "second"].map(|id| m.face(&Row::App { id: id.into(), marks: vec![] }, false, 0, 0)).into();
+            m.head[0].words = "Very long name ".repeat(15);
+            m.s.res.fill(&m.cx, &ResView { head: &m.head, top: true, files: 0, words: "", tail: &[], none: None }).unwrap();
+            let first = Key::Res("a:app".into());
+            let row = m.item(&first).unwrap();
+            assert!(m.s.res.rows[0].cut());
+            let y = row.r.cy();
+            let point = |a| {
+                let xs: Vec<_> = (0..row.r.w as i32).map(|x| row.r.x + x as f32).filter(|&x| m.hero_at(&row, x, y) == Some(a)).collect();
+                assert!(xs.len() as f32 > 100.0 * scale);
+                xs[xs.len() / 2]
+            };
+            let (admin, folder) = (point(HeroAction::Admin), point(HeroAction::Folder));
+            assert!(admin > row.r.cx() && admin < folder);
+            assert_eq!(m.hero_at(&row, admin, row.r.y), None);
+            assert_eq!(m.s.res.rows[1].hero_at(admin - row.r.x, m.s.res.rows[1].h / 2.0), None);
+            // Reusing the same app row in the Apps filter removes both buttons. Returning restores them.
+            for top in [false, true] {
+                m.s.res.fill(&m.cx, &ResView { head: &m.head, top, files: 0, words: "", tail: &[], none: None }).unwrap();
+                let current = m.item(&first).unwrap();
+                assert_eq!(m.hero_at(&current, admin, current.r.cy()), top.then_some(HeroAction::Admin));
+            }
+            for pin in [true, false] {
+                m.right_up(admin, y, false);
+                assert!(m.pop.open);
+                assert!(!m.pop.lines.iter().any(|l| matches!(l.act, Do::Admin(_) | Do::Folder(_))));
+                let i = m.pop.lines.iter().position(|l| l.act == Do::PinBar("app".into(), pin)).unwrap();
+                m.run_line(i);
+                assert_eq!(m.is_bar_pinned("app"), pin);
+                assert!(matches!(m.out.last(), Some(Out::Tell(Tell::PinBar(id, p))) if id == "app" && *p == pin));
+            }
+            m.mouse_down(admin, y, 1, false);
+            m.mouse_up(folder, y);
+            assert!(!m.out.iter().any(|o| matches!(o, Out::Act(_))));
+            for (x, expected) in [(admin, Act::LaunchAdmin("app".into())), (folder, Act::AppFolder("app".into())), (row.r.cx(), Act::Launch("app".into()))] {
+                m.open = true;
+                m.out.clear();
+                m.mouse_move(x, y);
+                m.mouse_down(x, y, 1, false);
+                assert_eq!(m.cur, Some(first.clone()));
+                m.mouse_up(x, y);
+                assert!(!m.open);
+                assert_eq!(m.out.iter().filter_map(|o| if let Out::Act(a) = o { Some(a) } else { None }).collect::<Vec<_>>(), [&expected]);
+            }
+            m.open = true;
+            m.out.clear();
+            m.choose_at(0);
+            for (key, i) in [(0x28, 1), (0x26, 0)] {
+                assert!(m.key(key, false, false, false));
+                assert_eq!(m.res_now(), Some(i));
+            }
+            assert!(m.key(0x0D, false, false, false));
+            assert!(m.out.iter().any(|o| matches!(o, Out::Act(Act::Launch(id)) if id == "app")));
+            drop(m);
+            unsafe { DestroyWindow(wnd).unwrap() };
+        }
     }
 }

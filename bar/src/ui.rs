@@ -155,9 +155,11 @@ pub enum Hit {
     /// switch active media player (-1 prev, +1 next)
     QMediaSwitch(i8),
     QSettings,
-    /// background: picture (0) or slideshow (1); a recent picture; pick a file or folder; next picture; fit
+    /// background: picture (0) or slideshow (1); a recent picture; a recent slideshow folder; slideshow interval (ms); pick a file or folder; next picture; fit
     QBgMode(u8),
     QBgThumb(usize),
+    QBgFolder(usize),
+    QBgInterval(u32),
     QBgPick,
     QBgNext,
     /// the background row of the quick panel: opens the Background page
@@ -2068,27 +2070,198 @@ fn draw_bg_row(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix:
 /// The fit choices in the page's order: (label, Windows' position code).
 const FIT_ORDER: [(&str, u8); 6] = [("Fill", 4), ("Fit", 3), ("Stretch", 2), ("Span", 5), ("Center", 0), ("Tile", 1)];
 
-/// The recent-pictures grid: up to six pictures, then Browse and the AI box, four to a row.
+const BG_INTERVALS: [(&str, u32); 6] = [
+    ("1m", 60_000), ("10m", 600_000), ("30m", 1_800_000),
+    ("1h", 3_600_000), ("6h", 21_600_000), ("1d", 86_400_000),
+];
+
+fn bg_interval_index(ms: u32) -> Option<usize> {
+    // Allow 5% drift without labelling a custom interval as a preset.
+    BG_INTERVALS.iter().position(|&(_, preset)| ms.abs_diff(preset) <= preset / 20)
+}
+
+const BG_MODE_H: f32 = 30.0;
+const BG_BODY_TOP: f32 = 3.0 + BG_MODE_H + 5.0;
+const BG_GAP: f32 = 6.0;
+const BG_EVERY_H: f32 = 28.0;
+const BG_FIT_H: f32 = 30.0;
+const BG_FIT_BLOCK: f32 = 20.0 + BG_FIT_H + 4.0;
+
+/// All recent pictures, then Browse and AI, four to a row.
 const BG_COLS: usize = 4;
 
-fn bg_cells(m: &Model) -> usize {
-    m.status.background.history.len().min(6) + 2
+fn bg_cells(pics: &[String]) -> usize {
+    pics.len() + 2
 }
 
 fn bg_thumb(iw: f32, s: f32) -> (f32, f32) {
-    let tw = ((iw - (BG_COLS as f32 - 1.0) * 8.0 * s) / BG_COLS as f32).floor();
+    let tw = (iw - (BG_COLS - 1) as f32 * BG_GAP * s) / BG_COLS as f32;
     (tw, (tw * 0.625).round())
+}
+
+/// The Slideshow body: a heading row (with Next and Browse), then the recent folders, or one card that asks for one.
+const SLIDE_HEAD: f32 = 30.0;
+const SLIDE_ROW: f32 = 34.0;
+const SLIDE_GAP: f32 = 4.0;
+const SLIDE_EMPTY: f32 = 60.0;
+/// Segoe Fluent Icons "FolderOpen"
+const GLYPH_FOLDER_OPEN: u32 = 0xE838;
+
+/// Snap only when painting so rounding errors do not accumulate across rows.
+fn bg_slide_card(i: usize, empty: bool, s: f32) -> (f32, f32) {
+    let h = if empty { SLIDE_EMPTY } else { SLIDE_ROW };
+    ((SLIDE_HEAD + i as f32 * (h + SLIDE_GAP)) * s, h * s)
+}
+
+fn bg_slide_h(n: usize, s: f32) -> f32 {
+    let (top, h) = bg_slide_card(n.saturating_sub(1), n == 0, s);
+    top + h
+}
+
+/// Height of the Picture body: the heading and the grid of recent pictures.
+fn bg_pics_h(pics: &[String], iw: f32, s: f32) -> f32 {
+    let rows = bg_cells(pics).div_ceil(BG_COLS) as f32;
+    22.0 * s + rows * bg_thumb(iw, s).1 + (rows - 1.0) * BG_GAP * s
 }
 
 /// Height of the Background page's body (`iw` in pixels).
 pub fn bg_page_h(m: &Model, iw: f32, s: f32) -> f32 {
-    let pick = if m.status.background.slideshow {
-        56.0 * s
+    let body = if m.bg_showing_slideshow() {
+        bg_slide_h(m.bg_display_folders().len(), s) + (BG_GAP + BG_EVERY_H) * s
     } else {
-        let rows = bg_cells(m).div_ceil(BG_COLS) as f32;
-        22.0 * s + rows * bg_thumb(iw, s).1 + (rows - 1.0) * 8.0 * s
+        bg_pics_h(&m.cfg.recent_wallpapers(&m.status.background), iw, s)
     };
-    pick + (4.0 + 32.0 + 12.0 + 12.0 + 22.0 + 34.0 + 8.0) * s
+    (BG_BODY_TOP + BG_GAP + BG_FIT_BLOCK) * s + body
+}
+
+/// A folder's name, and the ways to say where it lies from the longest to the shortest ("C:\Users\Me\Pictures",
+/// "C:\…\Me\Pictures", "C:\…\Pictures"); none for a drive's root.
+fn folder_parts(path: &str) -> (String, Vec<String>) {
+    let p = path.trim().trim_end_matches(['\\', '/']);
+    let (parent, name) = match p.rfind(['\\', '/']) {
+        Some(i) => (&p[..i], &p[i + 1..]),
+        None => ("", p),
+    };
+    let name = if name.is_empty() { path.trim().to_string() } else { name.to_string() };
+    let parts: Vec<&str> = parent.split(['\\', '/']).filter(|x| !x.is_empty()).collect();
+    let mut v = vec![];
+    if !parts.is_empty() {
+        v.push(if parts.len() == 1 && !parent.starts_with("\\\\") { format!("{}\\", parts[0]) } else { parent.to_string() });
+    }
+    for from in 2..parts.len() {
+        v.push(format!("{}\\\u{2026}\\{}", parts[0], parts[from..].join("\\")));
+    }
+    (name, v)
+}
+
+/// A small pill button of the Background page (glyph and word): its width for `label`.
+fn bg_pill_w(cv: &Canvas, label: &str, s: f32) -> f32 {
+    (10.0 * s + 12.0 * s + 6.0 * s + cv.measure(label, 11.5 * s, 600) + 12.0 * s).ceil()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bg_pill(cv: &Canvas, t: &Theme, m: &mut Model, r: R, glyph: u32, label: &str, hit: Hit, key: &str, hits: &mut Vec<(R, Hit)>, s: f32) {
+    let hk = m.fx.get(key, if m.hover == Some(hit) || m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.12);
+    let pk = m.fx.get(&format!("{key}:p"), if m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.08);
+    let rr = r.inset(1.0 * s * pk, 0.5 * s * pk);
+    let rad = rr.h / 2.0;
+    cv.fill_round(rr, rad, t.field);
+    if hk > 0.001 {
+        cv.fill_round(rr, rad, t.hover.a(t.hover.3 * hk));
+    }
+    cv.stroke_round(rr, rad, t.field_border.mix(t.accent, 0.35 * hk), 1.0);
+    let fg = t.text.mix(t.accent, 0.25 * hk);
+    cv.glyph(glyph, R::new(rr.x + 10.0 * s, rr.y, 12.0 * s, rr.h), 11.0 * s, fg);
+    cv.text(label, R::new(rr.x + 28.0 * s, rr.y, rr.w - 30.0 * s, rr.h), 11.5 * s, 600, Align::Left, fg);
+    hits.push((r, hit));
+}
+
+/// The Slideshow body from `y0`: "Recent folders" with Next (while a slideshow runs) and Browse, then up to three
+/// folders to use (the running one marked), or one card that opens Windows' folder picker when there is none yet.
+#[allow(clippy::too_many_arguments)]
+fn draw_slide_body(cv: &Canvas, t: &Theme, m: &mut Model, bg: &rtbcore::settings::Background, folders: &[String], ix: f32, iw: f32, y0: f32, hits: &mut Vec<(R, Hit)>, s: f32) {
+    // 1. the heading row: the buttons at its right end
+    let ph = (24.0 * s).round();
+    let py = (y0 + 1.0 * s).round();
+    let w = bg_pill_w(cv, "Browse", s);
+    let mut right = ix + iw - w;
+    bg_pill(cv, t, m, R::new(right, py, w, ph), GLYPH_FOLDER_OPEN, "Browse", Hit::QBgPick, "bgpick", hits, s);
+    if bg.slideshow {
+        let w = bg_pill_w(cv, "Next", s);
+        right -= w + 6.0 * s;
+        bg_pill(cv, t, m, R::new(right, py, w, ph), g::NEXT, "Next", Hit::QBgNext, "bgnext", hits, s);
+    }
+    bg_head(cv, t, "Recent folders", ix, py + (ph - 20.0 * s) / 2.0, right - ix - 8.0 * s, s);
+    let card = |i| {
+        let (top, h) = bg_slide_card(i, folders.is_empty(), s);
+        R::new(ix, y0 + top, iw, h).snap()
+    };
+    // 2. nothing used yet: one card asks for a folder
+    if folders.is_empty() {
+        let r = card(0);
+        let hit = Hit::QBgPick;
+        let hk = m.fx.get("bgempty", if m.hover == Some(hit) || m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.12);
+        let pk = m.fx.get("bgempty:p", if m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.08);
+        let rr = r.inset(1.5 * s * pk, 1.0 * s * pk);
+        cv.fill_round(rr, 14.0 * s, t.tile);
+        cv.fill_round(rr, 14.0 * s, t.accent_soft.a(t.accent_soft.3 * (0.45 + 0.55 * hk)));
+        cv.stroke_round(rr, 14.0 * s, t.tile_border.mix(t.accent, 0.3 + 0.4 * hk), 1.0);
+        let b = R::new(rr.x + 14.0 * s, rr.cy() - 20.0 * s, 40.0 * s, 40.0 * s).snap();
+        cv.fill_round(b, 12.0 * s, t.accent);
+        cv.glyph(GLYPH_FOLDER_OPEN, b, 16.0 * s * (1.0 + 0.06 * hk), t.on_accent);
+        let tx = b.r() + 12.0 * s;
+        let tw = rr.r() - tx - 30.0 * s;
+        cv.text("Choose a slideshow folder", R::new(tx, rr.y, tw, rr.h), 13.0 * s, 600, Align::Left, t.text);
+        cv.glyph(g::CHEVRON_RIGHT, R::new(rr.r() - 28.0 * s + 2.0 * s * hk, rr.y, 20.0 * s, rr.h), 10.0 * s, t.text2.mix(t.accent, hk));
+        hits.push((r, hit));
+        return;
+    }
+    // 3. the folders: the running one tinted with the accent and marked Active
+    for (i, f) in folders.iter().enumerate() {
+        let r = card(i);
+        let hit = Hit::QBgFolder(i);
+        let active = bg.slideshow && f.eq_ignore_ascii_case(&bg.folder);
+        let hk = m.fx.get(&format!("bgf:{i}"), if m.hover == Some(hit) || m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.12);
+        let pk = m.fx.get(&format!("bgf:{i}:p"), if m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.08);
+        let ak = m.fx.get(&format!("bgf:{i}:a"), if active { 1.0 } else { 0.0 }, 0.2);
+        let rr = r.inset(1.5 * s * pk, 1.0 * s * pk);
+        let rad = 9.0 * s;
+        cv.fill_round(rr, rad, t.tile);
+        cv.fill_round(rr, rad, t.accent_soft.a(t.accent_soft.3 * ak));
+        if hk > 0.001 {
+            cv.fill_round(rr, rad, t.hover.a(t.hover.3 * hk));
+        }
+        cv.stroke_round(rr, rad, t.tile_border.mix(t.accent, ak), 1.0 + 0.5 * s * ak);
+
+        let b = R::new(rr.x + 6.0 * s, rr.cy() - 12.0 * s, 24.0 * s, 24.0 * s).snap();
+        cv.fill_round(b, 7.0 * s, t.field.mix(t.accent, ak));
+        cv.stroke_round(b, 7.0 * s, t.field_border.a(t.field_border.3 * (1.0 - ak)), 1.0);
+        cv.glyph(g::FOLDER, b, 12.0 * s, t.text.mix(t.accent, 0.6 * hk).mix(t.on_accent, ak));
+
+        // Reserve the same space throughout the fade so names and paths stay put.
+        let aw = (cv.measure("Active", 10.5 * s, 600) + 26.0 * s).ceil();
+        let a = R::new(rr.r() - 7.0 * s - aw, rr.cy() - 9.0 * s, aw, 18.0 * s).snap();
+        if ak > 0.01 {
+            let fg = t.on_accent.a(t.on_accent.3 * ak);
+            cv.fill_round(a, a.h / 2.0, t.accent.a(t.accent.3 * ak));
+            cv.glyph(g::CHECK, R::new(a.x + 6.0 * s, a.y, 10.0 * s, a.h), 8.0 * s, fg);
+            cv.text("Active", R::new(a.x + 18.0 * s, a.y, aw - 19.0 * s, a.h), 10.5 * s, 600, Align::Left, fg);
+        }
+        let use_k = hk * (1.0 - 5.0 * ak).max(0.0);
+        if use_k > 0.01 {
+            let fg = t.accent.a(t.accent.3 * use_k);
+            cv.text("Use", R::new(a.x, a.y, aw - 14.0 * s, a.h), 11.5 * s, 600, Align::Right, fg);
+            cv.glyph(g::CHEVRON_RIGHT, R::new(a.r() - 12.0 * s, a.y, 12.0 * s, a.h), 8.0 * s, fg);
+        }
+        let tx = b.r() + 8.0 * s;
+        let tw = (a.x - 6.0 * s - tx).max(10.0 * s);
+        let (name, wheres) = folder_parts(f);
+        let sub_size = 10.5 * s;
+        let sub = wheres.iter().find(|w| cv.measure(w, sub_size, 400) <= tw).or(wheres.last()).map_or("Drive", String::as_str);
+        cv.text_mixed(&name, R::new(tx, rr.cy() - 15.0 * s, tw, 16.0 * s), 12.0 * s, 600, Align::Left, t.text);
+        cv.text_mixed(sub, R::new(tx, rr.cy() + s, tw, 14.0 * s), sub_size, 400, Align::Left, t.text3.mix(t.text2, ak));
+        hits.push((r, hit));
+    }
 }
 
 /// A small heading on the Background page.
@@ -2096,19 +2269,44 @@ fn bg_head(cv: &Canvas, t: &Theme, text: &str, ix: f32, y: f32, iw: f32, s: f32)
     cv.text(text, R::new(ix + 2.0 * s, y, iw, 20.0 * s), 12.0 * s, 600, Align::Left, t.text2);
 }
 
-/// The Background page: Picture or Slideshow, the recent pictures with Browse and a small AI box (or the slideshow's
-/// folder with Next), and how the picture fits. No big preview: the desktop itself shows the picture (Sajjad
-/// 2026-11-28).
+/// Every and Fit share a sliding selection, with separate animation keys.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_bg_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f32, iw: f32, y: &mut f32, hits: &mut Vec<(R, Hit)>, s: f32) {
+fn bg_segments(cv: &Canvas, t: &Theme, m: &mut Model, seg: R, key: &str, options: [(&str, Hit); 6], cur: Option<usize>, hits: &mut Vec<(R, Hit)>, s: f32) {
+    cv.fill_round(seg, 11.0 * s, t.tile);
+    cv.stroke_round(seg, 11.0 * s, t.tile_border, 1.0);
+    let inner = seg.inset(3.0 * s, 3.0 * s);
+    let cw = inner.w / options.len() as f32;
+    let cell = |k: f32| R::new(inner.x + k * cw, inner.y, cw, inner.h);
+    let mk = cur.map(|i| m.fx.get(key, i as f32, 0.22));
+    if let Some(k) = mk {
+        cv.fill_round(cell(k), 8.0 * s, t.accent);
+    }
+    for (k, (name, hit)) in options.into_iter().enumerate() {
+        let r = cell(k as f32);
+        let on = mk.is_some_and(|pos| (k as f32 - pos).abs() < 0.5);
+        let hot = !on && (m.hover == Some(hit) || m.pressed == Some(hit));
+        let hk = m.fx.get(&format!("{key}:h:{k}"), if hot { 1.0 } else { 0.0 }, 0.12);
+        if hk > 0.001 {
+            cv.fill_round(r, 8.0 * s, t.hover.a(t.hover.3 * hk));
+        }
+        cv.text(name, r, 11.5 * s, if on { 600 } else { 500 }, Align::Center, if on { t.on_accent } else { t.text });
+        hits.push((r, hit));
+    }
+}
+
+/// Picture or Slideshow, with Fit at the bottom of the viewport or below the last row.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bg_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, ix: f32, iw: f32, y: &mut f32, body_vis: f32, hits: &mut Vec<(R, Hit)>, s: f32) {
+    let page_top = *y;
     let bg = m.status.background.clone();
-    *y += 4.0 * s;
+    // the tab shown: the one chosen, until Windows itself has switched
+    let show_slide = m.bg_showing_slideshow();
     // 1. Picture or Slideshow: the mark slides between the halves
-    let seg = R::new(ix, *y, iw, (32.0 * s).round());
+    let seg = R::new(ix, page_top + 3.0 * s, iw, BG_MODE_H * s);
     cv.fill_round(seg, 12.0 * s, t.tile);
     cv.stroke_round(seg, 12.0 * s, t.tile_border, 1.0);
     let half = (seg.w - 6.0 * s) / 2.0;
-    let mk = m.fx.get("bgmode", if bg.slideshow { 1.0 } else { 0.0 }, 0.22);
+    let mk = m.fx.get("bgmode", if show_slide { 1.0 } else { 0.0 }, 0.22);
     cv.fill_round(R::new(seg.x + 3.0 * s + half * mk, seg.y + 3.0 * s, half, seg.h - 6.0 * s), 9.0 * s, t.accent);
     for (k, (name, gl)) in [("Picture", 0xEB9Fu32), ("Slideshow", 0xE786u32)].iter().enumerate() {
         let r = R::new(seg.x + 3.0 * s + k as f32 * half, seg.y + 3.0 * s, half, seg.h - 6.0 * s);
@@ -2124,52 +2322,30 @@ pub fn draw_bg_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache
         cv.text(name, R::new(lx + 22.0 * s, r.y, lw, r.h), 12.5 * s, 600, Align::Left, fg);
         hits.push((r, Hit::QBgMode(k as u8)));
     }
-    *y = seg.b() + 12.0 * s;
-    // 2. the recent pictures with Browse and the AI box, or the slideshow's folder with Next
-    if bg.slideshow {
-        let r = R::new(ix, *y, iw, (56.0 * s).round());
-        let folder = std::path::Path::new(&bg.folder).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        cv.fill_round(r, 12.0 * s, t.tile);
-        cv.stroke_round(r, 12.0 * s, t.tile_border, 1.0);
-        cv.glyph(g::FOLDER, R::new(r.x + 12.0 * s, r.y, 24.0 * s, r.h), 16.0 * s, t.accent);
-        cv.text_mixed(if folder.is_empty() { "No folder" } else { &folder }, R::new(r.x + 46.0 * s, r.y + 9.0 * s, r.w - 180.0 * s, 20.0 * s), 13.0 * s, 600, Align::Left, t.text);
-        cv.text("Slideshow folder", R::new(r.x + 46.0 * s, r.y + 29.0 * s, r.w - 180.0 * s, 17.0 * s), 11.5 * s, 400, Align::Left, t.text3);
-        // Next picture: a round button
-        let nb = R::new(r.r() - 130.0 * s, r.cy() - 15.0 * s, 30.0 * s, 30.0 * s).snap();
-        let nk = m.fx.get("bgnext", if m.hover == Some(Hit::QBgNext) || m.pressed == Some(Hit::QBgNext) { 1.0 } else { 0.0 }, 0.12);
-        cv.fill_round(nb, 15.0 * s, t.field);
-        if nk > 0.001 {
-            cv.fill_round(nb, 15.0 * s, t.hover.a(t.hover.3 * nk));
-        }
-        cv.stroke_round(nb, 15.0 * s, t.tile_border, 1.0);
-        cv.glyph(g::NEXT, nb, 11.0 * s, t.text);
-        hits.push((nb, Hit::QBgNext));
-        let cb = R::new(r.r() - 92.0 * s, r.cy() - 15.0 * s, 82.0 * s, 30.0 * s).snap();
-        let hk = m.fx.get("bgpick", if m.hover == Some(Hit::QBgPick) || m.pressed == Some(Hit::QBgPick) { 1.0 } else { 0.0 }, 0.12);
-        cv.fill_round(cb, 9.0 * s, t.field);
-        if hk > 0.001 {
-            cv.fill_round(cb, 9.0 * s, t.hover.a(t.hover.3 * hk));
-        }
-        cv.stroke_round(cb, 9.0 * s, t.tile_border, 1.0);
-        cv.text("Change", cb, 12.0 * s, 500, Align::Center, t.text);
-        hits.push((cb, Hit::QBgPick));
-        *y = r.b() + 12.0 * s;
+    *y = page_top + BG_BODY_TOP * s;
+    // 2. the recent pictures with Browse and the AI box, or the slideshow's recent folders
+    if show_slide {
+        let folders = m.bg_display_folders();
+        draw_slide_body(cv, t, m, &bg, &folders, ix, iw, *y, hits, s);
+        *y += bg_slide_h(folders.len(), s) + (BG_GAP + BG_EVERY_H) * s;
     } else {
+        let pics_list = m.cfg.recent_wallpapers(&bg);
         bg_head(cv, t, "Recent pictures", ix, *y, iw, s);
-        *y += 22.0 * s;
+        let grid_y = *y + 22.0 * s;
         let (tw, th) = bg_thumb(iw, s);
-        let n = bg_cells(m);
-        let pics = n - 2;
-        for i in 0..n {
-            let r = R::new(ix + (i % BG_COLS) as f32 * (tw + 8.0 * s), *y + (i / BG_COLS) as f32 * (th + 8.0 * s), tw, th).snap();
+        let pics = pics_list.len();
+        for i in 0..bg_cells(&pics_list) {
+            let r = R::new(ix + (i % BG_COLS) as f32 * (tw + BG_GAP * s), grid_y + (i / BG_COLS) as f32 * (th + BG_GAP * s), tw, th).snap();
             let hit = if i < pics { Hit::QBgThumb(i) } else if i == pics { Hit::QBgPick } else { Hit::QAiOpen };
             let hk = m.fx.get(&format!("bgt:{i}"), if m.hover == Some(hit) || m.pressed == Some(hit) { 1.0 } else { 0.0 }, 0.12);
-            if i < pics {
-                let p = &bg.history[i];
+            if let Some(p) = pics_list.get(i) {
                 let rr = r.inset(-1.5 * s * hk, -1.5 * s * hk);
                 wall_thumb(cv, t, m, icons, p, rr, 8.0 * s, s);
-                if p.eq_ignore_ascii_case(&bg.current) {
-                    cv.stroke_round(r.inset(-3.0 * s, -3.0 * s), 10.0 * s, t.accent, (2.0 * s).round());
+                // The current picture moves to the first cell. Follow the file, not its index.
+                let active = p.eq_ignore_ascii_case(&bg.current);
+                let ak = m.fx.get(&format!("bgpic:{p}"), if active { 1.0 } else { 0.0 }, 0.2);
+                if ak > 0.01 {
+                    cv.stroke_round(r.inset(-2.0 * s, -2.0 * s), 10.0 * s, t.accent.a(t.accent.3 * ak), (2.0 * s).round());
                 }
             } else if i == pics {
                 // Browse: Windows' picker
@@ -2185,34 +2361,24 @@ pub fn draw_bg_page(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache
             }
             hits.push((r, hit));
         }
-        let rows = n.div_ceil(BG_COLS) as f32;
-        *y += rows * th + (rows - 1.0) * 8.0 * s + 12.0 * s;
+        *y += bg_pics_h(&pics_list, iw, s);
     }
-    // 3. how the picture fits: one row of six, the mark slides to the one in use (the whole page fits without
-    // scrolling, Sajjad 2026-11-28)
-    bg_head(cv, t, "Fit", ix, *y, iw, s);
-    *y += 22.0 * s;
-    let seg = R::new(ix, *y, iw, (34.0 * s).round());
-    cv.fill_round(seg, 11.0 * s, t.tile);
-    cv.stroke_round(seg, 11.0 * s, t.tile_border, 1.0);
-    let cw = (seg.w - 6.0 * s) / FIT_ORDER.len() as f32;
-    let cur = FIT_ORDER.iter().position(|(_, c)| bg.position == *c as u32);
-    let mk = m.fx.get("bgfit", cur.unwrap_or(0) as f32, 0.22);
-    if cur.is_some() {
-        cv.fill_round(R::new(seg.x + 3.0 * s + cw * mk, seg.y + 3.0 * s, cw, seg.h - 6.0 * s), 8.0 * s, t.accent);
+
+    // Keep the selectors together. A fourth picture row pushes Fit down into the scroll area.
+    let fit_y = (page_top + body_vis - BG_FIT_BLOCK * s).max(*y + BG_GAP * s);
+    if show_slide {
+        let label_w = 50.0 * s;
+        let every = R::new(ix + label_w, fit_y - (BG_EVERY_H + BG_GAP) * s, iw - label_w, BG_EVERY_H * s);
+        bg_head(cv, t, "Every", ix, every.cy() - 10.0 * s, label_w, s);
+        let options = BG_INTERVALS.map(|(name, ms)| (name, Hit::QBgInterval(ms)));
+        bg_segments(cv, t, m, every, "bgint", options, bg_interval_index(bg.slideshow_tick_ms), hits, s);
     }
-    for (k, (name, code)) in FIT_ORDER.iter().enumerate() {
-        let r = R::new(seg.x + 3.0 * s + k as f32 * cw, seg.y + 3.0 * s, cw, seg.h - 6.0 * s);
-        let on = (k as f32 - mk).abs() < 0.5 && cur.is_some();
-        let hit = Hit::QBgFitTo(*code);
-        let hk = m.fx.get(&format!("bgfh:{code}"), if !on && (m.hover == Some(hit) || m.pressed == Some(hit)) { 1.0 } else { 0.0 }, 0.12);
-        if hk > 0.001 {
-            cv.fill_round(r, 8.0 * s, t.hover.a(t.hover.3 * hk));
-        }
-        cv.text(name, r, 11.5 * s, if on { 600 } else { 500 }, Align::Center, if on { t.on_accent } else { t.text });
-        hits.push((r, hit));
-    }
-    *y = seg.b() + 8.0 * s;
+    bg_head(cv, t, "Fit", ix, fit_y, iw, s);
+    let fit = R::new(ix, fit_y + 20.0 * s, iw, BG_FIT_H * s);
+    let cur = FIT_ORDER.iter().position(|&(_, code)| bg.position == code as u32);
+    let options = FIT_ORDER.map(|(name, code)| (name, Hit::QBgFitTo(code)));
+    bg_segments(cv, t, m, fit, "bgfit", options, cur, hits, s);
+    *y = fit_y + BG_FIT_BLOCK * s;
 }
 
 /// The small AI box next to Browse: the accent running into a neighbouring hue, a sparkle and "AI"; while a picture is
@@ -3154,6 +3320,150 @@ pub const THUMB_H: f32 = 132.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slideshow_intervals_match_presets_and_allow_small_drift() {
+        for (i, &(_, ms)) in BG_INTERVALS.iter().enumerate() {
+            assert_eq!(bg_interval_index(ms), Some(i));
+            assert_eq!(bg_interval_index(ms - 500), Some(i));
+            assert_eq!(bg_interval_index(ms + 500), Some(i));
+        }
+        assert_eq!(bg_interval_index(0), None);
+        assert_eq!(bg_interval_index(300_000), None);
+    }
+
+    fn background_hits(cv: &Canvas, t: &Theme, m: &mut Model, s: f32) -> Vec<(R, Hit)> {
+        let mut icons = IconCache(HashMap::new());
+        let iw = (QW - 28.0) * s;
+        let mut y = 10.0;
+        let mut hits = vec![];
+        let visible = 276.0 * s;
+        unsafe { cv.dc.BeginDraw() };
+        draw_bg_page(cv, t, m, &mut icons, 10.0, iw, &mut y, visible, &mut hits, s);
+        unsafe { cv.dc.EndDraw(None, None).unwrap() };
+        let bottom = 10.0 + visible.max(bg_page_h(m, iw, s));
+        assert_eq!(y, bottom);
+        let fit: Vec<_> = hits.iter().filter(|h| matches!(h.1, Hit::QBgFitTo(_))).collect();
+        assert_eq!(fit.len(), 6);
+        for (r, _) in fit {
+            assert_eq!(r.b(), bottom - 7.0 * s);
+        }
+        hits
+    }
+
+    #[test]
+    fn slideshow_fits_three_frozen_folders_and_every_preset() {
+        let dev = Dev::new().unwrap();
+        let cv = Canvas::new(&dev).unwrap();
+        let _target = Offscreen::new(&cv, 720, 900).unwrap();
+        let mut m = Model::new(Config::default());
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dirs = [dir.to_owned(), dir.join("src"), dir.join("src/startmenu"), dir.parent().unwrap().to_owned()];
+        m.bg_view = Some(true);
+        m.status.background.slideshow_tick_ms = 1_800_000;
+        for active in [false, true] {
+            let t = Theme::new(active, 0x387BDF, 50, 70);
+            m.status.background.slideshow = active;
+            for n in 0..=4 {
+                m.bg_folders = dirs[..n].iter().map(|p| p.display().to_string()).collect();
+                let count = n.min(3);
+                m.status.background.folder = m.bg_folders[..count].last().cloned().unwrap_or_default();
+                for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                    let full = bg_page_h(&m, (QW - 28.0) * s, s);
+                    assert!(full <= 274.0 * s);
+                    let controls = BG_BODY_TOP + BG_GAP + BG_EVERY_H + BG_GAP + BG_FIT_BLOCK;
+                    assert_eq!(full, bg_slide_h(count, s) + controls * s);
+                    let hits = background_hits(&cv, &t, &mut m, s);
+                    assert_eq!(hits.iter().any(|h| h.1 == Hit::QBgNext), active);
+                    assert_eq!(hits.iter().filter(|h| h.1 == Hit::QBgPick).count(), if n == 0 { 2 } else { 1 });
+                    let cards: Vec<_> = hits.iter().filter(|h| matches!(h.1, Hit::QBgFolder(_))).collect();
+                    assert_eq!(cards.len(), count);
+                    for (i, (r, hit)) in cards.iter().enumerate() {
+                        assert_eq!(*hit, Hit::QBgFolder(i));
+                        assert!(i == 0 || r.y > cards[i - 1].0.b());
+                        assert_eq!(m.fx.peek(&format!("bgf:{i}:a")), if active && i + 1 == count { 1.0 } else { 0.0 });
+                    }
+                    let last = hits.iter().rev().find(|h| matches!(h.1, Hit::QBgFolder(_) | Hit::QBgPick)).unwrap().0;
+                    let every: Vec<_> = hits.iter().filter_map(|&(r, hit)| match hit {
+                        Hit::QBgInterval(ms) => Some((r, ms)),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(every.iter().map(|h| h.1).collect::<Vec<_>>(), [60_000, 600_000, 1_800_000, 3_600_000, 21_600_000, 86_400_000]);
+                    assert_eq!(m.fx.peek("bgint"), 2.0);
+                    assert!(every.windows(2).all(|w| w[0].0.y == w[1].0.y && w[0].0.r() <= w[1].0.x + 0.001));
+                    let fit = hits.iter().find(|h| matches!(h.1, Hit::QBgFitTo(_))).unwrap().0;
+                    assert!(last.b() < every[0].0.y && every[0].0.b() < fit.y - 20.0 * s);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recent_pictures_fill_three_rows_then_scroll_with_browse_and_ai() {
+        let dev = Dev::new().unwrap();
+        let cv = Canvas::new(&dev).unwrap();
+        let _target = Offscreen::new(&cv, 720, 900).unwrap();
+        let t = Theme::new(false, 0x387BDF, 50, 70);
+        let mut m = Model::new(Config::default());
+        m.bg_view = Some(false);
+        // Existing files stand in for saved paths. The async thumbnail loader is off in this test.
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let files: Vec<_> = src.read_dir().unwrap().map(|p| p.unwrap().path()).filter(|p| p.is_file())
+            .take(14).map(|p| p.display().to_string()).collect();
+        for n in [0, 1, 6, 7, 10, 11, 14] {
+            m.cfg.wallpaper_history = files[..n].to_vec();
+            m.status.background.current = m.cfg.wallpaper_history.last().cloned().unwrap_or_default();
+            for s in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                let full = bg_page_h(&m, (QW - 28.0) * s, s);
+                assert_eq!(full > 276.0 * s, n > 10);
+                let hits = background_hits(&cv, &t, &mut m, s);
+                assert!(!hits.iter().any(|h| matches!(h.1, Hit::QBgInterval(_))));
+                for (i, path) in files[..n].iter().enumerate() {
+                    assert_eq!(m.fx.peek(&format!("bgpic:{path}")), if i + 1 == n { 1.0 } else { 0.0 });
+                }
+                let cells: Vec<_> = hits.iter().filter(|h| matches!(h.1, Hit::QBgThumb(_) | Hit::QBgPick | Hit::QAiOpen)).collect();
+                assert_eq!(cells.len(), n + 2);
+                for (i, (r, hit)) in cells.iter().enumerate() {
+                    assert_eq!(*hit, if i < n { Hit::QBgThumb(i) } else if i == n { Hit::QBgPick } else { Hit::QAiOpen });
+                    assert_eq!(r.y, cells[i / 4 * 4].0.y);
+                    assert!(i < 4 || r.y > cells[i - 4].0.b());
+                }
+                let fit = hits.iter().find(|h| matches!(h.1, Hit::QBgFitTo(_))).unwrap().0;
+                assert!(cells.last().unwrap().0.b() < fit.y - 20.0 * s);
+            }
+        }
+
+        // Exercise the panel's scroll clamp and hit clipping at the end of the fourth row.
+        m.qpage = QPage::Background;
+        m.qscroll = 1000.0;
+        let mut icons = IconCache(HashMap::new());
+        let panel = R::new(0.0, 0.0, QW, 276.0 + 110.0);
+        m.bg_folders = [src.clone(), src.join("startmenu"), src.parent().unwrap().to_owned()]
+            .map(|p| p.display().to_string()).to_vec();
+        for slide in [false, true] {
+            m.bg_view = Some(slide);
+            unsafe { cv.dc.BeginDraw() };
+            let page = crate::qpages::draw_qpage(&cv, &t, &mut m, &mut icons, panel, 1.0);
+            unsafe { cv.dc.EndDraw(None, None).unwrap() };
+            assert_eq!(m.qscroll, if slide { 0.0 } else { bg_page_h(&m, QW - 28.0, 1.0) - 276.0 });
+            assert_eq!(page.hits.iter().filter(|h| matches!(h.1, Hit::QBgFitTo(_)) && h.0.h == 24.0).count(), 6);
+            assert_eq!(page.hits.iter().any(|h| h.1 == Hit::QBgMode(1)), slide);
+        }
+    }
+
+    #[test]
+    fn a_folder_says_its_name_and_where_it_lies() {
+        let (n, w) = folder_parts(r"C:\Users\Me\Pictures\Walls");
+        assert_eq!(n, "Walls");
+        assert_eq!(w, [r"C:\Users\Me\Pictures", "C:\\\u{2026}\\Me\\Pictures", "C:\\\u{2026}\\Pictures"]);
+        let (n, w) = folder_parts(r"D:\Wallpapers\");
+        assert_eq!((n.as_str(), w), ("Wallpapers", vec![r"D:\".to_string()]));
+        let (n, w) = folder_parts(r"E:\");
+        assert_eq!((n.as_str(), w.len()), (r"E:", 0));
+        let (n, w) = folder_parts(r"\\nas\share\pics");
+        assert_eq!((n.as_str(), w), ("pics", vec![r"\\nas\share".to_string()]));
+    }
+
     #[test]
     fn unread_count_requires_a_numeric_telegram_title() {
         let mut w = rtbcore::winlist::WinInfo { exe: r"C:\Apps\Telegram.exe".into(), title: "Telegram (45670)".into(), ..Default::default() };

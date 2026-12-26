@@ -64,6 +64,8 @@ pub enum Tell {
     Window(isize),
     /// the calendar was asked for
     Calendar,
+    /// pin or unpin an app on the taskbar dock
+    PinBar(String, bool),
 }
 
 /// An app's icon through Windows' shell. The id may be a file.
@@ -154,4 +156,8 @@ pub fn news(n: News) {
 /// Where the app just opened stands in the bar (screen pixels); None: it has no place, the picture fades.
 pub fn fly_to(at: Option<RECT>) {
     win::with(|m| m.fly_to(at))
+}
+/// Sync the list of app IDs currently pinned on the taskbar dock so context menus know pin state.
+pub fn set_bar_pins(pins: Vec<String>) {
+    win::with(|m| m.set_bar_pins(pins))
 }

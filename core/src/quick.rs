@@ -31,15 +31,18 @@ pub struct Quick {
     pub airplane: Option<bool>,
     pub hotspot: Option<bool>,
     pub energy_saver: Option<bool>,
-    /// 0 best power efficiency, 1 balanced, 2 best performance
+    /// 0 best power efficiency (or ASUS Silent), 1 balanced (or ASUS Performance), 2 best performance (or ASUS Turbo)
     pub power_mode: Option<u8>,
+    /// true when ASUS ROG/TUF ATKACPI thermal policy + power plans are used (`Silent` / `Performance` / `Turbo`)
+    pub power_asus: bool,
     pub night_light: Option<bool>,
 }
 
 /// Read every state (fast; safe to call every few seconds on a worker).
 pub fn read() -> Quick {
     let _c = Com::init();
-    Quick { airplane: airplane_state(), hotspot: hotspot_state(), energy_saver: energy_saver_state(), power_mode: power_mode_state(), night_light: night_light_state() }
+    let (power_mode, power_asus) = power_mode_state();
+    Quick { airplane: airplane_state(), hotspot: hotspot_state(), energy_saver: energy_saver_state(), power_mode, power_asus, night_light: night_light_state() }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -164,13 +167,24 @@ pub fn set_hotspot(on: bool, mode: Mode) -> Res<Value> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// power mode (the Windows 11 power slider) and energy saver
+// power mode (ASUS ROG/TUF ATKACPI + power plans when present, otherwise Windows 11 power slider) and energy saver
 
 const OVERLAY_EFFICIENCY: GUID = GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a);
 const OVERLAY_BALANCED: GUID = GUID::from_u128(0);
 /// Windows 10 "better performance": shown as the performance end of the slider
 const OVERLAY_BETTER_PERF: GUID = GUID::from_u128(0x3af9b8d9_7c97_431d_ad78_34a8bfea439f);
 const OVERLAY_PERFORMANCE: GUID = GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238);
+
+const ASUS_IOCTL: u32 = 0x0022_240C;
+const ASUS_DEVID_THERMAL_POLICY: u32 = 0x0012_0075;
+const ASUS_DSTS_PRESENT: u32 = 0x0001_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AsusPower {
+    silent: Option<GUID>,
+    performance: Option<GUID>,
+    turbo: Option<GUID>,
+}
 
 fn overlay_guid(m: u8) -> GUID {
     match m {
@@ -190,6 +204,176 @@ fn overlay_to_mode(g: &GUID) -> u8 {
     }
 }
 
+fn parse_guid_str(s: &str) -> Option<GUID> {
+    let s = s.trim().trim_start_matches('{').trim_end_matches('}');
+    let mut parts = s.split('-');
+    let d1 = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let d2 = u16::from_str_radix(parts.next()?, 16).ok()?;
+    let d3 = u16::from_str_radix(parts.next()?, 16).ok()?;
+    let d4a = parts.next()?;
+    let d4b = parts.next()?;
+    if parts.next().is_some() || d4a.len() != 4 || d4b.len() != 12 {
+        return None;
+    }
+    let mut d4 = [0u8; 8];
+    d4[0] = u8::from_str_radix(&d4a[0..2], 16).ok()?;
+    d4[1] = u8::from_str_radix(&d4a[2..4], 16).ok()?;
+    for i in 0..6 {
+        d4[2 + i] = u8::from_str_radix(&d4b[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(GUID::from_values(d1, d2, d3, d4))
+}
+
+fn asus_ioctl(in_buf: &[u8]) -> Option<u32> {
+    use windows::Win32::Storage::FileSystem::*;
+    use windows::Win32::System::IO::DeviceIoControl;
+    unsafe {
+        let h = CreateFileW(
+            windows::core::w!(r"\\.\ATKACPI"),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok()?;
+        let mut out = [0u8; 16];
+        let mut ret = 0u32;
+        let ok = DeviceIoControl(
+            h,
+            ASUS_IOCTL,
+            Some(in_buf.as_ptr() as *const _),
+            in_buf.len() as u32,
+            Some(out.as_mut_ptr() as *mut _),
+            out.len() as u32,
+            Some(&mut ret),
+            None,
+        );
+        let _ = CloseHandle(h);
+        if ok.is_ok() && ret >= 4 {
+            Some(u32::from_le_bytes([out[0], out[1], out[2], out[3]]))
+        } else {
+            None
+        }
+    }
+}
+
+fn asus_thermal_supported() -> bool {
+    let mut buf = [0u8; 12];
+    buf[0..4].copy_from_slice(b"DSTS");
+    buf[4..8].copy_from_slice(&4u32.to_le_bytes());
+    buf[8..12].copy_from_slice(&ASUS_DEVID_THERMAL_POLICY.to_le_bytes());
+    asus_ioctl(&buf).is_some_and(|v| (v & ASUS_DSTS_PRESENT) != 0)
+}
+
+fn asus_set_thermal_policy(policy: u32) -> Result<(), String> {
+    let mut buf = [0u8; 16];
+    buf[0..4].copy_from_slice(b"DEVS");
+    buf[4..8].copy_from_slice(&8u32.to_le_bytes());
+    buf[8..12].copy_from_slice(&ASUS_DEVID_THERMAL_POLICY.to_le_bytes());
+    buf[12..16].copy_from_slice(&policy.to_le_bytes());
+    match asus_ioctl(&buf) {
+        Some(v) if v != 0 && v != 0xFFFF_FFFE => Ok(()),
+        Some(v) => Err(format!("ASUS thermal policy rejected ({v:#x})")),
+        None => Err("ASUS ATKACPI device unavailable".into()),
+    }
+}
+
+fn reg_read_sz(hk: HKEY, name: PCWSTR) -> Option<String> {
+    let mut ty = REG_NONE;
+    let mut len = 0u32;
+    unsafe {
+        if RegQueryValueExW(hk, name, None, Some(&mut ty), None, Some(&mut len)) != ERROR_SUCCESS || len < 2 {
+            return None;
+        }
+        if ty != REG_SZ && ty != REG_EXPAND_SZ {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+        if RegQueryValueExW(hk, name, None, None, Some(buf.as_mut_ptr() as *mut u8), Some(&mut len)) != ERROR_SUCCESS {
+            return None;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
+fn find_asus_schemes() -> Option<AsusPower> {
+    let mut root = HKEY::default();
+    let base = windows::core::w!(r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes");
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, base, Some(0), KEY_READ, &mut root) } != ERROR_SUCCESS {
+        return None;
+    }
+    let mut ap = AsusPower { silent: None, performance: None, turbo: None };
+    let mut idx = 0u32;
+    loop {
+        let mut name = [0u16; 128];
+        let mut nlen = name.len() as u32;
+        let rc = unsafe { RegEnumKeyExW(root, idx, Some(windows::core::PWSTR(name.as_mut_ptr())), &mut nlen, None, None, None, None) };
+        if rc != ERROR_SUCCESS {
+            break;
+        }
+        idx += 1;
+        let key_str = String::from_utf16_lossy(&name[..nlen as usize]);
+        let Some(guid) = parse_guid_str(&key_str) else { continue };
+        let mut sub = HKEY::default();
+        let sub_w: Vec<u16> = name[..nlen as usize].iter().copied().chain(std::iter::once(0)).collect();
+        if unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), Some(0), KEY_READ, &mut sub) } == ERROR_SUCCESS {
+            if let Some(fname) = reg_read_sz(sub, windows::core::w!("FriendlyName")) {
+                match fname.trim().to_ascii_lowercase().as_str() {
+                    "silent" => ap.silent = Some(guid),
+                    "performance" => ap.performance = Some(guid),
+                    "turbo" => ap.turbo = Some(guid),
+                    _ => {}
+                }
+            }
+            unsafe { let _ = RegCloseKey(sub); }
+        }
+    }
+    unsafe { let _ = RegCloseKey(root); }
+    let count = usize::from(ap.silent.is_some()) + usize::from(ap.performance.is_some()) + usize::from(ap.turbo.is_some());
+    (count >= 2).then_some(ap)
+}
+
+fn asus_power() -> Option<AsusPower> {
+    static ASUS: std::sync::OnceLock<Option<AsusPower>> = std::sync::OnceLock::new();
+    *ASUS.get_or_init(|| asus_thermal_supported().then(find_asus_schemes).flatten())
+}
+
+fn active_power_scheme() -> Option<GUID> {
+    use windows::Win32::System::Power::PowerGetActiveScheme;
+    unsafe {
+        let mut ptr: *mut GUID = std::ptr::null_mut();
+        if PowerGetActiveScheme(None, &mut ptr) == ERROR_SUCCESS && !ptr.is_null() {
+            let g = *ptr;
+            let _ = LocalFree(Some(HLOCAL(ptr as *mut _)));
+            Some(g)
+        } else {
+            None
+        }
+    }
+}
+
+fn asus_mode_for_scheme(ap: &AsusPower, active: Option<GUID>) -> u8 {
+    if active.is_some() && active == ap.silent {
+        0
+    } else if active.is_some() && active == ap.turbo {
+        2
+    } else {
+        1
+    }
+}
+
+/// ASUS ROG/TUF ATKACPI `0x00120075` policy values: `2` Silent, `0` Performance, `1` Turbo.
+fn asus_acpi_for_mode(m: u8) -> u32 {
+    match m {
+        0 => 2,
+        1 => 0,
+        _ => 1,
+    }
+}
+
 type GetOverlayFn = unsafe extern "system" fn(*mut GUID) -> u32;
 type SetOverlayFn = unsafe extern "system" fn(GUID) -> u32;
 
@@ -203,18 +387,38 @@ fn powrprof_fn(name: &[u8]) -> Option<unsafe extern "system" fn() -> isize> {
     unsafe { GetProcAddress(windows::Win32::Foundation::HMODULE(h as *mut _), windows::core::PCSTR(name.as_ptr())) }
 }
 
-fn power_mode_state() -> Option<u8> {
-    let f = powrprof_fn(b"PowerGetEffectiveOverlayScheme\0")?;
+fn power_mode_state() -> (Option<u8>, bool) {
+    if let Some(ap) = asus_power() {
+        return (Some(asus_mode_for_scheme(&ap, active_power_scheme())), true);
+    }
+    let Some(f) = powrprof_fn(b"PowerGetEffectiveOverlayScheme\0") else { return (None, false) };
     let f: GetOverlayFn = unsafe { std::mem::transmute(f) };
     let mut g = GUID::zeroed();
-    (unsafe { f(&mut g) } == 0).then(|| overlay_to_mode(&g))
+    let mode = (unsafe { f(&mut g) } == 0).then(|| overlay_to_mode(&g));
+    (mode, false)
 }
 
 pub fn set_power_mode(m: u8, mode: Mode) -> Res<Value> {
     if m > 2 {
         return Err("power mode is 0 (best power efficiency), 1 (balanced) or 2 (best performance)".into());
     }
-    let now = power_mode_state().ok_or("this PC has no power mode slider")?;
+    if let Some(ap) = asus_power() {
+        let now = asus_mode_for_scheme(&ap, active_power_scheme());
+        let names = ["silent", "performance", "turbo"];
+        if mode == Mode::DryRun {
+            return dry(format!("set ASUS power mode to {} (now {})", names[m as usize], names[now.min(2) as usize]));
+        }
+        asus_set_thermal_policy(asus_acpi_for_mode(m))?;
+        if let Some(g) = [ap.silent, ap.performance, ap.turbo][m as usize] {
+            use windows::Win32::System::Power::PowerSetActiveScheme;
+            let rc = unsafe { PowerSetActiveScheme(None, Some(&g)) };
+            if rc != ERROR_SUCCESS {
+                return Err(format!("ASUS power plan change failed ({})", rc.0));
+            }
+        }
+        return Ok(json!({"power_mode": m, "asus": true}));
+    }
+    let now = power_mode_state().0.ok_or("this PC has no power mode slider")?;
     let name = ["best power efficiency", "balanced", "best performance"][m as usize];
     if mode == Mode::DryRun {
         return dry(format!("set the power mode to {name} (now {})", ["best power efficiency", "balanced", "best performance"][now.min(2) as usize]));
@@ -770,6 +974,24 @@ mod tests {
         for m in 0..3 {
             assert_eq!(overlay_to_mode(&overlay_guid(m)), m);
         }
+    }
+
+    #[test]
+    fn asus_guid_and_mode_mapping() {
+        let s = parse_guid_str("64a64f24-65b9-4b56-befd-5ec1eaced9b3").unwrap();
+        assert_eq!(s, GUID::from_u128(0x64a64f24_65b9_4b56_befd_5ec1eaced9b3));
+        let p = parse_guid_str("{27fa6203-3987-4dcc-918d-748559d549ec}").unwrap();
+        assert_eq!(p, GUID::from_u128(0x27fa6203_3987_4dcc_918d_748559d549ec));
+        let t = parse_guid_str("6fecc5ae-f350-48a5-b669-b472cb895ccf").unwrap();
+        assert!(parse_guid_str("not-a-guid").is_none());
+        let ap = AsusPower { silent: Some(s), performance: Some(p), turbo: Some(t) };
+        assert_eq!(asus_mode_for_scheme(&ap, Some(s)), 0);
+        assert_eq!(asus_mode_for_scheme(&ap, Some(p)), 1);
+        assert_eq!(asus_mode_for_scheme(&ap, Some(t)), 2);
+        assert_eq!(asus_mode_for_scheme(&ap, None), 1);
+        assert_eq!(asus_acpi_for_mode(0), 2);
+        assert_eq!(asus_acpi_for_mode(1), 0);
+        assert_eq!(asus_acpi_for_mode(2), 1);
     }
 
     #[test]

@@ -1809,8 +1809,8 @@ impl App {
     /// Read the background pictures' thumbnails on a worker (a 4K picture takes ~50 ms to decode).
     fn load_thumbs(&self) {
         let bg = &self.m.status.background;
-        let mut paths: Vec<String> = bg.history.iter().take(6).cloned().collect();
-        if !bg.current.is_empty() {
+        let mut paths: Vec<String> = self.m.cfg.recent_wallpapers(bg);
+        if !bg.current.is_empty() && !paths.iter().any(|p| p.eq_ignore_ascii_case(&bg.current)) {
             paths.push(bg.current.clone());
         }
         // the small size (rows, recent tiles) for every picture, the page's preview size too for the current one
@@ -3220,29 +3220,73 @@ impl App {
                 return;
             }
             Hit::QBgMode(k) => {
+                let want_slide = k == 1;
+                self.m.bg_view = Some(want_slide);
                 let bg = self.m.status.background.clone();
-                if (k == 1) != bg.slideshow {
-                    self.m.status.background.slideshow = k == 1;
-                    if k == 1 {
-                        // a slideshow needs a folder: the last one, or Windows' folder picker
-                        let folder = bg.folder.clone();
-                        on_worker(self.status_slot.clone(), move || {
-                            let f = if std::path::Path::new(&folder).is_dir() { Some(folder) } else { settings::pick_path(true) };
-                            if let Some(f) = f {
-                                let _ = settings::set_slideshow(&f, Mode::Apply);
+                if want_slide {
+                    if !bg.slideshow {
+                        if let Some(f) = self.m.cfg.recent_slideshow_folders(&bg.folder).into_iter().next() {
+                            self.m.status.background.slideshow = true;
+                            self.m.status.background.folder = f.clone();
+                            if self.m.cfg.remember_slideshow_folder(&f) {
+                                self.m.cfg.save();
                             }
-                        });
-                    } else {
-                        let pic = if bg.current.is_empty() { bg.history.first().cloned().unwrap_or_default() } else { bg.current.clone() };
+                            on_worker(self.status_slot.clone(), move || {
+                                let _ = settings::set_slideshow(&f, Mode::Apply);
+                            });
+                        }
+                    }
+                } else if bg.slideshow {
+                    self.m.status.background.slideshow = false;
+                    let pic = if bg.current.is_empty() { bg.history.first().cloned().unwrap_or_default() } else { bg.current.clone() };
+                    if !pic.is_empty() {
                         on_worker(self.status_slot.clone(), move || {
                             let _ = settings::set_wallpaper(&pic, Mode::Apply);
                         });
                     }
                 }
+                start_anim();
+                self.paint_panel();
+                return;
+            }
+            Hit::QBgFolder(i) => {
+                let folders = self.m.bg_display_folders();
+                if let Some(f) = folders.get(i).cloned() {
+                    if self.m.bg_folders.is_empty() {
+                        self.m.bg_folders = folders;
+                    }
+                    self.m.bg_view = Some(true);
+                    self.m.status.background.slideshow = true;
+                    self.m.status.background.folder = f.clone();
+                    if self.m.cfg.remember_slideshow_folder(&f) {
+                        self.m.cfg.save();
+                    }
+                    on_worker(self.status_slot.clone(), move || {
+                        let _ = settings::set_slideshow(&f, Mode::Apply);
+                    });
+                    start_anim();
+                    self.paint_panel();
+                }
+                return;
+            }
+            Hit::QBgInterval(ms) => {
+                self.m.status.background.slideshow_tick_ms = ms;
+                on_worker(self.status_slot.clone(), move || {
+                    let _ = settings::set_slideshow_interval(ms, Mode::Apply);
+                });
+                start_anim();
+                self.paint_panel();
+                return;
             }
             Hit::QBgThumb(i) => {
-                if let Some(p) = self.m.status.background.history.get(i).cloned() {
+                let pics = self.m.cfg.recent_wallpapers(&self.m.status.background);
+                if let Some(p) = pics.get(i).cloned() {
+                    self.m.bg_view = Some(false);
+                    self.m.status.background.slideshow = false;
                     self.m.status.background.current = p.clone();
+                    if self.m.cfg.remember_wallpaper(&p) {
+                        self.m.cfg.save();
+                    }
                     on_worker(self.status_slot.clone(), move || {
                         let _ = settings::set_wallpaper(&p, Mode::Apply);
                     });
@@ -3257,7 +3301,7 @@ impl App {
             }
             Hit::QBgPick => {
                 // Windows' own picker takes the focus (the panel closes); the choice applies when it is made
-                let folder = self.m.status.background.slideshow;
+                let folder = self.m.bg_showing_slideshow();
                 self.close_panel();
                 on_worker(self.status_slot.clone(), move || {
                     if let Some(p) = settings::pick_path(folder) {
@@ -3321,6 +3365,25 @@ impl App {
                 return;
             }
             Hit::QBgOpen => {
+                self.m.bg_view = None;
+                let cur_folder = self.m.status.background.folder.clone();
+                let mut dirty = false;
+                if !cur_folder.is_empty() && std::path::Path::new(&cur_folder).is_dir() && self.m.cfg.remember_slideshow_folder(&cur_folder) {
+                    dirty = true;
+                }
+                for p in self.m.status.background.history.clone().into_iter().rev() {
+                    if self.m.cfg.remember_wallpaper(&p) {
+                        dirty = true;
+                    }
+                }
+                if !self.m.status.background.slideshow && self.m.cfg.remember_wallpaper(&self.m.status.background.current.clone()) {
+                    dirty = true;
+                }
+                if dirty {
+                    self.m.cfg.save();
+                }
+                self.m.bg_folders = self.m.cfg.recent_slideshow_folders(&cur_folder);
+                self.load_thumbs();
                 self.open_qpage(QPage::Background);
                 return;
             }
@@ -5930,6 +5993,21 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                     st.unread = a.m.status.unread;
                 }
                 let new_picture = st.background.current != a.m.status.background.current;
+                let mut bg_dirty = false;
+                if st.background.slideshow && !st.background.folder.is_empty() && std::path::Path::new(&st.background.folder).is_dir() {
+                    if a.m.cfg.remember_slideshow_folder(&st.background.folder) {
+                        bg_dirty = true;
+                    }
+                    if !a.m.bg_folders.is_empty() && !a.m.bg_folders.iter().any(|f| f.eq_ignore_ascii_case(&st.background.folder)) {
+                        a.m.bg_folders = a.m.cfg.recent_slideshow_folders(&st.background.folder);
+                    }
+                }
+                if !st.background.slideshow && a.m.cfg.remember_wallpaper(&st.background.current) {
+                    bg_dirty = true;
+                }
+                if bg_dirty {
+                    a.m.cfg.save();
+                }
                 // the language mark is fresher than a status read on a worker
                 let mark = std::mem::take(&mut a.m.status.kb_mark);
                 a.m.status = st;

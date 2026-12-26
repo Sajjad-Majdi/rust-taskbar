@@ -26,6 +26,7 @@ pub enum Do {
     TakeOut(String),
     RemoveApp(String),
     AddFav(String),
+    PinBar(String, bool),
     /// the sizes of the group, as a menu in the same place
     Sizes(u32),
     /// the categories

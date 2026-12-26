@@ -80,6 +80,11 @@ impl Menu {
         if self.search_box().has(x, y) && !on_clear || self.name_box().is_some_and(|r| r.has(x, y)) { Pointer::Text } else { Pointer::Arrow }
     }
 
+    // A drag between the row and either button must never trigger a different command.
+    fn same_result_target(&self, key: &Key, hero: Option<super::respage::HeroAction>, x: f32, y: f32) -> bool {
+        self.hit(x, y).is_some_and(|i| i.key == *key && self.hero_at(&i, x, y) == hero)
+    }
+
     pub fn mouse_move(&mut self, x: f32, y: f32) {
         if (x, y) == self.mouse {
             return;
@@ -97,7 +102,16 @@ impl Menu {
                 e.drag(&cx, x - dx);
                 return;
             }
-            Some(Hold::Press { key, x: sx, y: sy }) => {
+            Some(Hold::Press { key, x: sx, y: sy, hero }) => {
+                if matches!(key, Key::Res(_)) {
+                    if !self.same_result_target(key, *hero, x, y) {
+                        let key = key.clone();
+                        self.hold = None;
+                        self.press_look(&key, false);
+                        self.hover(x, y);
+                    }
+                    return;
+                }
                 if (x - sx).hypot(y - sy) < 7.0 * cx.z.s {
                     return;
                 }
@@ -172,7 +186,11 @@ impl Menu {
         let edge = self.edge_at(x, y);
         let group = self.over_group(x, y).or(edge.map(|e| e.0));
         self.edge_look(group.map(|g| (g, edge.filter(|e| e.0 == g).map(|e| e.1))));
-        match self.hit(x, y) {
+        let hit = self.hit(x, y);
+        if self.view == View::Res {
+            self.hero_hover(hit.as_ref().and_then(|i| self.hero_at(i, x, y)));
+        }
+        match hit {
             Some(i) => {
                 let old = self.cur.clone();
                 if let Some(o) = old.filter(|o| *o != i.key) {
@@ -284,7 +302,9 @@ impl Menu {
             self.hold = Some(Hold::Scrub(n));
             return;
         }
-        self.hold = Some(Hold::Press { key: i.key.clone(), x, y });
+        let hero = self.hero_at(&i, x, y);
+        self.hero_hover(hero);
+        self.hold = Some(Hold::Press { key: i.key.clone(), x, y, hero });
         self.press_look(&i.key, true);
     }
     fn slide_to(&mut self, k: &Key, x: f32) {
@@ -307,9 +327,17 @@ impl Menu {
             return;
         }
         match self.hold.take() {
-            Some(Hold::Press { key, .. }) => {
+            Some(Hold::Press { key, hero, .. }) => {
                 self.press_look(&key, false);
-                if self.item(&key).is_some_and(|i| i.r.has(x, y)) {
+                if matches!(key, Key::Res(_)) {
+                    if !self.same_result_target(&key, hero, x, y) {
+                        return;
+                    }
+                    if let Some(action) = hero {
+                        return self.use_hero(&key, action);
+                    }
+                    self.act(&key);
+                } else if self.item(&key).is_some_and(|i| i.r.has(x, y)) {
                     self.act(&key);
                 }
             }

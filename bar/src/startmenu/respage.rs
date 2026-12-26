@@ -7,7 +7,7 @@ use super::scene::*;
 use super::text::{Label, Sty};
 use crate::gfx::R;
 use rtbcore::startmenu::files::is_picture;
-use rtbcore::startmenu::find::{FileHit, KINDS, Kind};
+use rtbcore::startmenu::find::{FileHit, KINDS, Kind, Row};
 use std::cell::RefCell;
 use windows::UI::Composition::VisualCollection;
 use windows::core::Result;
@@ -17,9 +17,46 @@ pub const HEAD: f32 = 42.0;
 /// So many rows a list has at most: beyond, the numbers of the compositor are too coarse for whole pixels.
 pub const MOST: usize = 200_000;
 
+/// Mouse targets inside a single keyboard result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeroAction {
+    Admin,
+    Folder,
+}
+
+struct Hero {
+    buttons: [Btn; 2],
+    hot: Option<HeroAction>,
+}
+
+impl Hero {
+    fn new(cx: &Cx, into: &VisualCollection) -> Result<Self> {
+        let look = BtnLook { h: 34.0, pad: (12.0, 14.0), gap: 7.0, sign: 17.0, weight: 600, rad: 17.0, ink: |t| (t.acc, t.tx) };
+        let button = |sign, words| Btn::new(cx, Some(sign), Some(words), &look, Some(cx.t.fill2), into);
+        Ok(Self { buttons: [button("shield", "Run as admin")?, button("folder", "Open folder")?], hot: None })
+    }
+    fn place(&mut self, cx: &Cx, right: f32, h: f32) -> f32 {
+        let mut end = right;
+        for b in self.buttons.iter_mut().rev() {
+            b.at(cx, end - b.w, ((h - b.h) / 2.0).round());
+            end = b.x - cx.z.p(8.0);
+        }
+        right - self.buttons[0].x
+    }
+    fn tint(&mut self, cx: &Cx, ms: f32) {
+        for (i, b) in self.buttons.iter_mut().enumerate() {
+            b.tint(cx, ms);
+            if let Some(back) = &mut b.back {
+                let hot = self.hot.is_some_and(|a| a as usize == i);
+                back.fill.go(&cx.k, if hot { cx.t.acc(0.24) } else { cx.t.fill2 }, ms);
+            }
+        }
+    }
+}
+
 pub struct ResRow {
     pub key: String,
-    pub row: rtbcore::startmenu::find::Row,
+    pub row: Row,
     pub root: Node,
     pub wrap: Node,
     pub icon: Icon,
@@ -28,6 +65,7 @@ pub struct ResRow {
     marks: Vec<usize>,
     sub: Option<Label>,
     hint: Option<(Node, Label, Icon)>,
+    hero: Option<Hero>,
     pub knob: Option<Knob>,
     kids: VisualCollection,
     pub top: bool,
@@ -40,7 +78,7 @@ pub struct ResRow {
 /// What a result row says, made by the menu from its data.
 pub struct ResFace {
     pub key: String,
-    pub row: rtbcore::startmenu::find::Row,
+    pub row: Row,
     pub pict: Pict,
     pub words: String,
     pub marks: Vec<usize>,
@@ -64,7 +102,7 @@ impl ResRow {
         label.pic = Pic::new(k, None)?;
         kids.InsertAtTop(&label.pic.sprite)?;
         let _ = w;
-        Ok(ResRow { key: f.key.clone(), row: f.row.clone(), root, wrap, icon, label, full: String::new(), marks: vec![], sub: None, hint: None, knob: None, kids, top: false, y: 0.0, h: 0.0, on: false, err: false })
+        Ok(ResRow { key: f.key.clone(), row: f.row.clone(), root, wrap, icon, label, full: String::new(), marks: vec![], sub: None, hint: None, hero: None, knob: None, kids, top: false, y: 0.0, h: 0.0, on: false, err: false })
     }
     fn set(&mut self, cx: &Cx, f: &ResFace, top: bool, w: f32, h: f32, fresh: bool) -> Result<()> {
         let (k, z, t) = (&cx.k, &cx.z, &cx.t);
@@ -99,11 +137,27 @@ impl ResRow {
             }
         }
         let mut used = self.knob.as_ref().map(|n| n.width(cx) + z.p(14.0)).unwrap_or(0.0);
-        if let Some((words, sign)) = f.hint {
+        // Rows are reused when the query changes. A promoted app trades its hint for buttons.
+        if top && matches!(f.row, Row::App { .. }) {
+            if let Some((n, ..)) = self.hint.take() {
+                n.off();
+            }
+            if self.hero.is_none() {
+                self.hero = Some(Hero::new(cx, &self.kids)?);
+            }
+            if let Some(hero) = &mut self.hero {
+                used += hero.place(cx, right, h);
+            }
+        } else if let Some(hero) = self.hero.take() {
+            for b in hero.buttons {
+                b.root.off();
+            }
+        }
+        if let Some((words, sign)) = f.hint.filter(|_| self.hero.is_none()) {
             if self.hint.is_none() {
                 let (mut n, c) = Node::group(k)?;
                 self.kids.InsertAtTop(&n.v)?;
-                n.go(k, P::O, 0.0, How::Now);
+                n.go(k, P::O, self.on as u8 as f32, How::Now);
                 let l = Label::new(k, t.tx2)?;
                 let i = Icon::new(k, &cx.ic, Pict::SignW(sign, 17), false, Some(t.tx2))?;
                 c.InsertAtTop(&l.pic.sprite)?;
@@ -177,6 +231,9 @@ impl ResRow {
     }
     pub fn hover(&mut self, cx: &Cx, on: bool, w: f32) {
         self.on = on;
+        if !on {
+            self.hero_hover(cx, None);
+        }
         let (k, z) = (&cx.k, &cx.z);
         if let Some((n, l, _)) = &mut self.hint {
             let x = w - z.p(16.0) - (l.w + z.p(6.0) + z.p(16.0)).ceil();
@@ -188,7 +245,31 @@ impl ResRow {
         }
         self.sub_at(cx, w, ease(220.0));
     }
-    pub fn press(&mut self, cx: &Cx, on: bool) {
+    pub fn hero_at(&self, x: f32, y: f32) -> Option<HeroAction> {
+        let buttons = &self.hero.as_ref()?.buttons;
+        [HeroAction::Admin, HeroAction::Folder].into_iter().find(|&a| {
+            let b = &buttons[a as usize];
+            R::new(b.x, b.y, b.w, b.h).has(x, y)
+        })
+    }
+    pub fn hero_hover(&mut self, cx: &Cx, hot: Option<HeroAction>) {
+        if let Some(hero) = &mut self.hero && hero.hot != hot {
+            hero.hot = hot;
+            hero.tint(cx, 130.0);
+        }
+    }
+    pub fn press(&mut self, cx: &Cx, on: bool, action: Option<HeroAction>) {
+        if let Some(hero) = &mut self.hero {
+            if let Some(a) = action.filter(|_| on) {
+                hero.buttons[a as usize].press(cx, true);
+                return;
+            }
+            if !on {
+                for b in &mut hero.buttons {
+                    b.press(cx, false);
+                }
+            }
+        }
         self.wrap.go(&cx.k, P::S, if on { 0.955 } else { 1.0 }, if on { PRESS } else { LETGO });
         if let Some(n) = &mut self.knob {
             n.press(cx, on);
@@ -223,6 +304,9 @@ impl ResRow {
         if let Some((_, l, i)) = &mut self.hint {
             l.pic.color(k, t.tx2, ms);
             i.ink(t.tx2, ms);
+        }
+        if let Some(hero) = &mut self.hero {
+            hero.tint(cx, ms);
         }
         if let Some(n) = &mut self.knob {
             n.tint(cx, ms);

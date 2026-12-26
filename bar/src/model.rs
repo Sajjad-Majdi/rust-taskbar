@@ -86,6 +86,10 @@ pub struct Config {
     pub isl_pos: [Option<(Edge, f32)>; 3],
     /// the clock's form, the small signs, an app's call (barmore.rs)
     pub more: crate::barmore::BarMore,
+    /// recently used wallpaper slideshow folders (newest first, up to 3)
+    pub slideshow_folders: Vec<String>,
+    /// recently used wallpaper pictures (newest first, up to 14)
+    pub wallpaper_history: Vec<String>,
     /// what the Start page of 0.5 and before kept in the file, as it was: the new Start menu takes its data over once
     /// (rtbcore::startmenu), and an older version still finds it
     pub old_start: Vec<(String, Value)>,
@@ -156,11 +160,74 @@ impl Config {
     pub fn gives_way(&self, k: usize) -> bool {
         self.auto_hide || (self.max_mode == MAX_FULL && (self.full || self.isl_pos[k].is_none()))
     }
+
+    /// Remember a slideshow folder (newest first, case-insensitive dedupe, max 3). Returns true if the list changed.
+    pub fn remember_slideshow_folder(&mut self, folder: &str) -> bool {
+        let f = folder.trim();
+        if f.is_empty() {
+            return false;
+        }
+        let prev = self.slideshow_folders.clone();
+        self.slideshow_folders.retain(|x| !x.eq_ignore_ascii_case(f));
+        self.slideshow_folders.insert(0, f.to_string());
+        self.slideshow_folders.truncate(3);
+        self.slideshow_folders != prev
+    }
+
+    /// Up to 3 existing slideshow folders: current Windows folder first (if valid), then saved history.
+    pub fn recent_slideshow_folders(&self, current: &str) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for p in std::iter::once(current).chain(self.slideshow_folders.iter().map(String::as_str)) {
+            let p = p.trim();
+            if p.is_empty() || out.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                continue;
+            }
+            if std::path::Path::new(p).is_dir() {
+                out.push(p.to_string());
+                if out.len() >= 3 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Remember a wallpaper picture (newest first, case-insensitive dedupe, max 14). Returns true if changed.
+    pub fn remember_wallpaper(&mut self, path: &str) -> bool {
+        let p = path.trim();
+        if p.is_empty() || !std::path::Path::new(p).is_file() {
+            return false;
+        }
+        let prev = self.wallpaper_history.clone();
+        self.wallpaper_history.retain(|x| !x.eq_ignore_ascii_case(p));
+        self.wallpaper_history.insert(0, p.to_string());
+        self.wallpaper_history.truncate(14);
+        self.wallpaper_history != prev
+    }
+
+    /// Up to 14 existing recent wallpapers (Windows history + saved history + current picture).
+    pub fn recent_wallpapers(&self, bg: &settings::Background) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        let cur = (!bg.slideshow && !bg.current.is_empty()).then_some(bg.current.as_str());
+        for p in cur.into_iter().chain(bg.history.iter().map(String::as_str)).chain(self.wallpaper_history.iter().map(String::as_str)) {
+            let p = p.trim();
+            if p.is_empty() || out.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                continue;
+            }
+            if std::path::Path::new(p).is_file() {
+                out.push(p.to_string());
+                if out.len() >= 14 {
+                    break;
+                }
+            }
+        }
+        out
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], old_glass: false, quick_order: vec![], tray_pins: vec![], show_desktop: true, auto_hide: false, full_top: false, never_combine: false, icon_size: 1, isl_pos: [None; 3], more: Default::default(), old_start: vec![] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], old_glass: false, quick_order: vec![], tray_pins: vec![], show_desktop: true, auto_hide: false, full_top: false, never_combine: false, icon_size: 1, isl_pos: [None; 3], more: Default::default(), slideshow_folders: vec![], wallpaper_history: vec![], old_start: vec![] }
     }
 }
 
@@ -260,6 +327,8 @@ impl Config {
             full,
             apps_left: v["apps"].as_str() == Some("left"),
             workspaces: v["workspaces"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_else(|| vec!["Main".into()]),
+            slideshow_folders: v["slideshow_folders"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(3).collect()).unwrap_or_default(),
+            wallpaper_history: v["wallpaper_history"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).take(14).collect()).unwrap_or_default(),
             old_start: OLD_START.iter().filter(|k| !v[**k].is_null()).map(|k| (k.to_string(), v[*k].clone())).collect(),
             old_glass: v["old_glass"].as_bool().unwrap_or(false),
             quick_order: v["quick_tiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
@@ -378,6 +447,12 @@ impl Config {
         if let Some(x) = self.more.json() {
             v["more"] = x;
         }
+        if !self.slideshow_folders.is_empty() {
+            v["slideshow_folders"] = json!(self.slideshow_folders);
+        }
+        if !self.wallpaper_history.is_empty() {
+            v["wallpaper_history"] = json!(self.wallpaper_history);
+        }
         if self.isl_pos.iter().any(Option::is_some) {
             v["island_places"] = json!(self.isl_pos.map(|p| p.map(|(e, at)| json!({"edge": e.name(), "at": at})).unwrap_or(Value::Null)));
         }
@@ -450,6 +525,22 @@ pub fn desk_label(i: usize, name: &str) -> String {
 }
 
 impl Model {
+    /// Whether the Background page is currently displaying the Slideshow tab.
+    pub fn bg_showing_slideshow(&self) -> bool {
+        self.bg_view.unwrap_or(self.status.background.slideshow)
+    }
+
+    /// The slideshow folders shown on the Background page (stable order while open; falls back to live recent list).
+    pub fn bg_display_folders(&self) -> Vec<String> {
+        if !self.bg_folders.is_empty() {
+            let live: Vec<String> = self.bg_folders.iter().filter(|p| std::path::Path::new(p).is_dir()).take(3).cloned().collect();
+            if !live.is_empty() {
+                return live;
+            }
+        }
+        self.cfg.recent_slideshow_folders(&self.status.background.folder)
+    }
+
     /// Read Windows' virtual desktops again (cheap: two registry values).
     pub fn refresh_vdesks(&mut self) {
         let (list, cur) = rtbcore::vdesk::list();
@@ -1222,6 +1313,10 @@ pub struct Model {
     /// Quick Settings media card: chosen player index and last drawn seek track rect
     pub media_idx: usize,
     pub media_seek_r: crate::gfx::R,
+    /// Quick Settings Background page tab override (None follows Windows' current picture/slideshow state)
+    pub bg_view: Option<bool>,
+    /// Frozen order of recent slideshow folders while the Background page is open (prevents jumping on click)
+    pub bg_folders: Vec<String>,
     /// how far the page's list is scrolled (pixels)
     pub qscroll: f32,
     /// the Settings window: the open section's page scrolls when it is taller than the window
@@ -1363,6 +1458,8 @@ impl Model {
             qpage: QPage::None,
             qpage_t0: None,
             qpage_prev: QPage::None,
+            bg_view: None,
+            bg_folders: vec![],
             qdata: QData::default(),
             qopen: None,
             qbusy: None,

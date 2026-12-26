@@ -293,7 +293,7 @@ pub fn draw_qpage(cv: &Canvas, t: &Theme, m: &mut Model, icons: &mut IconCache, 
             }
         }
         QPage::Vpn => crate::qextra::draw_ras_vpn_page(cv, t, m, ix, iw, &mut y, &mut hits, s),
-        QPage::Background => crate::ui::draw_bg_page(cv, t, m, icons, ix, iw, &mut y, &mut hits, s),
+        QPage::Background => crate::ui::draw_bg_page(cv, t, m, icons, ix, iw, &mut y, body_vis, &mut hits, s),
         QPage::AiWall => crate::ui::draw_ai_page(cv, t, m, icons, ix, iw, &mut y, &mut hits, s),
         QPage::None => {}
     }

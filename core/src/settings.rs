@@ -987,7 +987,7 @@ pub fn set_wallpaper(path: &str, mode: Mode) -> Res<Value> {
 }
 
 /// The desktop background: the picture now, the last pictures Windows kept, slideshow or one picture, the
-/// slideshow folder and how the picture fits (0 center, 1 tile, 2 stretch, 3 fit, 4 fill, 5 span).
+/// slideshow folder, slideshow interval in ms, and how the picture fits (0 center, 1 tile, 2 stretch, 3 fit, 4 fill, 5 span).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Background {
     pub current: String,
@@ -995,13 +995,14 @@ pub struct Background {
     pub slideshow: bool,
     pub folder: String,
     pub position: u32,
+    pub slideshow_tick_ms: u32,
 }
 
 /// Read the background (IDesktopWallpaper + Windows' own picture history). Call with COM initialised.
 pub fn background() -> Background {
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;
-    let mut b = Background { position: 4, ..Default::default() };
+    let mut b = Background { position: 4, slideshow_tick_ms: 1_800_000, ..Default::default() };
     let key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Wallpapers";
     for i in 0..5 {
         if let Some(p) = reg_string(HKEY_CURRENT_USER, key, &format!("BackgroundHistoryPath{i}")) {
@@ -1023,6 +1024,11 @@ pub fn background() -> Background {
             if let Ok(item) = arr.GetItemAt(0) {
                 b.folder = item.GetDisplayName(SIGDN_FILESYSPATH).map(take_pwstr).unwrap_or_default();
             }
+        }
+        let mut opts = DESKTOP_SLIDESHOW_OPTIONS(0);
+        let mut tick = 0u32;
+        if dw.GetSlideshowOptions(&mut opts, &mut tick).is_ok() && tick > 0 {
+            b.slideshow_tick_ms = tick;
         }
     }
     b
@@ -1063,6 +1069,26 @@ pub fn set_slideshow(folder: &str, mode: Mode) -> Res<Value> {
         dw.SetSlideshow(&arr).map_err(|e| e.message())?;
     }
     Ok(json!({"slideshow": folder}))
+}
+
+/// Set the slideshow picture-change interval in milliseconds, preserving shuffle and other options.
+pub fn set_slideshow_interval(tick_ms: u32, mode: Mode) -> Res<Value> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    if tick_ms < 10_000 {
+        return Err("slideshow interval too small".into());
+    }
+    if mode == Mode::DryRun {
+        return dry(format!("set slideshow interval to {tick_ms} ms"));
+    }
+    unsafe {
+        let dw: IDesktopWallpaper = CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(|e| e.message())?;
+        let mut opts = DESKTOP_SLIDESHOW_OPTIONS(0);
+        let mut cur = 0u32;
+        let _ = dw.GetSlideshowOptions(&mut opts, &mut cur);
+        dw.SetSlideshowOptions(opts, tick_ms).map_err(|e| e.message())?;
+    }
+    Ok(json!({"slideshow_tick_ms": tick_ms}))
 }
 
 /// The slideshow's next picture.
