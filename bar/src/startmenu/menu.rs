@@ -175,9 +175,8 @@ pub enum Hold {
     Press { key: Key, x: f32, y: f32, hero: Option<HeroAction>, at: Instant },
     /// the line between Recent and the favourites: where it was taken, and how wide Recent was
     Line { x: f32, rw: f32, was: f32 },
-    /// an edge or a corner of a group, pressed or pulled (`on`): where it was taken, the cells of the block then, how
-    /// many the hand has added, and the list as it was
-    Edge { group: u32, grab: Grab, x: f32, y: f32, from: (usize, usize), by: (i32, i32), before: Vec<Fav>, on: bool },
+    /// a group pressed on its rim or an empty place in it, not yet moved
+    Rim { group: u32, x: f32, y: f32 },
     Slider(Key),
     Bar(List, f32, f32),
     Tile(super::drag::Carry),
@@ -258,7 +257,7 @@ pub struct Menu {
     pub hold: Option<Hold>,
     swallow: bool,
     pub mouse: (f32, f32),
-    pub hover_edge: Option<(u32, Option<Grab>)>,
+    pub hover_grip: Option<(u32, bool)>,
     // search
     search: u64,
     /// the magnifier opened it: the search page is its first page
@@ -388,7 +387,7 @@ impl Menu {
             hold: None,
             swallow: false,
             mouse: (-1.0, -1.0),
-            hover_edge: None,
+            hover_grip: None,
             search: 0,
             seek: false,
             kind: Kind::All,
@@ -464,7 +463,7 @@ impl Menu {
         tk.InsertAtTop(&fk)?;
         self.fly_kids = fk.Children()?;
         self.fly = None;
-        (self.cur, self.hold, self.hover_edge) = (None, None, None);
+        (self.cur, self.hold, self.hover_grip) = (None, None, None);
         self.stand(self.place);
         self.s.home.p.show(&self.cx, true);
         self.low();
@@ -1034,7 +1033,7 @@ impl Menu {
             self.s.all.choosing(&cx, false);
             self.mark_favs();
         }
-        (self.add_to, self.cat, self.hover_edge) = (None, None, None);
+        (self.add_to, self.cat, self.hover_grip) = (None, None, None);
         self.set_view(View::Home);
         self.under = View::Home;
         self.s.home.fav.to(&cx.k, 0.0, How::Now);

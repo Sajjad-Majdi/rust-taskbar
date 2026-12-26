@@ -29,7 +29,7 @@ pub struct BarMore {
     pub switcher: bool,
     /// a login code found in a new notification waits on the bar for one click
     pub codes: bool,
-    /// a new screenshot waits on the bar for a few seconds: drag it out, or draw on it
+    /// a new screenshot waits on the bar for a few seconds: drag it out, or open it in Snipping Tool
     pub shot_linger: bool,
 }
 

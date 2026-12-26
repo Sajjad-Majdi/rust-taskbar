@@ -1,6 +1,5 @@
 //! The mouse and the keyboard, as in the approved page.
 use super::menu::*;
-use super::parts::Grab;
 use super::scene::*;
 use rtbcore::startmenu::favs;
 use crate::gfx::R;
@@ -28,19 +27,8 @@ pub enum Pointer {
     Arrow,
     Text,
     Wide,
-    High,
-    /// a corner (true: the left one)
-    Both(bool),
-}
-
-impl Pointer {
-    fn of(g: Grab) -> Pointer {
-        match (g.x, g.low) {
-            (0, _) => Pointer::High,
-            (_, false) => Pointer::Wide,
-            (x, true) => Pointer::Both(x < 0),
-        }
-    }
+    /// a group is taken here, or in the hand
+    Move,
 }
 
 impl Menu {
@@ -61,7 +49,8 @@ impl Menu {
     pub fn pointer(&self) -> Pointer {
         let (x, y) = self.mouse;
         match &self.hold {
-            Some(Hold::Edge { grab, .. }) => return Pointer::of(*grab),
+            Some(Hold::Rim { .. }) => return Pointer::Move,
+            Some(Hold::Tile(c)) if c.is_group() => return Pointer::Move,
             Some(Hold::Line { .. }) => return Pointer::Wide,
             _ => {}
         }
@@ -71,8 +60,8 @@ impl Menu {
         if self.hold.is_some() || self.pop.open && self.pop.r.has(x, y) {
             return Pointer::Arrow;
         }
-        if let Some((_, g)) = self.edge_at(x, y) {
-            return Pointer::of(g);
+        if self.grip_at(x, y).is_some() {
+            return Pointer::Move;
         }
         if self.on_line(x, y) {
             return Pointer::Wide;
@@ -134,9 +123,13 @@ impl Menu {
                 let to = (rw + x - sx).max(1.0);
                 return self.split_to(to);
             }
-            Some(Hold::Edge { x: sx, y: sy, on, .. }) => {
-                if *on || (x - sx).hypot(y - sy) >= 7.0 * cx.z.s {
-                    self.pull_edge(x, y);
+            Some(Hold::Rim { group, x: sx, y: sy }) => {
+                let (g, sx, sy) = (*group, *sx, *sy);
+                if (x - sx).hypot(y - sy) >= 7.0 * cx.z.s {
+                    self.hold = None;
+                    if self.lift(&Key::Name(g), sx, sy) {
+                        self.carry_to(x, y);
+                    }
                 }
                 return;
             }
@@ -187,9 +180,8 @@ impl Menu {
         }
         let line = self.on_line(x, y);
         self.s.home.hold_line(&cx, line as u8);
-        let edge = self.edge_at(x, y);
-        let group = self.over_group(x, y).or(edge.map(|e| e.0));
-        self.edge_look(group.map(|g| (g, edge.filter(|e| e.0 == g).map(|e| e.1))));
+        let grip = self.grip_at(x, y);
+        self.grip_look(grip.or_else(|| self.over_group(x, y)).map(|g| (g, grip.is_some())));
         let hit = self.hit(x, y);
         if self.view == View::Res {
             self.hero_hover(hit.as_ref().and_then(|i| self.hero_at(i, x, y)));
@@ -287,9 +279,8 @@ impl Menu {
             }
             return;
         }
-        if let Some((g, grab)) = self.edge_at(x, y) {
-            let Some(from) = self.span_of(g) else { return };
-            self.hold = Some(Hold::Edge { group: g, grab, x, y, from, by: (0, 0), before: self.favs.clone(), on: false });
+        if let Some(group) = self.grip_at(x, y) {
+            self.hold = Some(Hold::Rim { group, x, y });
             return;
         }
         let Some(i) = hit else { return };
@@ -378,15 +369,11 @@ impl Menu {
                     self.out.push(Out::Act(rtbcore::startmenu::Act::Split(self.split)));
                 }
             }
-            // not pulled: a click like any other on what lies there
-            Some(Hold::Edge { on: false, .. }) => {
+            // not moved: a click like any other on what lies there
+            Some(Hold::Rim { .. }) => {
                 if let Some(i) = self.hit(x, y) {
                     self.act(&i.key);
                 }
-            }
-            h @ Some(Hold::Edge { .. }) => {
-                self.hold = h;
-                self.end_edge(true);
             }
             h @ Some(Hold::Tile(_) | Hold::App(_)) => {
                 self.hold = h;
@@ -473,7 +460,7 @@ impl Menu {
         if self.pop.open {
             return self.hide_pop();
         }
-        if matches!(self.hold, Some(Hold::Tile(_) | Hold::App(_) | Hold::Edge { .. } | Hold::Line { .. })) {
+        if matches!(self.hold, Some(Hold::Tile(_) | Hold::App(_) | Hold::Rim { .. } | Hold::Line { .. })) {
             return self.stop_hold();
         }
         if !self.s.search.edit.text().is_empty() {
@@ -524,7 +511,7 @@ impl Menu {
             return true;
         }
         // while something is in the hand only Esc counts (a change now would be taken back by the drop)
-        if matches!(self.hold, Some(Hold::Tile(_) | Hold::App(_) | Hold::Edge { .. } | Hold::Line { .. })) {
+        if matches!(self.hold, Some(Hold::Tile(_) | Hold::App(_) | Hold::Rim { .. } | Hold::Line { .. })) {
             if vk == VK_ESCAPE {
                 self.stop_hold();
             }

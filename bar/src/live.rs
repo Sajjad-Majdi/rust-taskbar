@@ -35,7 +35,7 @@ mod motion;
 /// the Start menu's place on the bar and what it asks for
 #[path = "menuhost.rs"]
 mod menuhost;
-/// the clipboard list, the window switcher, the screenshot on the bar and its pen, login codes, carried windows
+/// the clipboard list, the window switcher, the screenshot on the bar, login codes, carried windows
 #[path = "pops.rs"]
 mod pops;
 

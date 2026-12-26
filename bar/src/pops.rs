@@ -1,5 +1,5 @@
 //! The bar's small windows of their own (Smooth's tools, Sajjad 2026-12-26): the clipboard list (Win+V), the window
-//! switcher with live windows (Alt+Tab), a screenshot that waits on the bar and its pen, a login code from a
+//! switcher with live windows (Alt+Tab), a screenshot that waits on the bar, a login code from a
 //! notification, and a window carried by its preview.
 //!
 //! Each is one glass window, made when it opens and gone when it closes: nothing of them stays in memory while they
@@ -29,7 +29,6 @@ enum Kind {
     Switch,
     Shot,
     Code,
-    Draw,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -47,15 +46,6 @@ enum Act {
     ShotSave,
     ShotClose,
     CodeCopy,
-    /// the pen: a colour, a width
-    Ink(usize),
-    Width(usize),
-    Undo,
-    Copy,
-    Save,
-    Close,
-    /// the picture itself in the pen window (where one draws)
-    Paper,
 }
 
 struct Win {
@@ -99,19 +89,6 @@ struct Code {
     copied: Option<Instant>,
 }
 
-/// The pen on a screenshot: strokes in the picture's own pixels.
-struct Draw {
-    img: Arc<rtbcore::icons::Image>,
-    strokes: Vec<(usize, usize, Vec<(f32, f32)>)>,
-    ink: usize,
-    width: usize,
-    /// where the picture stands in the window, and its scale there
-    paper: R,
-    k: f32,
-    drawing: bool,
-    said: Option<(&'static str, Instant)>,
-}
-
 /// One window being carried by its preview.
 struct Carry {
     hw: isize,
@@ -136,7 +113,6 @@ struct State {
     shot: Option<Shot>,
     shot_down: Option<(f32, f32)>,
     code: Option<Code>,
-    draw: Option<Draw>,
     /// Print Screen or Win+Shift+S was pressed: the next picture on the clipboard is a screenshot
     snap: Option<Instant>,
     /// a paste waits for the keys to be let go: (window, since)
@@ -154,13 +130,6 @@ thread_local! {
 static CODES: Mutex<Vec<(String, String)>> = Mutex::new(vec![]);
 /// Is the login-code worker wanted?
 static CODES_ON: AtomicBool = AtomicBool::new(false);
-
-const INKS: [u32; 6] = [0xFF3B30, 0xFF9F0A, 0xFFD60A, 0x30D158, 0x0A84FF, 0xFFFFFF];
-const WIDTHS: [f32; 3] = [3.0, 6.0, 12.0];
-
-fn rgb(c: u32) -> C {
-    C(((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0, 1.0)
-}
 
 fn main_hwnd() -> HWND {
     HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)
@@ -382,11 +351,10 @@ fn draw_win(w: &mut Win, st: &mut State, c: &Cx) {
         Kind::Switch => frames = draw_switch(cv, t, st, &mut w.bmps, full, s, hover, &mut hits),
         Kind::Shot => draw_shot(cv, t, st, &mut w.bmps, full, s, hover, &mut hits),
         Kind::Code => draw_code(cv, t, st, full, s, hover, &mut hits),
-        Kind::Draw => draw_pen(cv, t, st, &mut w.bmps, full, s, hover, &mut hits),
     }
     if let Some(p) = pressed
         && let Some((r, _)) = hits.iter().find(|(_, a)| *a == p)
-        && !matches!(p, Act::Paper | Act::ShotPic)
+        && !matches!(p, Act::ShotPic)
     {
         cv.fill_round(*r, 10.0 * s, t.press);
     }
@@ -416,7 +384,7 @@ fn draw_win(w: &mut Win, st: &mut State, c: &Cx) {
     if !w.shown {
         w.shown = true;
         unsafe {
-            let _ = ShowWindow(w.surf.hwnd, if w.kind == Kind::Clip || w.kind == Kind::Draw { SW_SHOW } else { SW_SHOWNA });
+            let _ = ShowWindow(w.surf.hwnd, if w.kind == Kind::Clip { SW_SHOW } else { SW_SHOWNA });
         }
     }
 }
@@ -1042,7 +1010,7 @@ fn switch_click(a: Act) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// a screenshot that waits on the bar, and its pen
+// a screenshot that waits on the bar
 
 /// Where a screenshot is kept for dragging out: a file of its own in the bar's temporary folder.
 fn shot_file() -> std::path::PathBuf {
@@ -1096,7 +1064,7 @@ fn draw_shot(cv: &Canvas, t: &Theme, st: &mut State, bmps: &mut HashMap<String, 
         hits.push((f, Act::ShotPic));
     }
     let row = R::new(pad, full.h - pad - 34.0 * s, full.w - 2.0 * pad, 34.0 * s);
-    let words = if sh.saved { "Saved to Screenshots" } else if hover == Some(Act::ShotPic) { "Drag it out, or click to draw" } else { "Screenshot copied" };
+    let words = if sh.saved { "Saved to Screenshots" } else if hover == Some(Act::ShotPic) { "Drag it out, or click to edit" } else { "Screenshot copied" };
     cv.text(words, R::new(row.x + 4.0 * s, row.y, row.w - 3.0 * 32.0 * s, row.h), 12.0 * s, 500, Align::Left, t.text2);
     let b = 30.0 * s;
     let mut x = row.r() - b;
@@ -1107,22 +1075,6 @@ fn draw_shot(cv: &Canvas, t: &Theme, st: &mut State, bmps: &mut HashMap<String, 
 }
 
 fn shot_tick() {
-    let mut repaint_draw = false;
-    let draw_waiting = ST.with_borrow_mut(|st| match st.draw.as_mut() {
-        Some(d) => match d.said {
-            Some((_, at)) if at.elapsed() >= Duration::from_secs(2) => {
-                d.said = None;
-                repaint_draw = true;
-                false
-            }
-            Some(_) => is_open(Kind::Draw),
-            None => false,
-        },
-        None => false,
-    });
-    if repaint_draw && is_open(Kind::Draw) {
-        paint(Kind::Draw);
-    }
     let hovered = ST.with_borrow(|st| st.wins.iter().any(|w| w.kind == Kind::Shot && w.hover.is_some()));
     let shot_done = ST.with_borrow_mut(|st| match st.shot.as_mut() {
         None => true,
@@ -1137,14 +1089,10 @@ fn shot_tick() {
         close(Kind::Shot);
         ST.with_borrow_mut(|st| {
             st.shot_down = None;
-            if st.draw.is_none() {
-                st.shot = None;
-            }
+            st.shot = None;
         });
-        if !draw_waiting {
-            unsafe {
-                let _ = KillTimer(Some(main_hwnd()), T_SHOT);
-            }
+        unsafe {
+            let _ = KillTimer(Some(main_hwnd()), T_SHOT);
         }
     }
 }
@@ -1209,177 +1157,25 @@ fn shot_click(a: Act) {
             paint(Kind::Shot);
         }
         Act::ShotEdit | Act::ShotPic => {
-            let img = ST.with_borrow(|st| st.shot.as_ref().map(|s| s.img.clone()));
+            let file = ST.with_borrow_mut(|st| st.shot.take()).map(|s| s.file.display().to_string());
             close(Kind::Shot);
-            if let Some(img) = img {
-                open_pen(img);
+            if let Some(f) = file {
+                edit(f);
             }
         }
         _ => {}
     }
 }
 
-fn open_pen(img: Arc<rtbcore::icons::Image>) {
-    let Some(mon) = front_monitor() else { return };
-    let s = mon.scale();
-    let (mw, mh) = ((mon.work.right - mon.work.left) as f32, (mon.work.bottom - mon.work.top) as f32);
-    let bar = 56.0 * s;
-    let pad = 14.0 * s;
-    let room = R::new(0.0, 0.0, mw * 0.82 - 2.0 * pad, mh * 0.82 - bar - 2.0 * pad);
-    let f = fit(img.w, img.h, room);
-    let w = (f.w + 2.0 * pad).max(560.0 * s).round();
-    let h = (f.h + bar + 2.0 * pad).round();
-    let x = mon.work.left + ((mw - w) / 2.0) as i32;
-    let y = mon.work.top + ((mh - h) / 2.0) as i32;
-    ST.with_borrow_mut(|st| st.draw = Some(Draw { img, strokes: vec![], ink: 0, width: 1, paper: R::default(), k: 1.0, drawing: false, said: None }));
-    if make(Kind::Draw, x, y, w as i32, h as i32, s, true) {
-        paint(Kind::Draw);
-        if let Some(h) = hwnd_of(Kind::Draw) {
-            force_foreground(h);
+/// Windows' own Snipping Tool opens the picture (Sajjad 2026-12-26: no editor of ours). Without it: what opens pictures.
+fn edit(file: String) {
+    std::thread::spawn(move || {
+        let _com = util::Com::init();
+        if let Err(e) = rtbcore::apps::open_files_with("Microsoft.ScreenSketch_8wekyb3d8bbwe!App", std::slice::from_ref(&file)) {
+            rtbcore::taskbar::log(&format!("Snipping Tool did not open the screenshot: {e}"));
+            shell_open(&file);
         }
-    }
-}
-
-/// A stroke: lines between its points, round at every point.
-fn stroke(cv: &Canvas, pts: &[(f32, f32)], c: C, w: f32) {
-    if pts.len() == 1 {
-        cv.circle(pts[0].0, pts[0].1, w / 2.0, c, true, 0.0);
-        return;
-    }
-    cv.polyline(pts, c, w);
-    for p in pts {
-        cv.circle(p.0, p.1, w / 2.0, c, true, 0.0);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_pen(cv: &Canvas, t: &Theme, st: &mut State, bmps: &mut HashMap<String, ID2D1Bitmap>, full: R, s: f32, hover: Option<Act>, hits: &mut Vec<(R, Act)>) {
-    let Some(d) = st.draw.as_mut() else { return };
-    let pad = 14.0 * s;
-    let bar = 56.0 * s;
-    // the tools: colours, widths, then undo, copy, save, close
-    let mut x = pad;
-    let cy = pad + 18.0 * s;
-    for (i, c) in INKS.iter().enumerate() {
-        let r = R::new(x, cy - 15.0 * s, 30.0 * s, 30.0 * s);
-        if hover == Some(Act::Ink(i)) {
-            cv.fill_round(r, 15.0 * s, t.hover);
-        }
-        cv.circle(r.cx(), r.cy(), 9.0 * s, rgb(*c), true, 0.0);
-        cv.circle(r.cx(), r.cy(), 9.0 * s, t.line, false, 1.0);
-        if d.ink == i {
-            cv.circle(r.cx(), r.cy(), 13.0 * s, t.accent, false, 2.0 * s);
-        }
-        hits.push((r, Act::Ink(i)));
-        x += 34.0 * s;
-    }
-    x += 10.0 * s;
-    for (i, w) in WIDTHS.iter().enumerate() {
-        let r = R::new(x, cy - 15.0 * s, 30.0 * s, 30.0 * s);
-        if hover == Some(Act::Width(i)) || d.width == i {
-            cv.fill_round(r, 15.0 * s, if d.width == i { t.accent.a(0.2) } else { t.hover });
-        }
-        cv.circle(r.cx(), r.cy(), (w * 0.5 * s).max(1.5 * s), t.text, true, 0.0);
-        hits.push((r, Act::Width(i)));
-        x += 34.0 * s;
-    }
-    let b = 34.0 * s;
-    let mut rx = full.w - pad - b;
-    for (gl, act) in [(0xE711, Act::Close), (0xE74E, Act::Save), (0xE8C8, Act::Copy), (0xE7A7, Act::Undo)] {
-        icon_btn(cv, t, R::new(rx, cy - b / 2.0, b, b), gl, act, hover, s, t.text, hits);
-        rx -= b + 4.0 * s;
-    }
-    if let Some((words, at)) = d.said
-        && at.elapsed() < Duration::from_secs(2)
-    {
-        cv.text(words, R::new(x + 10.0 * s, cy - 12.0 * s, rx - x - 10.0 * s, 24.0 * s), 12.5 * s, 600, Align::Center, t.accent);
-    }
-    // the picture, and what was drawn on it
-    let room = R::new(pad, bar, full.w - 2.0 * pad, full.h - bar - pad);
-    let f = fit(d.img.w, d.img.h, room);
-    d.paper = f;
-    d.k = f.w / d.img.w.max(1) as f32;
-    if let Some(bmp) = pic_bmp(cv, bmps, "pen", &d.img) {
-        let round = cv.clip_round(f, 8.0 * s);
-        cv.bitmap(&bmp, f, 1.0);
-        cv.clip(f);
-        for (ink, w, pts) in &d.strokes {
-            let p: Vec<(f32, f32)> = pts.iter().map(|(x, y)| (f.x + x * d.k, f.y + y * d.k)).collect();
-            stroke(cv, &p, rgb(INKS[*ink]), WIDTHS[*w] * s);
-        }
-        cv.unclip();
-        if round {
-            cv.pop_layer();
-        }
-    }
-    hits.push((f, Act::Paper));
-}
-
-/// The picture with its strokes at its own size, as pixels.
-fn pen_result(d: &Draw, dev: &'static Dev) -> Option<rtbcore::icons::Image> {
-    let cv = Canvas::new(dev).ok()?;
-    let off = Offscreen::new(&cv, d.img.w, d.img.h).ok()?;
-    let bmp = cv.make_bitmap(d.img.w, d.img.h, &d.img.px)?;
-    unsafe {
-        cv.dc.BeginDraw();
-        cv.clear(C(0.0, 0.0, 0.0, 0.0));
-    }
-    let r = R::new(0.0, 0.0, d.img.w as f32, d.img.h as f32);
-    cv.bitmap(&bmp, r, 1.0);
-    // the strokes were as wide on the screen as they look: as wide in the picture
-    let k = 1.0 / d.k.max(0.01);
-    let s = monitors::list().into_iter().find(|m| m.primary).map(|m| m.scale()).unwrap_or(1.0);
-    for (ink, w, pts) in &d.strokes {
-        stroke(&cv, pts, rgb(INKS[*ink]), WIDTHS[*w] * s * k);
-    }
-    unsafe {
-        cv.dc.EndDraw(None, None).ok()?;
-    }
-    let px = off.read(&cv).ok()?;
-    Some(rtbcore::icons::Image { w: d.img.w, h: d.img.h, px })
-}
-
-fn pen_click(a: Act) {
-    match a {
-        Act::Ink(i) => ST.with_borrow_mut(|st| st.draw.iter_mut().for_each(|d| d.ink = i)),
-        Act::Width(i) => ST.with_borrow_mut(|st| st.draw.iter_mut().for_each(|d| d.width = i)),
-        Act::Undo => ST.with_borrow_mut(|st| {
-            st.draw.iter_mut().for_each(|d| {
-                d.strokes.pop();
-            })
-        }),
-        Act::Copy | Act::Save => {
-            let Some(dev) = with_app(|a| a.dev) else { return };
-            let img = ST.with_borrow(|st| st.draw.as_ref().and_then(|d| pen_result(d, dev)));
-            let Some(img) = img else { return };
-            let said = if a == Act::Copy {
-                let ok = cliphist::write(main_hwnd(), &Body::Pic(Arc::new(img.clone()), Arc::new(cliphist::shrink(&img, cliphist::THUMB))));
-                if ok { "Copied" } else { "Could not copy" }
-            } else {
-                let to = screenshots_dir().join(shot_file().file_name().unwrap_or_default());
-                if rtbcore::icons::save_png(&img, &to.display().to_string()).is_ok() { "Saved to Screenshots" } else { "Could not save" }
-            };
-            ST.with_borrow_mut(|st| st.draw.iter_mut().for_each(|d| d.said = Some((said, Instant::now()))));
-            unsafe {
-                // the words go away by themselves
-                SetTimer(Some(main_hwnd()), T_SHOT, 250, None);
-            }
-        }
-        Act::Close => {
-            close(Kind::Draw);
-            ST.with_borrow_mut(|st| {
-                st.draw = None;
-                st.shot = None;
-            });
-            return;
-        }
-        _ => return,
-    }
-    paint(Kind::Draw);
-}
-
-fn pen_at(x: f32, y: f32) -> Option<(f32, f32)> {
-    ST.with_borrow(|st| st.draw.as_ref().filter(|d| d.paper.has(x, y)).map(|d| ((x - d.paper.x) / d.k, (y - d.paper.y) / d.k)))
+    });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1598,14 +1394,13 @@ fn click(kind: Kind, a: Act) {
         Kind::Switch => switch_click(a),
         Kind::Shot => shot_click(a),
         Kind::Code => code_click(),
-        Kind::Draw => pen_click(a),
     }
 }
 
 unsafe extern "system" fn pop_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let Some(kind) = kind_of(h) else { return unsafe { DefWindowProcW(h, m, wp, lp) } };
     match m {
-        WM_MOUSEACTIVATE if !matches!(kind, Kind::Clip | Kind::Draw) => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE if kind != Kind::Clip => return LRESULT(MA_NOACTIVATE as isize),
         WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && kind == Kind::Clip => {
             // the list closes when another window takes the keys
             let born = ST.with_borrow(|st| st.wins.iter().find(|w| w.kind == kind).map(|w| w.born.elapsed()));
@@ -1618,12 +1413,6 @@ unsafe extern "system" fn pop_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         WM_CLOSE => {
             close(kind);
-            if kind == Kind::Draw {
-                ST.with_borrow_mut(|st| {
-                    st.draw = None;
-                    st.shot = None;
-                });
-            }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -1632,18 +1421,7 @@ unsafe extern "system" fn pop_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 let _ = TrackMouseEvent(&mut tme);
             }
             let (x, y) = lparam_xy(lp);
-            // the pen draws; a screenshot pressed and moved goes out as its file
-            if kind == Kind::Draw && ST.with_borrow(|st| st.draw.as_ref().is_some_and(|d| d.drawing)) {
-                if let Some(p) = pen_at(x, y) {
-                    ST.with_borrow_mut(|st| {
-                        if let Some(s) = st.draw.as_mut().and_then(|d| d.strokes.last_mut()) {
-                            s.2.push(p);
-                        }
-                    });
-                    paint(kind);
-                }
-                return LRESULT(0);
-            }
+            // a screenshot pressed and moved goes out as its file
             if kind == Kind::Shot && ST.with_borrow(|st| st.wins.iter().any(|w| w.kind == kind && w.pressed == Some(Act::ShotPic))) && wp.0 & 1 == 1 {
                 let far = ST.with_borrow(|st| st.shot_down.is_some_and(|(dx, dy)| (x - dx).hypot(y - dy) >= 6.0));
                 if far {
@@ -1670,22 +1448,6 @@ unsafe extern "system" fn pop_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let a = hit_at(h, lp);
-            if kind == Kind::Draw && a == Some(Act::Paper) {
-                let (x, y) = lparam_xy(lp);
-                if let Some(p) = pen_at(x, y) {
-                    ST.with_borrow_mut(|st| {
-                        if let Some(d) = st.draw.as_mut() {
-                            d.drawing = true;
-                            d.strokes.push((d.ink, d.width, vec![p]));
-                        }
-                    });
-                    unsafe {
-                        SetCapture(h);
-                    }
-                    paint(kind);
-                }
-                return LRESULT(0);
-            }
             set_pressed(kind, a);
             if kind == Kind::Shot {
                 let (x, y) = lparam_xy(lp);
@@ -1703,9 +1465,6 @@ unsafe extern "system" fn pop_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             if kind == Kind::Shot {
                 ST.with_borrow_mut(|st| st.shot_down = None);
-            }
-            if kind == Kind::Draw && ST.with_borrow_mut(|st| st.draw.as_mut().map(|d| std::mem::take(&mut d.drawing)).unwrap_or(false)) {
-                return LRESULT(0);
             }
             let pressed = ST.with_borrow(|st| st.wins.iter().find(|w| w.kind == kind).and_then(|w| w.pressed));
             set_pressed(kind, None);
@@ -1725,23 +1484,8 @@ unsafe extern "system" fn pop_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = VIRTUAL_KEY(wp.0 as u16);
-            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-            match kind {
-                Kind::Clip if clip_keys(vk) => return LRESULT(0),
-                Kind::Draw => {
-                    let act = match vk {
-                        VK_ESCAPE => Some(Act::Close),
-                        _ if ctrl && vk.0 == 0x5A => Some(Act::Undo),
-                        _ if ctrl && vk.0 == 0x43 => Some(Act::Copy),
-                        _ if ctrl && vk.0 == 0x53 => Some(Act::Save),
-                        _ => None,
-                    };
-                    if let Some(a) = act {
-                        pen_click(a);
-                        return LRESULT(0);
-                    }
-                }
-                _ => {}
+            if kind == Kind::Clip && clip_keys(vk) {
+                return LRESULT(0);
             }
         }
         WM_CHAR if kind == Kind::Clip => {
@@ -1749,19 +1493,6 @@ unsafe extern "system" fn pop_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 clip_char(c);
             }
             return LRESULT(0);
-        }
-        WM_SETCURSOR if kind == Kind::Draw => {
-            let mut pt = POINT::default();
-            unsafe {
-                let _ = GetCursorPos(&mut pt);
-                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut pt);
-            }
-            if pen_at(pt.x as f32, pt.y as f32).is_some() {
-                unsafe {
-                    SetCursor(LoadCursorW(None, IDC_CROSS).ok());
-                }
-                return LRESULT(1);
-            }
         }
         _ => {}
     }

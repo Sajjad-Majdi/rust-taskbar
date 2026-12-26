@@ -54,13 +54,10 @@ pub struct CarryApp {
     ghost: Ghost,
 }
 
-/// The cells a pull adds: `far` is its way in cells, `now` what it has added so far. That holds until the hand is
-/// well past the middle, so nothing flickers there; a small group (`small`) opens a little sooner.
-fn cells(far: f32, now: i32, small: bool) -> i32 {
-    if small && now <= 0 && far > 0.45 {
-        return far.round().max(1.0) as i32;
+impl Carry {
+    pub fn is_group(&self) -> bool {
+        matches!(self.item, Fav::Group(_))
     }
-    if (far - now as f32).abs() > 0.6 { far.round() as i32 } else { now }
 }
 
 impl Menu {
@@ -201,7 +198,7 @@ impl Menu {
     fn start_carry(&mut self, c: Carry) {
         let cx = self.cx.clone();
         self.set_cur(None, By::None);
-        self.edge_look(None);
+        self.grip_look(None);
         let sub = c.sub.clone();
         if let Some(t) = self.carried_tile(&c) {
             match &sub {
@@ -495,10 +492,6 @@ impl Menu {
                 self.hold = Some(Hold::App(c));
                 self.drop_it();
             }
-            h @ Some(Hold::Edge { on: true, .. }) => {
-                self.hold = h;
-                self.end_edge(false);
-            }
             Some(Hold::Line { was, .. }) => {
                 let cx = self.cx.clone();
                 self.split_to(was * cx.z.s);
@@ -512,10 +505,11 @@ impl Menu {
         }
     }
 
-    // ---- the edges of a group
+    // ---- where a group is taken
 
-    /// The group whose edge or corner is under the pointer: (its key, which one).
-    pub fn edge_at(&self, x: f32, y: f32) -> Option<(u32, Grab)> {
+    /// The group that is carried from here: its rim, or a place in it where nothing stands (Sajjad 2026-12-26: he found
+    /// no way to move one; its size is chosen in its menu, so the rim pulls no size any more).
+    pub fn grip_at(&self, x: f32, y: f32) -> Option<u32> {
         if self.view != View::Home || self.group.is_some() {
             return None;
         }
@@ -523,10 +517,11 @@ impl Menu {
         if y < w.y || y >= w.b() {
             return None;
         }
-        let (x, y) = (x - w.x, y - w.y + self.s.home.fav.y.to);
-        self.s.home.tiles.iter().find_map(|t| Some((t.key.strip_prefix("g:")?.parse().ok()?, t.grab_at(&self.cx, x - t.x, y - t.y)?)))
+        let (tx, ty) = (x - w.x, y - w.y + self.s.home.fav.y.to);
+        let rim = self.s.home.tiles.iter().find(|t| t.on_rim(&self.cx, tx - t.x, ty - t.y)).and_then(|t| t.key.strip_prefix("g:")?.parse().ok());
+        rim.or_else(|| self.over_group(x, y).filter(|_| self.hit(x, y).is_none()))
     }
-    /// The group the pointer is over at all: its bars are seen.
+    /// The group the pointer is over at all: its bar is seen.
     pub fn over_group(&self, x: f32, y: f32) -> Option<u32> {
         if self.view != View::Home || self.group.is_some() {
             return None;
@@ -538,92 +533,20 @@ impl Menu {
         let (x, y) = (x - w.x, y - w.y + self.s.home.fav.y.to);
         self.s.home.tiles.iter().find(|t| t.plate.is_some() && x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h).and_then(|t| t.key[2..].parse().ok())
     }
-    /// `now`: this group's bars are seen, and which of them is under the mouse.
-    pub fn edge_look(&mut self, now: Option<(u32, Option<Grab>)>) {
-        if self.hover_edge == now {
+    /// `now`: this group's bar is seen, and whether the hand would take the group here.
+    pub fn grip_look(&mut self, now: Option<(u32, bool)>) {
+        if self.hover_grip == now {
             return;
         }
-        let old = std::mem::replace(&mut self.hover_edge, now);
+        let old = std::mem::replace(&mut self.hover_grip, now);
         let cx = self.cx.clone();
         for t in &mut self.s.home.tiles {
-            let me = |g: &Option<(u32, Option<Grab>)>| g.is_some_and(|g| t.key == format!("g:{}", g.0));
-            let (was, is) = (me(&old), me(&now));
-            if was || is {
-                t.edges(&cx, is, now.filter(|_| is).and_then(|n| n.1), (0.0, 0.0));
+            let me = |g: Option<(u32, bool)>| g.filter(|g| t.key == format!("g:{}", g.0));
+            if me(old).or(me(now)).is_some() {
+                let n = me(now);
+                t.grip(&cx, n.is_some(), n.is_some_and(|n| n.1));
             }
         }
-    }
-    /// The block follows the hand, a cell at a time; the others make room.
-    pub fn pull_edge(&mut self, x: f32, y: f32) {
-        let cx = self.cx.clone();
-        let Some(Hold::Edge { group, grab, x: x0, y: y0, from, by, before, on }) = &mut self.hold else { return };
-        let (g, grab, from, cols) = (*group, *grab, *from, cx.z.cols);
-        let far = ((x - *x0) * grab.x as f32 / cx.z.cw, if grab.low { (y - *y0) / cx.z.ch } else { 0.0 });
-        let was = favs::stretch(from, by.0, by.1, cols);
-        *by = (cells(far.0, by.0, from == (1, 1)), cells(far.1, by.1, from == (1, 1)));
-        let to = favs::stretch(from, by.0, by.1, cols);
-        let first = !std::mem::replace(on, true);
-        // (always from the list as it was: back at the old size everything stands where it stood)
-        let new = (to != was).then(|| favs::set_span(before, g, to, grab.x < 0, cols));
-        // what is left of the way: the bar gives a little
-        let rest = |far: f32, a: usize, b: usize, cell: f32| clamp((far - (b as f32 - a as f32)) * cell * 0.08, -cx.z.p(10.0), cx.z.p(10.0));
-        let pull = (if grab.x == 0 { 0.0 } else { rest(far.0, from.0, to.0, cx.z.cw) * grab.x as f32 }, if grab.low { rest(far.1, from.1, to.1, cx.z.ch) } else { 0.0 });
-        let key = format!("g:{g}");
-        if first {
-            self.set_cur(None, By::None);
-            if let Some(t) = self.s.home.tiles.iter_mut().find(|t| t.key == key) {
-                t.pulled(&cx, true);
-            }
-        }
-        if let Some(v) = new {
-            self.favs = v;
-            self.draw_favs(None);
-        }
-        let w = self.window(List::Fav);
-        let sc = self.s.home.fav.y.to;
-        let mut at = None;
-        if let Some(t) = self.s.home.tiles.iter_mut().find(|t| t.key == key) {
-            t.edges(&cx, true, Some(grab), pull);
-            let small = t.plate.as_ref().is_some_and(|p| p.grid.small);
-            let mid = if grab.x == 0 { t.w / 2.0 } else { t.edge_x(&cx, grab.x < 0, small) + cx.z.p(8.0) };
-            at = Some((w.x + t.x + mid, w.y + (t.y - sc).max(0.0) + cx.z.p(2.0)));
-        }
-        if let Some((x, y)) = at {
-            let words = if to == (1, 1) { "Small".to_string() } else { format!("{} \u{d7} {}", to.0, to.1) };
-            let (lo, hi) = self.sides();
-            self.tip.show(&cx, &words, x, y, lo, hi);
-        }
-    }
-    /// Let go of the edge. `keep`: the new size stays (one step for undo), else the old one comes back.
-    pub fn end_edge(&mut self, keep: bool) {
-        let Some(Hold::Edge { group: g, before, .. }) = self.hold.take() else { return };
-        let cx = self.cx.clone();
-        self.hide_tip();
-        if !keep {
-            self.favs = before.clone();
-            self.draw_favs(None);
-        }
-        let key = format!("g:{g}");
-        let mut see = None;
-        if let Some(t) = self.s.home.tiles.iter_mut().find(|t| t.key == key) {
-            t.pulled(&cx, false);
-            t.edges(&cx, false, None, (0.0, 0.0));
-            see = Some((t.y, t.y + t.h));
-        }
-        self.hover_edge = None;
-        if self.favs == before {
-            return;
-        }
-        // the whole group is seen
-        if let Some((a, b)) = see {
-            let (y, h) = (self.s.home.fav.y.to, self.s.home.fav.h);
-            let to = if b > y + h { b - h } else if a < y { a } else { y };
-            self.s.home.fav.to(&cx.k, to, bez(280.0, 0.2, 0.9, 0.3, 1.0));
-        }
-        let now = std::mem::replace(&mut self.favs, before);
-        self.keep(0, None, None);
-        self.favs = now;
-        self.tell_favs();
     }
 
     // ---- scroll bars
@@ -653,19 +576,5 @@ impl Menu {
         let b = self.bar(l);
         let r = b.thumb(&cx, part);
         (b.on && R::new(w.x + r.x, w.y - b.top + r.y, r.w, r.h).has(x, y)).then_some(l)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_pull_goes_cell_by_cell_and_does_not_flicker() {
-        assert_eq!([0.0, 0.5, 0.61, 1.7, -0.7].map(|f| cells(f, 0, false)), [0, 0, 1, 2, -1]);
-        // back only when it is well back
-        assert_eq!([0.5, 0.41, 0.39].map(|f| cells(f, 1, false)), [1, 1, 0]);
-        assert_eq!([0.4, 0.46, -0.9].map(|f| cells(f, 0, true)), [0, 1, -1]);
-        assert_eq!((cells(0.41, 1, true), cells(0.39, 1, true)), (1, 0));
     }
 }

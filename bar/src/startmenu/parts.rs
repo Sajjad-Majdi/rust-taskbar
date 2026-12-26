@@ -148,14 +148,6 @@ pub struct Grid {
     pub card: bool,
 }
 
-/// What of a group's frame the hand has: a side, the bottom, or a corner (both).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Grab {
-    /// -1 the left side, 1 the right one, 0 none
-    pub x: i32,
-    pub low: bool,
-}
-
 pub struct Plate {
     pub shape: Shape,
     /// the ring when something would be dropped here
@@ -475,8 +467,8 @@ pub struct Tile {
     ring: Option<Shape>,
     pub name: Label,
     pub plate: Option<Plate>,
-    /// the bars that show where it can be pulled: left, right, below
-    edges: Option<[Shape; 3]>,
+    /// the bar on a big group's upper rim: here it is taken to carry it
+    grip: Option<Shape>,
     /// its place on the grid, in pixels
     pub x: f32,
     pub y: f32,
@@ -502,7 +494,7 @@ impl Tile {
         into.InsertAtTop(&root.v)?;
         let name = Label::new(k, cx.t.tx)?;
         kids.InsertAtTop(&name.pic.sprite)?;
-        Ok(Tile { key: key.to_string(), root, rise, wrap, kids, icon: None, plus: None, ring: None, name, plate: None, edges: None, x: 0.0, y: 0.0, w: 0.0, h: 0.0, on: false })
+        Ok(Tile { key: key.to_string(), root, rise, wrap, kids, icon: None, plus: None, ring: None, name, plate: None, grip: None, x: 0.0, y: 0.0, w: 0.0, h: 0.0, on: false })
     }
 
     /// The middle of its icon.
@@ -566,17 +558,14 @@ impl Tile {
                     let c = k.group()?;
                     self.kids.InsertAtBottom(&c)?;
                     self.plate = Some(Plate::new(cx, &c.Children()?)?);
-                    let bar = || Shape::new(k, z.p(2.5), cx.t.tx2, None);
-                    let mut e = [bar()?, bar()?, bar()?];
-                    for (i, s) in e.iter_mut().enumerate() {
-                        let (w, h) = if i == 2 { (z.p(28.0), z.p(5.0)) } else { (z.p(5.0), z.p(28.0)) };
-                        s.n.to_wh(k, w, h, How::Now);
-                        s.n.pivot(w / 2.0, h / 2.0);
-                        s.n.go(k, P::O, 0.0, How::Now);
-                        s.n.go(k, P::S, 0.5, How::Now);
-                        self.kids.InsertAtTop(&s.n.v)?;
-                    }
-                    self.edges = Some(e);
+                    let (w, h) = (z.p(30.0), z.p(5.0));
+                    let mut s = Shape::new(k, h / 2.0, cx.t.tx2, None)?;
+                    s.n.to_wh(k, w, h, How::Now);
+                    s.n.pivot(w / 2.0, h / 2.0);
+                    s.n.go(k, P::O, 0.0, How::Now);
+                    s.n.go(k, P::S, 0.5, How::Now);
+                    self.kids.InsertAtTop(&s.n.v)?;
+                    self.grip = Some(s);
                 }
                 let (px, py, pw, ph) = Self::plate_at(cx, grid.small, w, h);
                 if let Some(p) = &mut self.plate {
@@ -587,9 +576,8 @@ impl Tile {
                 let first = self.name.x == 0.0;
                 let (nx, ny) = (((w - r) / 2.0).round(), if grid.small { under } else { z.gname_y(h) });
                 self.name.place(k, nx, ny, named);
-                let at = self.bars(cx);
-                for (e, (x, y)) in self.edges.iter_mut().flatten().zip(at) {
-                    e.n.to_xy(k, x, y, if first { How::Now } else { how });
+                if let Some(g) = &mut self.grip {
+                    g.n.to_xy(k, (px + pw / 2.0 - z.p(15.0)).round(), py - z.p(2.0), if first { How::Now } else { how });
                 }
             }
         }
@@ -601,63 +589,20 @@ impl Tile {
         let z = &cx.z;
         if small { (((w - z.ic) / 2.0).round(), z.top, z.ic, z.ic) } else { (z.p(4.0), z.p(4.0), w - 2.0 * z.p(4.0), z.gname_y(h) - z.p(6.0)) }
     }
-    /// Where the bars stand: on the left and the right edge of the plate, and on the one below.
-    fn bars(&self, cx: &Cx) -> [(f32, f32); 3] {
+    /// The rim of a big group (from the tile's corner): it is carried by it. A small one is carried as a whole.
+    pub fn on_rim(&self, cx: &Cx, x: f32, y: f32) -> bool {
         let z = &cx.z;
-        let (small, px, low, pw) = self.plate.as_ref().map_or((true, 0.0, 0.0, 0.0), |p| (p.grid.small, p.x, p.y + p.h, p.w));
-        let y = z.p(4.0) + ((z.gname_y(self.h) - z.p(6.0)) / 2.0 - z.p(14.0)).round();
-        let side = |left: bool| (self.edge_x(cx, left, small) + z.p(5.5), y);
-        [side(true), side(false), ((px + pw / 2.0 - z.p(14.0)).round(), low + if small { z.p(1.0) } else { -z.p(2.0) })]
+        let Some(p) = self.plate.as_ref().filter(|p| !p.grid.small) else { return false };
+        let (x, y, out, side) = (x - p.x, y - p.y, z.p(6.0), z.p(8.0));
+        x >= -out && x < p.w + out && y >= -out && y < p.h + out && (x < side || x >= p.w - side || y < side || y >= p.h - out)
     }
-    /// What the pointer would pull here (from the tile's corner).
-    pub fn grab_at(&self, cx: &Cx, x: f32, y: f32) -> Option<Grab> {
-        let z = &cx.z;
-        let p = self.plate.as_ref()?;
-        let (small, low) = (p.grid.small, p.y + p.h);
-        // (a small one's name comes close under its picture)
-        let (up, down) = if small { (z.p(3.0), z.p(7.0)) } else { (z.p(6.0), z.p(6.0)) };
-        if y < z.p(4.0) || y >= low + down {
-            return None;
-        }
-        let side = [-1, 1].into_iter().find(|s| {
-            let ex = self.edge_x(cx, *s < 0, small);
-            x >= ex && x < ex + z.p(16.0)
-        });
-        match side {
-            Some(s) => Some(Grab { x: s, low: y >= low - z.p(10.0) }),
-            None => (y >= low - up && x >= p.x && x < p.x + p.w).then_some(Grab { x: 0, low: true }),
-        }
-    }
-    /// The 16 pixels where the edge can be pulled.
-    pub fn edge_x(&self, cx: &Cx, left: bool, small: bool) -> f32 {
-        let z = &cx.z;
-        let w16 = z.p(16.0);
-        let half = (z.ic / 2.0).round() + z.p(17.0);
-        match (small, left) {
-            (false, true) => -z.p(4.0),
-            (false, false) => self.w + z.p(4.0) - w16,
-            (true, true) => (self.w / 2.0).round() - half,
-            (true, false) => (self.w / 2.0).round() + half - w16,
-        }
-    }
-    /// The bars: seen, what is under the mouse (a corner: two of them), how far they follow the pull.
-    pub fn edges(&mut self, cx: &Cx, seen: bool, on: Option<Grab>, pull: (f32, f32)) {
-        let at = self.bars(cx);
-        let Some(e) = &mut self.edges else { return };
-        for (i, s) in e.iter_mut().enumerate() {
-            let me = on.is_some_and(|g| [g.x < 0, g.x > 0, g.low][i]);
-            s.n.go(&cx.k, P::O, if me { 1.0 } else if seen { 0.6 } else { 0.0 }, ease(150.0));
-            s.n.go(&cx.k, P::S, if me { 1.25 } else if seen { 1.0 } else { 0.5 }, LETGO);
-            s.fill.go(&cx.k, if me { cx.t.acc } else { cx.t.tx2 }, 150.0);
-            let how = if pull != (0.0, 0.0) { How::Spring(60.0, 1.0) } else { GROUP };
-            let (x, y) = if me { (pull.0.round(), pull.1.round()) } else { (0.0, 0.0) };
-            if i == 2 { s.n.go(&cx.k, P::Y, at[i].1 + y, how) } else { s.n.go(&cx.k, P::X, at[i].0 + x, how) }
-        }
-    }
-    /// The frame around a group whose edge is pulled.
-    pub fn pulled(&mut self, cx: &Cx, on: bool) {
-        if let Some(p) = &mut self.plate {
-            p.shape.line(&cx.k, if on { cx.t.acc(0.6) } else { cx.t.line }, 200.0);
+    /// The bar on the rim: seen, and whether the hand would take the group now.
+    pub fn grip(&mut self, cx: &Cx, seen: bool, on: bool) {
+        let seen = seen && self.plate.as_ref().is_some_and(|p| !p.grid.small);
+        if let Some(s) = &mut self.grip {
+            s.n.go(&cx.k, P::O, if !seen { 0.0 } else if on { 1.0 } else { 0.6 }, ease(150.0));
+            s.n.go(&cx.k, P::S, if !seen { 0.5 } else if on { 1.25 } else { 1.0 }, LETGO);
+            s.fill.go(&cx.k, if on { cx.t.acc } else { cx.t.tx2 }, 150.0);
         }
     }
 
@@ -735,8 +680,8 @@ impl Tile {
         if let Some(p) = &mut self.plate {
             p.tint(cx, ms);
         }
-        if let Some(e) = &mut self.edges {
-            e.iter_mut().for_each(|s| s.fill.go(k, cx.t.tx2, ms));
+        if let Some(s) = &mut self.grip {
+            s.fill.go(k, cx.t.tx2, ms);
         }
     }
 }

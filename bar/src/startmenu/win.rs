@@ -513,9 +513,7 @@ unsafe extern "system" fn hand_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     Pointer::Arrow => IDC_ARROW,
                     Pointer::Text => IDC_IBEAM,
                     Pointer::Wide => IDC_SIZEWE,
-                    Pointer::High => IDC_SIZENS,
-                    Pointer::Both(true) => IDC_SIZENESW,
-                    Pointer::Both(false) => IDC_SIZENWSE,
+                    Pointer::Move => IDC_SIZEALL,
                 };
                 if let Ok(c) = LoadCursorW(None, c) {
                     SetCursor(Some(c));
