@@ -131,6 +131,11 @@ static CODES: Mutex<Vec<(String, String)>> = Mutex::new(vec![]);
 /// Is the login-code worker wanted?
 static CODES_ON: AtomicBool = AtomicBool::new(false);
 
+/// Is one of these windows on the screen?
+pub(super) fn any_open() -> bool {
+    ST.with_borrow(|st| !st.wins.is_empty())
+}
+
 fn main_hwnd() -> HWND {
     HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)
 }

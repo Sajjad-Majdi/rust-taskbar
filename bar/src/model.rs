@@ -1376,6 +1376,8 @@ pub struct Model {
     pub draw_only: Option<crate::gfx::R>,
     /// only this piece of the bar is drawn (motion.rs: the compositor moves the pieces)
     pub part: Option<crate::ui::Part>,
+    /// while a bar is painted whose glass follows the screen behind it (behind.rs): light words there or dark ones
+    pub on_glass: Option<bool>,
     /// the open apps that are not pinned, in the order the user dragged them to (dock keys)
     pub run_order: Vec<String>,
     /// window handle currently hovered by an external file drag over a preview card (G13)
@@ -1447,6 +1449,7 @@ impl Model {
             bar_i: 0,
             draw_only: None,
             part: None,
+            on_glass: None,
             thumbs_sync: false,
             win_badges: HashMap::new(),
             live_icons: HashMap::new(),
@@ -1512,6 +1515,9 @@ impl Model {
     }
 
     pub fn dark(&self) -> bool {
+        if let Some(d) = self.on_glass {
+            return d;
+        }
         match self.cfg.theme {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
@@ -1618,10 +1624,16 @@ impl Model {
         }
     }
 
+    /// The name of an icon in the caches: an app's picture is another one on light glass.
+    pub fn icon_key(&self, key: &str, size: u32) -> String {
+        let light = !self.dark() && (key.starts_with("app:") || key.starts_with("hwnd:") || key.starts_with("exe:"));
+        format!("{size}{}|{key}", if light { "L" } else { "" })
+    }
+
     /// An icon by cache key ("app:<id>", "exe:<path>", "hwnd:<h>", "liveicon:<id>", "overlay:<hicon>:<rev>").
     /// In the live bar (`icon_req_tx.is_some()`), cache misses are dispatched off the UI thread so painting never stalls.
     pub fn icon(&mut self, key: &str, size: u32) -> Option<&Image> {
-        let k = format!("{size}|{key}");
+        let k = self.icon_key(key, size);
         if !self.icons.contains_key(&k) {
             if key.starts_with("thumb:") && !self.thumbs_sync {
                 return None;

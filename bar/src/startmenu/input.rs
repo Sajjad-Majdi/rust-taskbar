@@ -6,8 +6,6 @@ use crate::gfx::R;
 use rtbcore::startmenu::Fav;
 
 const VK_BACK: u16 = 0x08;
-/// So long an app of a group is held until the whole group comes up.
-const HELD: f32 = 0.35;
 const VK_TAB: u16 = 0x09;
 const VK_RETURN: u16 = 0x0D;
 const VK_ESCAPE: u16 = 0x1B;
@@ -127,7 +125,7 @@ impl Menu {
                 let (g, sx, sy) = (*group, *sx, *sy);
                 if (x - sx).hypot(y - sy) >= 7.0 * cx.z.s {
                     self.hold = None;
-                    if self.lift(&Key::Name(g), sx, sy) {
+                    if self.lift(&Key::Tile(format!("g:{g}")), sx, sy) {
                         self.carry_to(x, y);
                     }
                 }
@@ -155,6 +153,7 @@ impl Menu {
                 }
                 return;
             }
+            Some(Hold::Blank(_)) => return,
             None => {}
         }
         if self.pop.open {
@@ -283,7 +282,10 @@ impl Menu {
             self.hold = Some(Hold::Rim { group, x, y });
             return;
         }
-        let Some(i) = hit else { return };
+        let Some(i) = hit else {
+            self.hold = self.blank_at(x, y).map(Hold::Blank);
+            return;
+        };
         self.set_cur(Some(i.key.clone()), By::Mouse);
         if let Some((_, r)) = self.slider_of(&i.key)
             && r.has(x, y)
@@ -300,24 +302,8 @@ impl Menu {
         }
         let hero = self.hero_at(&i, x, y);
         self.hero_hover(hero);
-        self.hold = Some(Hold::Press { key: i.key.clone(), x, y, hero, at: std::time::Instant::now() });
+        self.hold = Some(Hold::Press { key: i.key.clone(), x, y, hero });
         self.press_look(&i.key, true);
-        // an app of a big group: moved at once it is the app that is carried, held for a moment first it is the whole
-        // group (Sajjad 2026-12-26: its apps cover all of it, so there was no place left to take it by)
-        if let Key::Place(g, _) = i.key {
-            self.later(HELD, move |m| m.held(g));
-        }
-    }
-    fn held(&mut self, g: u32) {
-        let (key, x, y) = match &self.hold {
-            Some(Hold::Press { key: key @ Key::Place(k, _), x, y, at, .. }) if *k == g && at.elapsed().as_secs_f32() >= HELD - 0.03 => (key.clone(), *x, *y),
-            _ => return,
-        };
-        if self.lift(&Key::Name(g), x, y) {
-            self.press_look(&key, false);
-            let (x, y) = self.mouse;
-            self.carry_to(x, y);
-        }
     }
     fn slide_to(&mut self, k: &Key, x: f32) {
         if let Some((id, r)) = self.slider_of(k) {
@@ -369,6 +355,9 @@ impl Menu {
                     self.out.push(Out::Act(rtbcore::startmenu::Act::Split(self.split)));
                 }
             }
+            Some(Hold::Blank(g)) if self.blank_at(x, y) == Some(g) => {
+                self.context(&Key::Name(g), Some((x, y)));
+            }
             // not moved: a click like any other on what lies there
             Some(Hold::Rim { .. }) => {
                 if let Some(i) = self.hit(x, y) {
@@ -407,7 +396,12 @@ impl Menu {
             Some(i) => {
                 self.context(&i.key, Some((x, y)));
             }
-            None => self.hide_pop(),
+            None => match self.blank_at(x, y) {
+                Some(g) => {
+                    self.context(&Key::Name(g), Some((x, y)));
+                }
+                None => self.hide_pop(),
+            },
         }
     }
     /// `d`: turns of the wheel, up is more than 0. `fresh`: the first one after a pause.

@@ -414,7 +414,13 @@ pub struct Search {
     pub r: R,
 }
 
+/// what the empty field says: anywhere, and where favourites are chosen
+const WORDS: [&str; 2] = ["Search apps, files, settings and more", "Search your apps"];
+
 impl Search {
+    pub fn words(&mut self, cx: &Cx, apps: bool) {
+        self.ph.set(&cx.k, WORDS[apps as usize], &Sty::new(cx.z.sfs, 400, cx.z.sh), self.r.w);
+    }
     fn new(cx: &Cx, into: &VisualCollection) -> Result<Search> {
         let (k, z, t) = (&cx.k, &cx.z, &cx.t);
         let (rise, c) = Rise::new(cx, 6.0)?;
@@ -434,7 +440,7 @@ impl Search {
         let lh = z.sh;
         let left = z.p(52.0);
         let mut ph = Label::new(k, t.tx2)?;
-        ph.set(k, "Search apps, files, settings and more", &Sty::new(z.sfs, 400, lh), r.w);
+        ph.set(k, WORDS[0], &Sty::new(z.sfs, 400, lh), r.w);
         ph.place(k, r.x + z.p(57.0), r.y, How::Now);
         c.InsertAtTop(&ph.pic.sprite)?;
         let st = Sty::new(z.sfs, 400, lh);
@@ -1191,6 +1197,10 @@ pub struct All {
     pub drows: Vec<AppRow>,
     pub bars: [Bar; 2],
     pub choose: bool,
+    /// only the apps that are looked for are here
+    pub narrow: bool,
+    /// what stands there when no app has the name
+    pub none: Label,
 }
 
 /// The letter an app stands under.
@@ -1266,9 +1276,14 @@ impl All {
         let det = Scroll::new(k, z.bw, gh, z.p(18.0))?;
         kids[2].InsertAtTop(&det.n.v)?;
         panes[1].pivot(z.bw / 2.0, gh / 2.0);
+        let mut none = Label::new(k, t.tx2)?;
+        none.set(k, "No app with this name", &Sty::new(z.nfs, 400, z.ar), z.bw);
+        none.place(k, z.p(55.0), 0.0, How::Now);
+        none.pic.n.go(k, P::O, 0.0, How::Now);
+        list.body.Children()?.InsertAtTop(&none.pic.sprite)?;
         let bars = [Bar::new(cx, &list, z.bw, 0.0, &kids[0])?, Bar::new(cx, &det, z.bw, 0.0, &kids[2])?];
         let panes: [Node; 3] = panes.try_into().map_err(|_| windows::core::Error::empty())?;
-        Ok(All { p, back, seg, seg_plate, seg_thumb, seg_words, sx, sy, done, undo, panes, list, secs: vec![], heads: vec![], rows: vec![], cards: vec![], cards_c: kids[1].clone(), det, drows: vec![], bars, choose: false })
+        Ok(All { p, back, seg, seg_plate, seg_thumb, seg_words, sx, sy, done, undo, panes, list, secs: vec![], heads: vec![], rows: vec![], cards: vec![], cards_c: kids[1].clone(), det, drows: vec![], bars, choose: false, narrow: false, none })
     }
 
     /// Which of the three lists is seen: 0 A to Z, 1 the categories, 2 one category (it opens out of its card).
@@ -1299,6 +1314,40 @@ impl All {
     /// What cannot be seen is not drawn either.
     pub fn rest(&self, which: usize) {
         self.panes.iter().enumerate().for_each(|(i, p)| p.show(i == which));
+    }
+    /// Only these apps, best first, without letters (what is written in the search field of the page where favourites
+    /// are chosen); None: all of them again.
+    pub fn look_for(&mut self, cx: &Cx, ids: Option<&[String]>) {
+        let (k, z) = (&cx.k, &cx.z);
+        let left = z.p(44.0);
+        let w = (z.bw - left) / 3.0;
+        let place = |j: usize, y: f32| (left + (w * (j % 3) as f32).round(), y + (j / 3) as f32 * z.ar);
+        for h in &mut self.heads {
+            h.pic.n.go(k, P::O, ids.is_none() as u8 as f32, ease(120.0));
+        }
+        let high = match ids {
+            Some(v) => {
+                let at: std::collections::HashMap<&str, usize> = v.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+                for r in &mut self.rows {
+                    let to = at.get(r.id.as_str()).map(|j| place(*j, 0.0));
+                    r.found(cx, to);
+                }
+                v.len().div_ceil(3) as f32 * z.ar
+            }
+            None => {
+                for (i, r) in self.rows.iter_mut().enumerate() {
+                    if let Some(s) = self.secs.iter().find(|s| i >= s.first && i < s.first + s.n) {
+                        r.found(cx, Some(place(i - s.first, s.y)));
+                    }
+                }
+                self.secs.last().map_or(0.0, |s| s.y + s.n.div_ceil(3) as f32 * z.ar + z.p(6.0))
+            }
+        };
+        self.narrow = ids.is_some();
+        self.none.pic.n.go(k, P::O, ids.is_some_and(|v| v.is_empty()) as u8 as f32, ease(160.0));
+        self.list.len(k, high);
+        self.list.to(k, 0.0, How::Now);
+        self.bars[0].sync(cx, &self.list);
     }
     pub fn choosing(&mut self, cx: &Cx, on: bool) {
         self.choose = on;

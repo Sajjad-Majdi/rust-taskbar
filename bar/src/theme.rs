@@ -124,7 +124,51 @@ pub fn glass_alpha(dark: bool, transp: u8) -> (f32, f32) {
     if dark { (l(0.92, 0.38), l(0.96, 0.50)) } else { (l(0.95, 0.62), l(0.97, 0.70)) }
 }
 
+/// How well `a` reads on `b` (WCAG: 1 not at all, 21 black on white).
+pub fn contrast(a: C, b: C) -> f32 {
+    let y = |c: C| 0.2126 * to_lin(c.0) + 0.7152 * to_lin(c.1) + 0.0722 * to_lin(c.2) + 0.05;
+    let (a, b) = (y(a), y(b));
+    a.max(b) / a.min(b)
+}
+
+/// `c` lighter (`up`) or darker, in its own hue, until it reads on `bg`.
+fn reads(c: C, bg: C, want: f32, up: bool) -> C {
+    let (mut l, ch, h) = to_oklch(c);
+    let mut c = c;
+    while contrast(c, bg) < want && (0.0..=1.0).contains(&l) {
+        l += if up { 0.02 } else { -0.02 };
+        c = oklch(l.clamp(0.0, 1.0), ch, h).a(c.3);
+    }
+    c
+}
+
 impl Theme {
+    /// Liquid glass on this colour: its own colour goes a little into the glass, and everything on it reads.
+    pub fn over(dark: bool, accent: u32, back: C) -> Theme {
+        let mut t = Theme::styled(dark, accent, 0, 100, true);
+        let (_, c, h) = to_oklch(back);
+        let (gl, _, _) = to_oklch(t.glass);
+        t.glass = oklch(gl, (c * 0.4).min(0.06), h).a(t.glass.3);
+        let bg = back.mix(t.glass.a(1.0), t.glass.3);
+        t.text = reads(t.text, bg, 4.5, dark);
+        t.text2 = reads(t.text2, bg, 3.8, dark);
+        t.text3 = reads(t.text3, bg, 3.0, dark);
+        for c in [&mut t.accent, &mut t.ok, &mut t.warn, &mut t.danger, &mut t.mem] {
+            *c = reads(*c, bg, 3.0, dark);
+        }
+        t.on_accent = if contrast(C::hex(0xF2F8FD), t.accent) > contrast(C::hex(0x04141F), t.accent) { C::hex(0xF2F8FD) } else { C::hex(0x04141F) };
+        t.accent_soft = t.accent.a(t.accent_soft.3);
+        t
+    }
+    /// On the way from this look to another one.
+    pub fn mix(&self, o: &Theme, k: f32) -> Theme {
+        let mut t = if k < 0.5 { *self } else { *o };
+        t.edge = [0, 1, 2].map(|i| self.edge[i].mix(o.edge[i], k));
+        macro_rules! all { ($($f:ident)*) => { $(t.$f = self.$f.mix(o.$f, k);)* } }
+        all!(glass glass_strong sheen sink text text2 text3 accent on_accent accent_soft hover press line track field field_border tile tile_border ok warn danger mem solid);
+        t
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(dark: bool, accent: u32, strength: u8, transp: u8) -> Theme {
         Theme::styled(dark, accent, strength, transp, false)

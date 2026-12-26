@@ -589,12 +589,12 @@ impl Tile {
         let z = &cx.z;
         if small { (((w - z.ic) / 2.0).round(), z.top, z.ic, z.ic) } else { (z.p(4.0), z.p(4.0), w - 2.0 * z.p(4.0), z.gname_y(h) - z.p(6.0)) }
     }
-    /// The rim of a big group (from the tile's corner): it is carried by it. A small one is carried as a whole.
-    pub fn on_rim(&self, cx: &Cx, x: f32, y: f32) -> bool {
+    /// The bar on a big group's upper rim, with some room around it (from the tile's corner): only there it is taken to
+    /// carry it. A small one is carried as a whole.
+    pub fn on_grip(&self, cx: &Cx, x: f32, y: f32) -> bool {
         let z = &cx.z;
         let Some(p) = self.plate.as_ref().filter(|p| !p.grid.small) else { return false };
-        let (x, y, out, side) = (x - p.x, y - p.y, z.p(6.0), z.p(8.0));
-        x >= -out && x < p.w + out && y >= -out && y < p.h + out && (x < side || x >= p.w - side || y < side || y >= p.h - out)
+        (x - p.x - p.w / 2.0).abs() < z.p(26.0) && (y - p.y).abs() < z.p(8.0)
     }
     /// The bar on the rim: seen, and whether the hand would take the group now.
     pub fn grip(&mut self, cx: &Cx, seen: bool, on: bool) {
@@ -834,6 +834,8 @@ pub struct AppRow {
     pub w: f32,
     choose: bool,
     pub fav: bool,
+    /// not among the apps that are looked for
+    pub out: bool,
 }
 
 impl AppRow {
@@ -843,7 +845,7 @@ impl AppRow {
         into.InsertAtTop(&root.v)?;
         let icon = app_icon(k, &cx.ic, id, false)?;
         c.InsertAtTop(&icon.visual())?;
-        let mut r = AppRow { id: id.to_string(), root, icon, name: Label::new(k, cx.t.tx)?, full: name.to_string(), star: None, kids: c, x: 0.0, y: 0.0, w, choose: false, fav: false };
+        let mut r = AppRow { id: id.to_string(), root, icon, name: Label::new(k, cx.t.tx)?, full: name.to_string(), star: None, kids: c, x: 0.0, y: 0.0, w, choose: false, fav: false, out: false };
         r.root.pivot(w / 2.0, z.ar / 2.0);
         r.icon.place(z.p(11.0) + z.ai / 2.0, z.ar / 2.0, z.ai, How::Now);
         r.kids.InsertAtTop(&r.name.pic.sprite)?;
@@ -876,6 +878,18 @@ impl AppRow {
     pub fn at(&mut self, cx: &Cx, x: f32, y: f32) {
         (self.x, self.y) = (x, y);
         self.root.at(&cx.k, x, y);
+    }
+    /// Its place among the apps that are looked for: it glides there, or comes in there; None: it goes away.
+    pub fn found(&mut self, cx: &Cx, to: Option<(f32, f32)>) {
+        let k = &cx.k;
+        let was = std::mem::replace(&mut self.out, to.is_none());
+        if let Some((x, y)) = to {
+            (self.x, self.y) = (x, y);
+            self.root.to_xy(k, x, y, if was { How::Now } else { TILE });
+        }
+        if was != self.out {
+            self.root.go(k, P::O, !self.out as u8 as f32, ease(if self.out { 90.0 } else { 160.0 }));
+        }
     }
     pub fn full(&self) -> &str {
         &self.full

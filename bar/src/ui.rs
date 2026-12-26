@@ -1248,7 +1248,7 @@ pub struct IconCache(pub HashMap<String, Option<ID2D1Bitmap>>);
 
 impl IconCache {
     pub fn get(&mut self, cv: &Canvas, m: &mut Model, key: &str, size: u32) -> Option<ID2D1Bitmap> {
-        let k = format!("{size}|{key}");
+        let k = m.icon_key(key, size);
         if let Some(b) = self.0.get(&k) {
             return b.clone();
         }

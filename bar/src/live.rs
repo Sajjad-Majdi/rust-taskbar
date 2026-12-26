@@ -60,6 +60,8 @@ const WM_PINPICK: u32 = WM_APP + 25;
 const WM_TRAY: u32 = WM_APP + 26;
 /// background fill worker finished rendering strip(s)
 const WM_FILL_READY: u32 = WM_APP + 27;
+/// the screen beside the islands was read (behind.rs)
+const WM_BEHIND: u32 = WM_APP + 42;
 /// background meter worker produced a fresh sample
 const WM_METER: u32 = WM_APP + 28;
 /// background live window-icon worker produced updated WM_SETICON handles
@@ -77,6 +79,9 @@ static METER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static METER_GPU: AtomicBool = AtomicBool::new(false);
 type FillReq = (isize, RECT, i32);
 type FillDone = (isize, crate::fill::Band, Vec<u8>, (i32, i32));
+/// monitor, the mean colour beside its islands
+static BEHIND_SLOT: Mutex<Vec<(isize, C)>> = Mutex::new(Vec::new());
+static BEHIND_BUSY: AtomicBool = AtomicBool::new(false);
 static FILL_SLOT: Mutex<Vec<FillDone>> = Mutex::new(Vec::new());
 static PIN_PICK: Mutex<Option<String>> = Mutex::new(None);
 /// the tray host asks where an icon is (`ask_tray_rect`)
@@ -286,6 +291,9 @@ const T_FOLD: usize = 12;
 const T_REBUILD: usize = 13;
 /// the strip under the islands reads the app's lowest rows again ("Reserve space", only while a strip shows)
 const T_FILL: usize = 14;
+/// Liquid Glass: what lies behind the islands is read again; a new look comes in
+const T_BEHIND: usize = 34;
+const T_TONE: usize = 35;
 /// broadcast TaskbarCreated once the message loop is actively pumping
 const T_ANNOUNCE: usize = 15;
 /// bring a running app forward when external files hover over its dock icon for 550 ms
@@ -786,6 +794,9 @@ struct App {
     rebuild_due: bool,
     /// the strip under the islands is read again on a timer (only while a strip shows)
     fill_timer: bool,
+    /// each monitor's glass follows what lies behind it (Liquid Glass)
+    tones: HashMap<isize, crate::behind::Tone>,
+    behind_timer: bool,
     /// when time.ir last failed (no new try for 10 minutes)
     cal_fail: Option<std::time::Instant>,
     /// the self-test's own maximized window (test copies on a hidden desktop only)
@@ -1268,13 +1279,136 @@ impl App {
         rtbcore::taskbar::set_reserve(v);
     }
 
+    // ---- Liquid Glass follows what lies behind it
+
+    fn tone_of(&self, i: usize) -> Option<&crate::behind::Tone> {
+        let c = &self.m.cfg;
+        if !c.liquid || !c.blur || !blur_now(c.clear()) {
+            return None;
+        }
+        self.tones.get(&self.bars.get(i)?.mon.handle)
+    }
+    /// The colours of bar `i`: those for the picture behind its glass, else the ones of every page.
+    fn glass_theme(&self, i: usize) -> Theme {
+        self.tone_of(i).map_or_else(|| bar_theme(&self.m), |t| t.theme(self.m.accent()))
+    }
+    /// The timer runs while the glass is liquid; the first look comes at once.
+    fn behind_sync(&mut self) {
+        let want = self.m.cfg.liquid && self.m.cfg.blur;
+        if want == self.behind_timer {
+            return;
+        }
+        self.behind_timer = want;
+        let main = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
+        unsafe {
+            if want {
+                SetTimer(Some(main), T_BEHIND, 1000, None);
+                let _ = PostMessageW(Some(main), WM_TIMER, WPARAM(T_BEHIND), LPARAM(0));
+            } else {
+                let _ = KillTimer(Some(main), T_BEHIND);
+                self.tones.clear();
+            }
+        }
+    }
+    /// Ask for the colours beside the islands: never while something of ours lies there (a page, the Start menu, a
+    /// preview or grown icons at the pointer), nor under a full-screen app.
+    fn behind_ask(&self) {
+        if self.panel.is_some() || self.closing.is_some() || crate::startmenu::is_open() || pops::any_open() || BEHIND_BUSY.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut pt = POINT { x: i32::MIN / 2, y: i32::MIN / 2 };
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let mut asks: Vec<(isize, Vec<RECT>)> = vec![];
+        for b in self.bars.iter().filter(|b| !b.hidden_for_fullscreen) {
+            let s = b.mon.scale();
+            let (near, far) = (12.0 * s, 34.0 * s);
+            let mut v = vec![];
+            for k in [LEFT, APPS, STATUS] {
+                let r = b.lay.rest[k];
+                if r.w <= 0.0 || r.h <= 0.0 {
+                    continue;
+                }
+                let (x0, y0, x1, y1) = match b.lay.edge[k] {
+                    Edge::Bottom => (r.x, r.y - far, r.r(), r.y - near),
+                    Edge::Top => (r.x, r.b() + near, r.r(), r.b() + far),
+                    Edge::Left => (r.r() + near, r.y, r.r() + far, r.b()),
+                    Edge::Right => (r.x - far, r.y, r.x - near, r.b()),
+                };
+                let (ox, oy) = (b.origin.0 as f32, b.origin.1 as f32);
+                v.push(RECT { left: (ox + x0) as i32, top: (oy + y0) as i32, right: (ox + x1) as i32, bottom: (oy + y1) as i32 });
+            }
+            let room = (90.0 * s) as i32;
+            let at = v.iter().any(|r| pt.x >= r.left - room && pt.x < r.right + room && pt.y >= r.top - room && pt.y < r.bottom + room);
+            if !v.is_empty() && !at {
+                asks.push((b.mon.handle, v));
+            }
+        }
+        if asks.is_empty() {
+            return;
+        }
+        BEHIND_BUSY.store(true, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let got: Vec<(isize, C)> = asks.into_iter().filter_map(|(m, v)| Some((m, crate::behind::mean(&v)?))).collect();
+            if let Ok(mut g) = BEHIND_SLOT.lock() {
+                *g = got;
+            }
+            BEHIND_BUSY.store(false, Ordering::SeqCst);
+            unsafe {
+                let _ = PostMessageW(Some(HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)), WM_BEHIND, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+    fn behind_ready(&mut self) {
+        let got = BEHIND_SLOT.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+        let (accent, soft) = (self.m.accent(), settings::animations_on());
+        let mut new = false;
+        for (m, c) in got {
+            let changed = match self.tones.get_mut(&m) {
+                Some(t) => t.follow(c, accent, soft),
+                None => {
+                    self.tones.insert(m, crate::behind::Tone::new(c));
+                    true
+                }
+            };
+            if changed {
+                new = true;
+                for i in (0..self.bars.len()).filter(|&i| self.bars[i].mon.handle == m).collect::<Vec<_>>() {
+                    self.paint_bar(i);
+                }
+            }
+        }
+        if new {
+            unsafe {
+                SetTimer(Some(HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)), T_TONE, 16, None);
+            }
+        }
+    }
+    /// One frame of a look that comes in (and a last one when it is there).
+    fn tone_step(&mut self) {
+        let mut more = false;
+        for i in 0..self.bars.len() {
+            more |= self.tone_of(i).is_some_and(|t| t.moving());
+            self.paint_bar(i);
+        }
+        if !more {
+            unsafe {
+                let _ = KillTimer(Some(HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)), T_TONE);
+            }
+        }
+    }
+
     fn paint_bar(&mut self, i: usize) {
         if self.m.standalone {
             return;
         }
         // tests: how long each bar frame takes (RTB_SELFTEST / RTB_TRACE_FRAMES)
         let t0 = std::time::Instant::now();
+        self.behind_sync();
+        self.m.on_glass = self.tone_of(i).map(|_| self.glass_theme(i).dark);
         self.paint_bar_now(i);
+        self.m.on_glass = None;
         if motion::tracing().is_some() {
             motion::trace(if self.staged(i) { "stage" } else { "paint" }, t0);
         }
@@ -1288,7 +1422,7 @@ impl App {
     fn paint_bar_now(&mut self, i: usize) {
         // a dialog in front stands for its app's window
         let front = winlist::front_of(self.m.fg, &self.m.windows);
-        let t = bar_theme(&self.m);
+        let t = self.glass_theme(i);
         let multi = self.bars.len() > 1;
         self.m.bar_i = i;
         let staged = self.staged(i);
@@ -5691,6 +5825,9 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_TIMER if wp.0 == T_LANG => with_app(|a| a.refresh_lang()).is_some(),
         WM_TIMER if wp.0 == T_FOLD => with_app(|a| a.fold_check()).is_some(),
         WM_TIMER if wp.0 == T_FILL => with_app(|a| a.fill_sync()).is_some(),
+        WM_TIMER if wp.0 == T_BEHIND => with_app(|a| a.behind_ask()).is_some(),
+        WM_TIMER if wp.0 == T_TONE => with_app(|a| a.tone_step()).is_some(),
+        WM_BEHIND => with_app(|a| a.behind_ready()).is_some(),
         // at sign-in Explorer may still be coming: a second window of its taskbar's class must not be there before
         // its own, it could take us for a running shell. A minute without Explorer: there is none
         WM_TIMER if wp.0 == T_ANNOUNCE && !tray::running() => {
@@ -7060,7 +7197,7 @@ pub fn run(target: Option<taskbar::Target>, quit_after: Option<u64>, win_key: bo
             }
         });
     }
-    let app = App { full_wins: vec![], preview_miss: false, focus_back: 0, dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), ai_slot: Arc::new(Mutex::new(None)), device_lost: false, setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, jump_tx, jump_slot, jump_seq: 0, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_run: None, drag_tray: None, tray_ghost: Default::default(), overflow_tip: crate::trayui::OverflowTip::default(), drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), tray_on: target.is_some(), show_desk: crate::showdesk::ShowDesktop::default(), secs_on: false, tray_dbl: false, focus_hwnd: 0, shell_seen: taskbar::shell_came(), apps_again: false, menu_on: None };
+    let app = App { full_wins: vec![], preview_miss: false, focus_back: 0, dev, meas, m, bars: vec![], panel: None, acts: acts.clone(), status_slot: status_slot.clone(), apps_slot: apps_slot.clone(), ai_slot: Arc::new(Mutex::new(None)), device_lost: false, setting_due: false, high_surrogate: None, icon_slot, fill_tx, meter_slot, live_icon_tx, jump_tx, jump_slot, jump_seq: 0, live_icon_age: 0, selftest_i: 0, selftest_wait: 0, menu_at: R::default(), lang_target: 0, q_tx, q_slot, q_age: 0, closing: None, drag_pin: None, drag_run: None, drag_tray: None, tray_ghost: Default::default(), overflow_tip: crate::trayui::OverflowTip::default(), drag_isl: None, tip_wait: None, look_dirty: false, last_rebuild: None, rebuild_due: false, fill_timer: false, tones: HashMap::new(), behind_timer: false, cal_fail: None, test_win: 0, last_minute: String::new(), tray_on: target.is_some(), show_desk: crate::showdesk::ShowDesktop::default(), secs_on: false, tray_dbl: false, focus_hwnd: 0, shell_seen: taskbar::shell_came(), apps_again: false, menu_on: None };
     APP.with(|a| *a.borrow_mut() = Some(app));
     with_app(|a| {
         a.build_bars();

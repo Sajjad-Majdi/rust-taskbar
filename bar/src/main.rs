@@ -11,6 +11,7 @@
 #![windows_subsystem = "windows"]
 mod baropts;
 mod barmore;
+mod behind;
 mod calpage;
 mod field;
 mod fill;

@@ -922,7 +922,7 @@ impl App {
 
     fn stage_sync(&mut self, i: usize, lay: &BarLayout) -> Result<()> {
         let now = Instant::now();
-        let t = bar_theme(&self.m);
+        let t = self.glass_theme(i);
         self.m.hover_glide = None;
         self.m.page_on = page_on(self.panel.as_ref(), self.menu_on, i);
         let App { bars, m, meas, dev, .. } = self;

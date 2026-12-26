@@ -172,11 +172,13 @@ pub enum Hold {
     /// text of the search field (false) or of the name (true)
     Text(bool),
     /// pressed, not yet moved
-    Press { key: Key, x: f32, y: f32, hero: Option<HeroAction>, at: Instant },
+    Press { key: Key, x: f32, y: f32, hero: Option<HeroAction> },
     /// the line between Recent and the favourites: where it was taken, and how wide Recent was
     Line { x: f32, rw: f32, was: f32 },
-    /// a group pressed on its rim or an empty place in it, not yet moved
+    /// a group pressed on its bar, not yet moved
     Rim { group: u32, x: f32, y: f32 },
+    /// an empty place of a group pressed
+    Blank(u32),
     Slider(Key),
     Bar(List, f32, f32),
     Tile(super::drag::Carry),
@@ -628,6 +630,9 @@ impl Menu {
         self.draw_favs(None);
         self.draw_recent();
         self.s.all.resize(&cx);
+        if self.s.all.narrow {
+            self.narrow();
+        }
         if self.steps >= 2 {
             let _ = self.s.all.categories(&cx, &d, &self.late);
         }
@@ -730,6 +735,9 @@ impl Menu {
                     } else {
                         self.steps = 1;
                         self.mark_favs();
+                        if self.s.all.narrow {
+                            self.narrow();
+                        }
                     }
                 }
                 1 => {
@@ -1030,6 +1038,8 @@ impl Menu {
         }
         if self.choose {
             self.choose = false;
+            self.narrow();
+            self.s.search.words(&cx, false);
             self.s.all.choosing(&cx, false);
             self.mark_favs();
         }
@@ -1137,7 +1147,7 @@ impl Menu {
         let a = &self.s.all;
         let y = a.list.y.to + self.cx.z.p(34.0);
         let i = a.secs.iter().rposition(|s| s.y <= y).unwrap_or(0);
-        (!a.secs.is_empty()).then_some(i)
+        (!a.secs.is_empty() && !a.narrow).then_some(i)
     }
 
     pub fn go(&mut self, v: View, choose: bool, az: Option<bool>) {
@@ -1154,6 +1164,7 @@ impl Menu {
         if self.choose != choose {
             self.choose = choose;
             self.whole(View::All);
+            self.s.search.words(&cx, choose);
             self.s.all.choosing(&cx, choose);
             self.mark_favs();
         }
@@ -1247,6 +1258,9 @@ impl Menu {
         }
     }
     fn jump(&mut self, i: usize) {
+        if self.s.all.narrow {
+            self.clear_q();
+        }
         let was = self.view == View::All && !self.cats;
         if self.view != View::All {
             self.go(View::All, false, Some(true));
@@ -1461,7 +1475,7 @@ impl Menu {
                 match self.pane() {
                     0 => {
                         let (ox, oy) = off(List::All);
-                        for r in &a.rows {
+                        for r in a.rows.iter().filter(|r| !r.out) {
                             add(Key::App(r.id.clone()), R::new(ox + r.x, oy + r.y, r.w, z.ar), Some(List::All), 9, 4, 2);
                         }
                     }
@@ -2009,6 +2023,10 @@ impl Menu {
         {
             r.hit(&cx);
         }
+        // the next name is written over this one
+        if self.s.all.narrow {
+            self.s.search.edit.all(&cx);
+        }
     }
 
     /// The picture of a thing and where it stands in the panel.
@@ -2310,7 +2328,33 @@ impl Menu {
             self.s.search.edit.set(&cx, "");
         }
         self.s.search.busy(&cx, false);
+        self.narrow();
         self.sync();
+    }
+    /// On the page where favourites are chosen the search looks among the apps there and nowhere else (Sajjad
+    /// 2026-12-26: to find an app and set its star). The best one, if something is looked for.
+    fn narrow(&mut self) -> Option<Key> {
+        let cx = self.cx.clone();
+        let t = self.s.search.edit.text().trim().to_string();
+        if !self.choose || self.view != View::All || t.is_empty() {
+            if self.s.all.narrow {
+                self.s.all.look_for(&cx, None);
+                self.foot_look();
+            }
+            return None;
+        }
+        // (the page is made in steps: all its rows are needed now)
+        while self.steps == 0 {
+            self.step();
+        }
+        let ids: Vec<String> = rtbcore::startmenu::find::find(&self.data, &[], &t, Kind::App)
+            .rows
+            .into_iter()
+            .filter_map(|(r, _)| if let Row::App { id, .. } = r { Some(id) } else { None })
+            .collect();
+        self.s.all.look_for(&cx, Some(&ids));
+        self.foot_look();
+        ids.into_iter().next().map(Key::App)
     }
     /// The text of the field changed.
     pub fn typed(&mut self) {
@@ -2321,6 +2365,11 @@ impl Menu {
             self.commit_name();
             self.group = None;
             self.s.home.opened(&cx, false, None);
+        }
+        if self.choose && self.view == View::All {
+            let best = self.narrow();
+            self.set_cur(best, By::Auto);
+            return self.sync();
         }
         let has = !t.trim().is_empty();
         if has || self.seek {

@@ -258,6 +258,25 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
     let monitor = None; // a shot shows every window on its one bar
     let dock = dock(&m.cfg.pins, &m.apps, &m.windows, m.fg, monitor);
     let lay = layout_bar(&cv, &m, &dock, w as f32, h as f32, s, &mo);
+    // the colours above the islands (without an app: the picture alone)
+    let glass_back = if t.liquid && !maxed {
+        let px = back.read(&cv).map_err(|e| e.message())?;
+        let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+        for r in lay.rest.iter().filter(|r| r.w > 0.0) {
+            for y in ((r.y - 34.0 * s).max(0.0) as usize)..((r.y - 12.0 * s).max(0.0) as usize) {
+                for x in (r.x as usize)..(r.r() as usize).min(w as usize) {
+                    let o = (y * w as usize + x) * 4;
+                    for (q, v) in sum.iter_mut().enumerate() {
+                        *v += px[o + 2 - q] as f32 / 255.0;
+                    }
+                    n += 1.0;
+                }
+            }
+        }
+        (n > 0.0).then(|| C(sum[0] / n, sum[1] / n, sum[2] / n, 1.0))
+    } else {
+        None
+    };
     // a page opens beside the island it belongs to (as the live bar does)
     m.scr_w = w as f32;
     m.scr_h = h as f32;
@@ -288,10 +307,15 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             "menu" | "preview" => dock.iter().position(|d| !d.windows.is_empty()).map(Hit::Dock),
             _ => None,
         };
-        draw_bar(&cv, &t, &mut m, &mut icons, &dock, &lay, s, Some(&blurred), hover);
+        // liquid glass follows the picture behind it, as the live bar does
+        let tone = glass_back.map(|c| crate::behind::Tone::new(c).theme(m.accent()));
+        m.on_glass = tone.map(|t| t.dark);
+        let on = tone.unwrap_or(t);
+        draw_bar(&cv, &on, &mut m, &mut icons, &dock, &lay, s, Some(&blurred), hover);
         if lay.mag_on {
-            crate::ui::draw_mag(&cv, &t, &mut m, &mut icons, &dock, &lay, s);
+            crate::ui::draw_mag(&cv, &on, &mut m, &mut icons, &dock, &lay, s);
         }
+        m.on_glass = None;
         match o.panel.as_str() {
             "tray" => {
                 // the hidden icons: a few apps' program icons stand in (a shot reads no tray)

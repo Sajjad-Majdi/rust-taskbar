@@ -153,9 +153,7 @@ impl Menu {
                 let c = Carry { inside: false, item, key: t.clone(), sub: None, arr, idx: Some(i), near: i, want: None, no: 0, hot: false, lit: None, ghost, gx, gy, before: self.favs.clone() };
                 self.start_carry(c);
             }
-            // the plate itself carries its group
-            Key::Place(g, p) if p == MORE || p == ADD => return self.lift(&Key::Name(*g), px, py),
-            Key::Name(g) => return self.lift(&Key::Tile(format!("g:{g}")), px, py),
+            Key::Place(_, p) if p == MORE || p == ADD => return false,
             Key::Place(g, id) => {
                 let Some(near) = favs::index_of_group(&self.favs, *g) else { return false };
                 let Ok(ghost) = self.ghost(Some(id), None, px, py, q, q) else { return false };
@@ -507,8 +505,7 @@ impl Menu {
 
     // ---- where a group is taken
 
-    /// The group that is carried from here: its rim, or a place in it where nothing stands (Sajjad 2026-12-26: he found
-    /// no way to move one; its size is chosen in its menu, so the rim pulls no size any more).
+    /// The group whose bar is here: it is carried by that and by nothing else (Sajjad 2026-12-26).
     pub fn grip_at(&self, x: f32, y: f32) -> Option<u32> {
         if self.view != View::Home || self.group.is_some() {
             return None;
@@ -518,8 +515,11 @@ impl Menu {
             return None;
         }
         let (tx, ty) = (x - w.x, y - w.y + self.s.home.fav.y.to);
-        let rim = self.s.home.tiles.iter().find(|t| t.on_rim(&self.cx, tx - t.x, ty - t.y)).and_then(|t| t.key.strip_prefix("g:")?.parse().ok());
-        rim.or_else(|| self.over_group(x, y).filter(|_| self.hit(x, y).is_none()))
+        self.s.home.tiles.iter().find(|t| t.on_grip(&self.cx, tx - t.x, ty - t.y)).and_then(|t| t.key.strip_prefix("g:")?.parse().ok())
+    }
+    /// The group with an empty place here: a click, left or right, opens its menu.
+    pub fn blank_at(&self, x: f32, y: f32) -> Option<u32> {
+        self.over_group(x, y).filter(|_| self.hit(x, y).is_none())
     }
     /// The group the pointer is over at all: its bar is seen.
     pub fn over_group(&self, x: f32, y: f32) -> Option<u32> {
