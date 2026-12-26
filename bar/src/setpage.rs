@@ -80,6 +80,7 @@ fn page(m: &Model, sec: u8) -> Vec<Group> {
                     },
                     "theme".into(),
                 ),
+                Row::Switch(0xEB42, "Liquid Glass", c.liquid, Hit::SetOpt(81, 0), "liquid"),
                 Row::Accent,
                 Row::Slider(0, 0xE7E6, "Colour strength", c.strength, "Grey"),
                 Row::Slider(1, 0xE81E, "Transparency", c.transp, "Solid"),

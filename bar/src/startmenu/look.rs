@@ -36,6 +36,34 @@ fn alpha(c: C, a: f32) -> C {
 
 impl Ton {
     pub fn new(l: &Look) -> Ton {
+        let mut t = Ton::base(l);
+        if l.liquid && l.blur {
+            // Liquid Glass: the screen behind shows much more, the rim catches the light strongly where it comes from
+            // and again on the far side, the tiles and lines on it are clear plates with a light edge
+            let white = C(1.0, 1.0, 1.0, 1.0);
+            let thin = |c: C, k: f32| c.a(c.3 * k);
+            if t.dark {
+                t.surf = thin(t.surf, 0.66);
+                t.pop = thin(t.pop, 0.86);
+                t.edge1 = white.a(0.62);
+                t.edge2 = white.a(0.26);
+                t.fill = white.a(0.085);
+                t.fill2 = white.a(0.15);
+                t.line = white.a(0.16);
+            } else {
+                t.surf = thin(t.surf, 0.6);
+                t.pop = thin(t.pop, 0.84);
+                t.edge1 = white;
+                t.edge2 = white.a(0.82);
+                t.fill = white.a(0.36);
+                t.fill2 = white.a(0.5);
+                t.line = white.a(0.7);
+            }
+        }
+        t
+    }
+
+    fn base(l: &Look) -> Ton {
         let (al, ac, h) = to_oklch(C::hex(l.accent));
         // a grey accent leaves everything grey
         let grey = (ac / 0.08).min(1.0);

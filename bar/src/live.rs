@@ -1064,7 +1064,7 @@ fn on_worker(slot: Arc<Mutex<Option<Status>>>, f: impl FnOnce() + Send + 'static
 
 fn bar_theme(m: &Model) -> Theme {
     // no blur (Transparency 0 %, or Windows shows no transparency now): the solid look
-    Theme::new(m.dark(), m.accent(), m.cfg.strength, if m.cfg.blur { m.cfg.transp } else { 0 })
+    Theme::styled(m.dark(), m.accent(), m.cfg.strength, if m.cfg.blur { m.cfg.transp } else { 0 }, m.cfg.liquid)
 }
 
 /// Whether glass may blur now: the user's Transparency is above 0 and Windows itself shows transparency (with
@@ -4191,6 +4191,12 @@ impl App {
             43 => {
                 c.never_combine = v == 1;
             }
+            // Liquid Glass on or off: every window takes the new look (the Start menu too, see follow_look)
+            81 => {
+                c.liquid = !c.liquid;
+                // (the compositor keeps pictures of the islands' glass: they are made again)
+                rebuild = true;
+            }
             44 => {
                 c.icon_size = v.min(2);
                 rebuild = true;
@@ -6484,7 +6490,7 @@ unsafe extern "system" fn panel_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 if let (Some(Hit::Dock(i)), Some(anchor)) = (hit, hit_rect_opt) {
                     if let (Some(ic), Some(b)) = (a.m.tray.get(i).cloned(), a.bars.get(p_bar)) {
                         let tip = if ic.tip.trim().is_empty() { "Tray icon" } else { ic.tip.trim() };
-                        let th = Theme::new(a.m.dark(), a.m.accent(), a.m.cfg.strength, a.m.cfg.transp);
+                        let th = bar_theme(&a.m);
                         a.overflow_tip.show(a.dev, &th, &a.m, i, tip, anchor, b.mon.rect, b.mon.scale());
                     }
                 } else {

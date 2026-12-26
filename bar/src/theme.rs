@@ -6,6 +6,8 @@ use crate::gfx::C;
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub dark: bool,
+    /// Liquid Glass: clearer glass, a thick rim that catches the light at its top and its foot
+    pub liquid: bool,
     pub glass: C,
     pub glass_strong: C,
     /// the one-pixel edge of every glass: the light from above, its middle, its lower end
@@ -124,6 +126,47 @@ pub fn glass_alpha(dark: bool, transp: u8) -> (f32, f32) {
 
 impl Theme {
     pub fn new(dark: bool, accent: u32, strength: u8, transp: u8) -> Theme {
+        Theme::styled(dark, accent, strength, transp, false)
+    }
+
+    /// The colours, with the Liquid Glass look or without. Liquid glass is clearer (the screen behind shows more), its
+    /// edge is bright at the top where the light comes in and again at its foot where the light leaves the thick glass,
+    /// and the controls on it are clear plates with a light rim of their own. Solid (Transparency 0 %) stays solid.
+    pub fn styled(dark: bool, accent: u32, strength: u8, transp: u8, liquid: bool) -> Theme {
+        let mut t = Theme::base(dark, accent, strength, transp);
+        if !liquid || transp == 0 {
+            return t;
+        }
+        let white = C::hex(0xFFFFFF);
+        t.liquid = true;
+        let thin = |c: C, k: f32| c.a(c.3 * k);
+        if dark {
+            t.glass = thin(t.glass, 0.62);
+            t.glass_strong = thin(t.glass_strong, 0.82);
+            t.edge = [white.a(0.62), white.a(0.14), white.a(0.30)];
+            t.sheen = white.a(0.17);
+            t.sink = t.sink.a(0.10);
+            t.tile = white.a(0.07);
+            t.tile_border = white.a(0.20);
+            t.hover = white.a(0.13);
+            t.field = white.a(0.07);
+            t.field_border = white.a(0.24);
+        } else {
+            t.glass = thin(t.glass, 0.6);
+            t.glass_strong = thin(t.glass_strong, 0.8);
+            t.edge = [white.a(1.0), white.a(0.42), white.a(0.75)];
+            t.sheen = white.a(0.42);
+            t.sink = t.sink.a(0.03);
+            t.tile = white.a(0.34);
+            t.tile_border = white.a(0.78);
+            t.hover = white.a(0.34);
+            t.field = white.a(0.42);
+            t.field_border = white.a(0.85);
+        }
+        t
+    }
+
+    fn base(dark: bool, accent: u32, strength: u8, transp: u8) -> Theme {
         let acc = C::hex(accent);
         let (ga, gs) = glass_alpha(dark, transp);
         let tint = |base: C, _: C, _: f32| surface(base, acc, dark, strength);
@@ -142,6 +185,7 @@ impl Theme {
         if dark {
             Theme {
                 dark,
+                liquid: false,
                 glass: tint(C::hex(0x1B222B).a(ga), acc, 0.07),
                 glass_strong: tint(C::hex(0x1A2029).a(gs), acc, 0.07),
                 edge: [C::hex(0xFFFFFF).a(0.24), C::hex(0xFFFFFF).a(0.12), C::hex(0xFFFFFF).a(0.06)],
@@ -173,6 +217,7 @@ impl Theme {
         } else {
             Theme {
                 dark,
+                liquid: false,
                 glass: tint(C::hex(0xDEE6EF).a(ga), acc, 0.06),
                 glass_strong: tint(C::hex(0xF1F5F9).a(gs), acc, 0.06),
                 edge: [C::hex(0xFFFFFF).a(0.90), C::hex(0xB4C0CE).a(0.45), C::hex(0x0E2238).a(0.13)],

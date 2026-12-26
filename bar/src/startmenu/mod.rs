@@ -49,6 +49,8 @@ pub struct Look {
     pub blur: bool,
     /// Windows' animation switch is on
     pub motion: bool,
+    /// the Liquid Glass look of the bar's settings (clearer glass, a light-catching rim)
+    pub liquid: bool,
 }
 
 /// What the menu tells the bar.

@@ -26,7 +26,7 @@ pub fn run(dev: &'static Dev, dir: &str, steps: &str, dark: bool, scale: f32) ->
         let _ = tx.send(n);
     }));
     let (s1, s2) = (service.clone(), service.clone());
-    let look = Look { dark, accent: 0x4C8DD6, blur: true, motion: true };
+    let look = Look { dark, accent: 0x4C8DD6, blur: true, motion: true, liquid: std::env::var("RTB_LIQUID").is_ok() };
     super::create(dev, look, move |a| s1.act(a), move |a: Ask| s2.search_files(a), |_: Tell| {}).map_err(|e| e.message())?;
     let (w, h) = ((1920.0 * scale) as i32, (1080.0 * scale) as i32);
     let bar = (50.0 * scale) as i32;

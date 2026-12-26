@@ -72,6 +72,9 @@ pub struct Config {
     pub tray_pins: Vec<String>,
     /// thin Show Desktop strip at the end of the bar (G16)
     pub show_desktop: bool,
+    /// the Liquid Glass look: clearer glass with a thick, light-catching rim on the bar, Start, pages and tools
+    /// (Sajjad 2026-12-26)
+    pub liquid: bool,
     /// always auto-hide the bar even without a maximized app (G14)
     pub auto_hide: bool,
     /// place the full-width bar at the top edge instead of bottom (G14)
@@ -227,7 +230,7 @@ impl Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], old_glass: false, quick_order: vec![], tray_pins: vec![], show_desktop: true, auto_hide: false, full_top: false, never_combine: false, icon_size: 1, isl_pos: [None; 3], more: Default::default(), slideshow_folders: vec![], wallpaper_history: vec![], old_start: vec![] }
+        Config { theme: ThemeMode::Auto, accent: None, meter: true, meter_cpu: false, meter_ram: false, meter_gpu: false, pins: vec![], pins_set: false, blur: true, transp: 70, strength: 50, left: 0, left_was: 0, max_mode: MAX_FULL, magnify: true, full: false, apps_left: false, workspaces: vec!["Main".into()], old_glass: false, quick_order: vec![], tray_pins: vec![], show_desktop: true, liquid: false, auto_hide: false, full_top: false, never_combine: false, icon_size: 1, isl_pos: [None; 3], more: Default::default(), slideshow_folders: vec![], wallpaper_history: vec![], old_start: vec![] }
     }
 }
 
@@ -334,6 +337,7 @@ impl Config {
             quick_order: v["quick_tiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             tray_pins: v["tray_pins"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             show_desktop: v["show_desktop"].as_bool().unwrap_or(d.show_desktop),
+            liquid: v["liquid_glass"].as_bool().unwrap_or(d.liquid),
             auto_hide: v["auto_hide"].as_bool().unwrap_or(d.auto_hide),
             full_top: v["full_top"].as_bool().unwrap_or(d.full_top),
             never_combine: v["never_combine"].as_bool().unwrap_or(d.never_combine),
@@ -431,6 +435,9 @@ impl Config {
         }
         if !self.show_desktop {
             v["show_desktop"] = json!(false);
+        }
+        if self.liquid {
+            v["liquid_glass"] = json!(true);
         }
         if self.auto_hide {
             v["auto_hide"] = json!(true);

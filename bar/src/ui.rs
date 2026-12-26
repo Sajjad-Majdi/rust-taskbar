@@ -1169,6 +1169,9 @@ pub(crate) fn bar_glass(cv: &Canvas, t: &Theme, lay: &BarLayout, r: R, rad: f32,
     }
     cv.fill(r, if blur { t.glass } else { t.solid });
     cv.fill_round_vgrad_stops(r, 0.0, &inner_light(t));
+    if t.liquid && blur {
+        liquid_rim(cv, t, r, 0.0, s);
+    }
     if lay.edge[APPS] == Edge::Top {
         cv.fill(R::new(r.x, r.b() - 1.0, r.w, 1.0), if t.dark { t.edge[1] } else { t.edge[2] });
     } else {
@@ -1195,6 +1198,32 @@ pub fn glass(cv: &Canvas, t: &Theme, r: R, rad: f32, _s: f32, backdrop: Option<&
     cv.fill_round_vgrad_stops(r, rad, &inner_light(t));
     let [top, mid, low] = t.edge;
     cv.stroke_round_vgrad_stops(r, rad, &[(0.0, top), (0.5, mid), (1.0, low)], 1.0);
+    if t.liquid && blur {
+        liquid_rim(cv, t, r, rad, _s);
+    }
+}
+
+/// Liquid Glass: the glass is thick. Light comes in at its top edge and pools under it as a soft bright band, and it
+/// leaves again at the foot, where the rim lights up a second time; a second rim one pixel inside makes the edge
+/// read as a rounded thickness, not a line. All of it runs along the shape, so a plate that is stretched sideways
+/// (the compositor's pieces) keeps it.
+pub fn liquid_rim(cv: &Canvas, t: &Theme, r: R, rad: f32, s: f32) {
+    if r.w < 4.0 || r.h < 4.0 {
+        return;
+    }
+    let clear = C(1.0, 1.0, 1.0, 0.0);
+    let [top, _, low] = t.edge;
+    // the inner rim
+    let i = r.inset(1.0, 1.0);
+    cv.stroke_round_vgrad_stops(i, (rad - 1.0).max(0.0), &[(0.0, top.a(top.3 * 0.42)), (0.16, clear), (0.8, clear), (1.0, low.a(low.3 * 0.7))], 1.0);
+    // the band of light under the top edge
+    let band_h = (r.h * 0.46).min(30.0 * s).max(3.0);
+    let band = R::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, band_h);
+    cv.fill_round_vgrad_stops(band, (rad - 1.0).max(0.0), &[(0.0, t.sheen.a(t.sheen.3 * 1.25)), (0.55, t.sheen.a(t.sheen.3 * 0.3)), (1.0, clear)]);
+    // the light that leaves at the foot
+    let foot_h = (r.h * 0.22).min(12.0 * s).max(2.0);
+    let foot = R::new(r.x + 1.0, r.b() - 1.0 - foot_h, r.w - 2.0, foot_h);
+    cv.fill_round_vgrad_stops(foot, (rad - 1.0).max(0.0), &[(0.0, clear), (1.0, low.a(low.3 * 0.32))]);
 }
 
 /// How far the shadow of a floating glass goes (its window is as much bigger on each side), and of an island.

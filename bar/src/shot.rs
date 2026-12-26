@@ -185,7 +185,7 @@ pub fn run(o: &ShotOpts) -> Result<String, String> {
             mo.fold[k] = foldk.unwrap_or(0.0);
         }
     }
-    let t = Theme::new(m.dark(), m.accent(), m.cfg.strength, m.cfg.transp);
+    let t = Theme::styled(m.dark(), m.accent(), m.cfg.strength, m.cfg.transp, m.cfg.liquid);
     let s = o.scale;
     let (w, h) = ((o.w as f32 * s).round() as u32, (o.h as f32 * s).round() as u32);
     let dev = Dev::new().map_err(|e| e.message())?;

@@ -3158,7 +3158,7 @@ mod tests {
             let target = unsafe { comp.CreateDesktopWindowTarget(wnd, true).unwrap() };
             let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
             let place = Place { mon, work: mon, scale, start: RECT::default() };
-            let look = Look { dark, accent: 0x387BDF, blur: false, motion: false };
+            let look = Look { dark, accent: 0x387BDF, blur: false, motion: false, liquid: false };
             let mut m = Menu::new(dev, look, place, target, wnd, Arc::new(|_, _| None), || {}, None).unwrap();
             m.open = true;
             m.view = View::Res;
