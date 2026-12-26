@@ -88,6 +88,8 @@ struct Shot {
     file: std::path::PathBuf,
     until: Instant,
     saved: bool,
+    /// being carried out right now: the window stays until the drop
+    dragging: bool,
 }
 
 struct Code {
@@ -463,6 +465,10 @@ fn hist(st: &mut State) -> &mut History {
 
 /// Something new is on the clipboard: into the list; a picture right after a screenshot key waits on the bar.
 fn copied() {
+    // (with both tools off the clipboard is never read)
+    if ST.with_borrow(|st| !st.feats.0 && !st.feats.3) {
+        return;
+    }
     let Some(body) = cliphist::read(main_hwnd()) else { return };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let pic = if let Body::Pic(p, _) = &body { Some(p.clone()) } else { None };
@@ -1051,7 +1057,7 @@ fn show_shot(img: Arc<rtbcore::icons::Image>) {
     let a = status_anchor(&mon);
     let x = (a.2 - w as i32).max(mon.work.left + 8);
     let y = a.1.min(mon.work.bottom) - h as i32 - (10.0 * s) as i32;
-    ST.with_borrow_mut(|st| st.shot = Some(Shot { img, file, until: Instant::now() + Duration::from_secs(6), saved: false }));
+    ST.with_borrow_mut(|st| st.shot = Some(Shot { img, file, until: Instant::now() + Duration::from_secs(6), saved: false, dragging: false }));
     if make(Kind::Shot, x, y, w as i32, h as i32, s, false) {
         paint(Kind::Shot);
         unsafe {
@@ -1091,7 +1097,7 @@ fn shot_tick() {
     let done = ST.with_borrow_mut(|st| match st.shot.as_mut() {
         None => true,
         Some(sh) => {
-            if hovered {
+            if hovered || sh.dragging {
                 sh.until = sh.until.max(Instant::now() + Duration::from_secs(2));
             }
             Instant::now() >= sh.until
@@ -1124,7 +1130,10 @@ fn shot_drag() {
         let list = [pidl as *const _];
         if let Ok(obj) = SHCreateDataObject::<_, IDataObject>(None, Some(&list), None::<&IDataObject>) {
             let hw = hwnd_of(Kind::Shot);
+            ST.with_borrow_mut(|st| st.shot.iter_mut().for_each(|s| s.dragging = true));
+            // (a loop of its own until the drop; the timers still run, the window stays)
             let _ = SHDoDragDrop(hw, &obj, None::<&windows::Win32::System::Ole::IDropSource>, windows::Win32::System::Ole::DROPEFFECT_COPY);
+            ST.with_borrow_mut(|st| st.shot.iter_mut().for_each(|s| s.dragging = false));
         }
         ILFree(Some(pidl as *const _));
     }
